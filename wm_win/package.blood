@@ -1,0 +1,27 @@
+Package {
+    name: "osmund_wm_win"
+    version: "1.1.0"
+    entry: "osmund_wm_win.main"
+    windows: Windows {
+        product: "OSmund WM"
+        description: "Zero-unsafe pure-Bloodlang Hyprland-compatible tiling window manager for Windows"
+        company: "OSmund OS"
+        copyright: "MIT"
+    }
+    deps: [
+        Dep { name: "osmund_wm_core", source: .Path { path: "../wm_core" }, caps: [.Fs] }
+    ]
+    ffi: Ffi {
+        symbols: ["osw_win_*"]
+        linux: Link {
+            c_sources: ["csrc/win32_stub.c"]
+            c_flags: ["-O3", "-D_GNU_SOURCE", "-Wall", "-Wextra"]
+            libs: []
+        }
+        windows: Link {
+            c_sources: ["csrc/win32_wm.c"]
+            c_flags: ["-O3", "-DUNICODE", "-D_UNICODE", "-DWIN32_LEAN_AND_MEAN"]
+            libs: ["user32", "dwmapi", "gdi32", "shell32", "ws2_32"]
+        }
+    }
+}

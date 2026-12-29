@@ -3,7 +3,7 @@
 /// Exact palette parity with `core/themes/manifest.json` (`osmund-admiralty` and
 /// `osmund-dover-chalk`) plus Hyprland `rgb(RRGGBB)` / `rgba(RRGGBBAA)` color parsing
 /// and division-free fixed-point 45-degree active border gradient math.
-namespace osmund_wm.theme
+namespace osmund_wm_core.theme
 
 pub const DEFAULT_GAPS_IN: i32 = 4i32
 pub const DEFAULT_GAPS_OUT: i32 = 8i32

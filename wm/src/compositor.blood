@@ -91,7 +91,7 @@ pub struct WindowMeta {
     pub opacity: u8
     pub rounding: i32
     pub group_id: u32
-    pub float_rect: osmund_wm.layout.Rect
+    pub float_rect: osmund_wm_core.layout.Rect
 }
 
 pub struct LayerMeta {
@@ -108,7 +108,7 @@ pub struct LayerMeta {
     pub m_left: i32
     pub kb_interactivity: u32
     pub no_anim: bool
-    pub rect: osmund_wm.layout.Rect
+    pub rect: osmund_wm_core.layout.Rect
 }
 
 pub struct Compositor {
@@ -122,20 +122,20 @@ pub struct Compositor {
     pub active_special_name: str
     pub special_names: Map<str, u32>
     pub next_special_slot: u32
-    pub config: osmund_wm.hypr_config.HyprConfig
+    pub config: osmund_wm_core.hypr_config.HyprConfig
     pub config_path: str
     pub home_dir: str
     pub wl_socket_name: str
     pub hypr_sig: str
-    pub mods: osmund_wm.mods.ModEngine
-    pub anim: osmund_wm.anim.AnimEngine
-    pub input: osmund_wm.input.InputState
-    pub ws_trees: Vec<osmund_wm.layout.DwindleTree>
-    pub ws_masters: Vec<osmund_wm.layout.MasterLayout>
+    pub mods: osmund_wm_core.mods.ModEngine
+    pub anim: osmund_wm_core.anim.AnimEngine
+    pub input: osmund_wm_core.input.InputState
+    pub ws_trees: Vec<osmund_wm_core.layout.DwindleTree>
+    pub ws_masters: Vec<osmund_wm_core.layout.MasterLayout>
     pub ws_focused: [u32; 16]
-    pub groups: Vec<osmund_wm.layout.WindowGroup>
+    pub groups: Vec<osmund_wm_core.layout.WindowGroup>
     pub next_group_id: u32
-    pub tiled: Vec<osmund_wm.layout.TiledRect>
+    pub tiled: Vec<osmund_wm_core.layout.TiledRect>
     pub windows: Vec<WindowMeta>
     pub layers: Vec<LayerMeta>
     pub focused_win: u32
@@ -168,14 +168,14 @@ pub struct CompositorInit {
 
 pub fn Compositor.new(
     init: CompositorInit,
-    move config: osmund_wm.hypr_config.HyprConfig,
+    move config: osmund_wm_core.hypr_config.HyprConfig,
 ) -> Compositor {
-    let trees: Vec<osmund_wm.layout.DwindleTree> = Vec.with_capacity(WS_COUNT)
-    let masters: Vec<osmund_wm.layout.MasterLayout> = Vec.with_capacity(WS_COUNT)
+    let trees: Vec<osmund_wm_core.layout.DwindleTree> = Vec.with_capacity(WS_COUNT)
+    let masters: Vec<osmund_wm_core.layout.MasterLayout> = Vec.with_capacity(WS_COUNT)
     let is_new_master = config.master_new_status == "master"
     for _ in 0..WS_COUNT {
-        trees.push(osmund_wm.layout.DwindleTree.new())
-        masters.push(osmund_wm.layout.MasterLayout.new(config.master_mfact, is_new_master, config.master_orientation))
+        trees.push(osmund_wm_core.layout.DwindleTree.new())
+        masters.push(osmund_wm_core.layout.MasterLayout.new(config.master_mfact, is_new_master, config.master_orientation))
     }
     let special_map: Map<str, u32> = Map.new()
     special_map.insert("scratchpad", 0u32)
@@ -222,9 +222,9 @@ pub fn Compositor.new(
         home_dir: init.home_dir.clone()
         wl_socket_name: init.wl_socket_name.clone()
         hypr_sig: init.hypr_sig.clone()
-        mods: osmund_wm.mods.ModEngine.new()
-        anim: osmund_wm.anim.AnimEngine.new(anim_on)
-        input: osmund_wm.input.InputState.new(init.width, init.height)
+        mods: osmund_wm_core.mods.ModEngine.new()
+        anim: osmund_wm_core.anim.AnimEngine.new(anim_on)
+        input: osmund_wm_core.input.InputState.new(init.width, init.height)
         ws_trees: trees
         ws_masters: masters
         ws_focused: [0u32; 16]
@@ -262,17 +262,17 @@ priv fn Compositor.special_slot_for(mut c: Compositor, name: str) -> u32 {
 }
 
 /// Work area after subtracting exclusive zones of mapped `zwlr_layer_shell_v1` bars & docks!
-pub fn Compositor.work_area(c: Compositor) -> osmund_wm.layout.Rect {
+pub fn Compositor.work_area(c: Compositor) -> osmund_wm_core.layout.Rect {
     let m = c.monitors[c.focused_monitor]
     let x = m.reserved_l
     let y = m.reserved_t
     let w = std.num.max(m.width - m.reserved_l - m.reserved_r, 64i32)
     let h = std.num.max(m.height - m.reserved_t - m.reserved_b, 64i32)
-    osmund_wm.layout.Rect { x: x, y: y, w: w, h: h }
+    osmund_wm_core.layout.Rect { x: x, y: y, w: w, h: h }
 }
 
-pub fn Compositor.viewport(c: Compositor) -> osmund_wm.layout.Rect {
-    osmund_wm.layout.Rect { x: 0i32, y: 0i32, w: c.width, h: c.height }
+pub fn Compositor.viewport(c: Compositor) -> osmund_wm_core.layout.Rect {
+    osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: c.width, h: c.height }
 }
 
 priv fn Compositor.ws_idx(c: Compositor) -> u64 {
@@ -358,7 +358,7 @@ priv fn Compositor.recompute_layers(mut c: Compositor) {
             else if bot { mh - lh - m_bottom }
             else { (mh - lh) / 2i32 }
 
-        c.layers[i].rect = osmund_wm.layout.Rect { x: rx, y: ry, w: lw, h: lh }
+        c.layers[i].rect = osmund_wm_core.layout.Rect { x: rx, y: ry, w: lw, h: lh }
 
         if ez > 0i32 {
             if top && !bot { rt = std.num.max(rt, ez + m_top) }
@@ -406,7 +406,7 @@ pub fn Compositor.recompute_layout(mut c: Compositor) {
     c.anim.enabled = anim_active
     if anim_active {
         let now = std.perf.now_ns()
-        let curve = osmund_wm.anim.Curve.obuntu_ease()
+        let curve = osmund_wm_core.anim.Curve.obuntu_ease()
         for i in 0..c.tiled.len() {
             let tr = c.tiled[i]
             let opa = 255u8
@@ -533,13 +533,13 @@ pub fn Compositor.handle_backend_event(
             if c.input.update_modifier(keycode, pressed) {
                 srv.send_keyboard_modifiers(c.focused_win, c.input.xkb_depressed(), 0u32, c.input.xkb_locked())
             }
-            let kctx = osmund_wm.input.KeyMatchCtx {
+            let kctx = osmund_wm_core.input.KeyMatchCtx {
                 mods: c.input.mods
                 keycode: keycode
                 pressed: pressed
                 session_locked: c.session_locked
             }
-            if osmund_wm.input.match_keybind(c.config.binds, kctx, c.input.active_submap) is .Some(bi) {
+            if osmund_wm_core.input.match_keybind(c.config.binds, kctx, c.input.active_submap) is .Some(bi) {
                 let disp = c.config.binds[bi].dispatcher.clone()
                 let arg = c.config.binds[bi].arg.clone()
                 let _ = c.run_dispatcher(mut srv, mut ipc, disp, arg)
@@ -565,13 +565,13 @@ pub fn Compositor.handle_backend_event(
             }
             if pressed {
                 // Check Hyprland mouse binds (`bindm = $mod, mouse:272, movewindow` / `resizewindow`)
-                let mctx = osmund_wm.input.KeyMatchCtx {
+                let mctx = osmund_wm_core.input.KeyMatchCtx {
                     mods: c.input.mods
                     keycode: button
                     pressed: true
                     session_locked: c.session_locked
                 }
-                if osmund_wm.input.match_keybind(c.config.binds, mctx, c.input.active_submap) is .Some(bi) {
+                if osmund_wm_core.input.match_keybind(c.config.binds, mctx, c.input.active_submap) is .Some(bi) {
                     let disp = c.config.binds[bi].dispatcher.clone()
                     if disp == "movewindow" || disp == "resizewindow" {
                         let (hit, _, _) = c.hit_test_window(c.input.cursor_x, c.input.cursor_y)
@@ -726,7 +726,7 @@ pub fn Compositor.handle_wl_action(
                 opacity: opa_u8
                 rounding: eval.rounding
                 group_id: 0u32
-                float_rect: osmund_wm.layout.Rect { x: fx, y: fy, w: fw, h: fh }
+                float_rect: osmund_wm_core.layout.Rect { x: fx, y: fy, w: fw, h: fh }
             })
             let tws = target_ws.to_u64()
             if !is_float { c.insert_into_ws(tws, win_id) }
@@ -849,7 +849,7 @@ pub fn Compositor.handle_wl_action(
                 width: w, height: h, anchor: anchor, exclusive_zone: exclusive_zone
                 m_top: m_top, m_right: m_right, m_bottom: m_bottom, m_left: m_left
                 kb_interactivity: kb_interactivity, no_anim: lrule.no_anim
-                rect: osmund_wm.layout.Rect { x: 0i32, y: 0i32, w: w.to_i32(), h: h.to_i32() }
+                rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: w.to_i32(), h: h.to_i32() }
             })
             c.recompute_layers()
             c.apply_layout_to_clients(mut srv)
@@ -918,7 +918,7 @@ priv fn Compositor.blit_one_surface(
     mut c: Compositor,
     srv: osmund_wm.wl_server.WlServer,
     win_id: u32,
-    client_rect: osmund_wm.layout.Rect,
+    client_rect: osmund_wm_core.layout.Rect,
     dmg_x: i32,
     dmg_y: i32,
     dmg_w: i32,
@@ -928,29 +928,37 @@ priv fn Compositor.blit_one_surface(
 ) {
     let .Some(bi) = srv.surface_blit_info(win_id) else { return }
     if bi.is_single_pixel {
-        osmund_wm.render.fill_rect(mut c.fb, c.width, c.height, client_rect.x, client_rect.y, client_rect.w, client_rect.h, bi.single_argb)
+        osmund_wm_core.render.fill_rect(mut c.fb, c.width, c.height, client_rect.x, client_rect.y, client_rect.w, client_rect.h, bi.single_argb)
         return
     }
     let .Some(pi) = srv.find_pool_index(bi.client_id, bi.pool_obj_id) else { return }
     let src_view = srv.shm_pools[pi].map.view_of()
-    // Opaque fast path (XRGB8888 + full opacity) -> AVX2 u32x8 at hardware DRAM bandwidth!
+    // Opaque fast path (XRGB8888 + full opacity) -> 4x-unrolled AVX2 u32x8 at hardware DRAM bandwidth!
     if bi.format == 1u32 && opa == 255u8 {
-        osmund_wm.render.simd_blit_readmap_rect(
+        osmund_wm_core.render.simd_blit_readmap_rect(
             src_view, bi.offset, bi.width, bi.height, bi.stride,
             mut c.fb, c.width, c.height,
             client_rect.x, client_rect.y, client_rect.w, client_rect.h,
             dmg_x, dmg_y, dmg_w, dmg_h, partial,
         )
+    } else if bi.format == 1u32 {
+        // XRGB8888 global-opacity fade -> 2x-unrolled AVX2 constant-alpha packed-channel blend!
+        osmund_wm_core.render.blit_const_alpha_readmap_rect(
+            src_view, bi.offset, bi.width, bi.height, bi.stride,
+            mut c.fb, c.width, c.height,
+            client_rect.x, client_rect.y, client_rect.w, client_rect.h,
+            opa,
+        )
     } else if partial && opa == 255u8 && bi.format == 0u32 {
         // Opaque partial damage update on tiled window
-        osmund_wm.render.simd_blit_readmap_rect(
+        osmund_wm_core.render.simd_blit_readmap_rect(
             src_view, bi.offset, bi.width, bi.height, bi.stride,
             mut c.fb, c.width, c.height,
             client_rect.x, client_rect.y, client_rect.w, client_rect.h,
             dmg_x, dmg_y, dmg_w, dmg_h, true,
         )
     } else {
-        osmund_wm.render.blit_alpha_readmap_rect(
+        osmund_wm_core.render.blit_alpha_readmap_rect(
             src_view, bi.offset, bi.width, bi.height, bi.stride,
             mut c.fb, c.width, c.height,
             client_rect.x, client_rect.y, client_rect.w, client_rect.h,
@@ -991,9 +999,18 @@ pub fn Compositor.composite_and_present(
     let b = pal.border_size
 
     if c.render_fb && c.fb.len() == (c.width.to_u64() * c.height.to_u64()) {
-        if c.bg_dirty || c.anim.has_active() {
+        // Only perform a full-screen clear+composite when background/layout/animation actually ticked,
+        // or when a dirty window is semi-transparent (to avoid double-blending on itself) or overlapped.
+        let need_full = c.bg_dirty
+        if !need_full && c.anim.has_active() && c.dirty_list.len() > 0u64 {
+            for di in 0..c.dirty_list.len() {
+                let (_, d_opa) = c.anim.current_rect(c.dirty_list[di].win_id, osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 })
+                if d_opa < 255u8 { need_full = true; break }
+            }
+        }
+        if need_full {
             c.telemetry.full_frames += 1u64
-            osmund_wm.render.simd_fill_u32(mut c.fb, pal.bg)
+            osmund_wm_core.render.simd_fill_u32(mut c.fb, pal.bg)
 
             // 1. Background & Bottom Layer-Shell surfaces (wallpaper, desktop widgets)
             c.draw_layer_band(srv, 0u32)
@@ -1009,11 +1026,11 @@ pub fn Compositor.composite_and_present(
                     if c.windows[mi].rounding >= 0i32 { rnd = c.windows[mi].rounding }
                     gid = c.windows[mi].group_id
                 }
-                osmund_wm.render.draw_window_border(mut c.fb, c.width, c.height, frame, b, rnd, r.win_id == c.focused_win, pal)
+                osmund_wm_core.render.draw_window_border(mut c.fb, c.width, c.height, frame, b, rnd, r.win_id == c.focused_win, pal)
                 if gid != 0u32 && c.config.groupbar_enabled && c.mods.group_tabs_enabled {
                     if c.find_group_idx(gid) is .Some(gi) {
                         let g = c.groups[gi]
-                        osmund_wm.render.draw_groupbar(
+                        osmund_wm_core.render.draw_groupbar(
                             mut c.fb, c.width, c.height, frame,
                             g.members.len(), g.active_idx,
                             c.config.groupbar_height,
@@ -1023,7 +1040,7 @@ pub fn Compositor.composite_and_present(
                         )
                     }
                 }
-                let cr = osmund_wm.layout.Rect {
+                let cr = osmund_wm_core.layout.Rect {
                     x: frame.x + b, y: frame.y + b
                     w: std.num.max(frame.w - b * 2i32, 1i32)
                     h: std.num.max(frame.h - b * 2i32, 1i32)
@@ -1037,8 +1054,8 @@ pub fn Compositor.composite_and_present(
                 let w = c.windows[i]
                 if w.floating && (w.workspace == cur_ws || w.pinned) {
                     let rnd = if w.rounding >= 0i32 { w.rounding } else { pal.rounding }
-                    osmund_wm.render.draw_window_border(mut c.fb, c.width, c.height, w.float_rect, b, rnd, w.win_id == c.focused_win, pal)
-                    let cr = osmund_wm.layout.Rect {
+                    osmund_wm_core.render.draw_window_border(mut c.fb, c.width, c.height, w.float_rect, b, rnd, w.win_id == c.focused_win, pal)
+                    let cr = osmund_wm_core.layout.Rect {
                         x: w.float_rect.x + b, y: w.float_rect.y + b
                         w: std.num.max(w.float_rect.w - b * 2i32, 1i32)
                         h: std.num.max(w.float_rect.h - b * 2i32, 1i32)
@@ -1053,7 +1070,7 @@ pub fn Compositor.composite_and_present(
 
             // 5. Software Cursor Sprite (for nested Wayland & bare-metal DRM/KMS)
             if c.draw_cursor_enabled {
-                osmund_wm.render.draw_cursor(mut c.fb, c.width, c.height, c.input.cursor_x, c.input.cursor_y)
+                osmund_wm_core.render.draw_cursor(mut c.fb, c.width, c.height, c.input.cursor_x, c.input.cursor_y)
             }
             c.bg_dirty = false
         } else if c.dirty_list.len() > 0u64 {
@@ -1063,7 +1080,12 @@ pub fn Compositor.composite_and_present(
                 let d = c.dirty_list[di]
                 for ti in 0..c.tiled.len() {
                     if c.tiled[ti].win_id == d.win_id {
-                        let cr = c.tiled[ti].client
+                        let (frame, _) = c.anim.current_rect(d.win_id, c.tiled[ti].frame)
+                        let cr = osmund_wm_core.layout.Rect {
+                            x: frame.x + b, y: frame.y + b
+                            w: std.num.max(frame.w - b * 2i32, 1i32)
+                            h: std.num.max(frame.h - b * 2i32, 1i32)
+                        }
                         c.blit_one_surface(srv, d.win_id, cr, d.dmg_x, d.dmg_y, d.dmg_w, d.dmg_h, !d.full_surface, 255u8)
                         break
                     }
@@ -1304,13 +1326,13 @@ priv fn Compositor.handle_single_ipc(
 
     if cmd.starts_with("getoption ") {
         let opt = cmd[10u64..cmd.len()].trim()
-        return osmund_wm.hypr_config.get_option_json(c.config, opt)
+        return osmund_wm_core.hypr_config.get_option_json(c.config, opt)
     }
 
     if cmd == "reload" {
         if !c.config_path.is_empty() {
-            let fresh = osmund_wm.hypr_config.HyprConfig.default_osmund(c.config.palette.kind)
-            osmund_wm.hypr_config.load_hyprland_config(mut fresh, c.config_path, c.home_dir)
+            let fresh = osmund_wm_core.hypr_config.HyprConfig.default_osmund(c.config.palette.kind)
+            osmund_wm_core.hypr_config.load_hyprland_config(mut fresh, c.config_path, c.home_dir)
             c.config = move fresh
             c.anim.enabled = c.config.animations_enabled && c.mods.animations_mod_enabled
             c.apply_layout_to_clients(mut srv)
@@ -1332,7 +1354,7 @@ priv fn Compositor.handle_single_ipc(
         if sp < rest.len() {
             let k = rest[0u64..sp].trim()
             let v = rest[sp + 1u64..rest.len()].trim()
-            if osmund_wm.hypr_config.apply_keyword(mut c.config, k, v) {
+            if osmund_wm_core.hypr_config.apply_keyword(mut c.config, k, v) {
                 c.anim.enabled = c.config.animations_enabled && c.mods.animations_mod_enabled
                 c.apply_layout_to_clients(mut srv)
                 return "ok"
@@ -1352,7 +1374,7 @@ priv fn Compositor.handle_single_ipc(
     "unknown request"
 }
 
-priv fn parse_dir(arg: str) -> Option<osmund_wm.layout.Direction> {
+priv fn parse_dir(arg: str) -> Option<osmund_wm_core.layout.Direction> {
     if arg == "l" || arg == "left" { return .Some(.Left) }
     if arg == "r" || arg == "right" { return .Some(.Right) }
     if arg == "u" || arg == "up" { return .Some(.Up) }
@@ -1374,7 +1396,7 @@ pub fn Compositor.switch_workspace(
         c.prev_workspace = c.active_workspace
         c.active_workspace = ws
         c.monitors[c.focused_monitor].active_ws = ws
-        c.anim.start_workspace_slide(dir_sign, c.width, 160u64, osmund_wm.anim.Curve.obuntu_ease(), std.perf.now_ns())
+        c.anim.start_workspace_slide(dir_sign, c.width, 160u64, osmund_wm_core.anim.Curve.obuntu_ease(), std.perf.now_ns())
     }
     let wi = c.ws_idx()
     c.focused_win = c.ws_focused[wi]
@@ -1559,19 +1581,19 @@ pub fn Compositor.run_dispatcher(
     }
     if disp == "movefocus" || disp == "cyclenext" {
         let next = if disp == "movefocus" && parse_dir(arg) is .Some(dir) {
-            osmund_wm.layout.find_directional_neighbor(c.tiled, c.focused_win, dir)
+            osmund_wm_core.layout.find_directional_neighbor(c.tiled, c.focused_win, dir)
         } else {
             let delta = if arg == "prev" { -1i32 } else { 1i32 }
-            osmund_wm.layout.cycle_focus(c.tiled, c.focused_win, delta)
+            osmund_wm_core.layout.cycle_focus(c.tiled, c.focused_win, delta)
         }
         if next != 0u32 { c.focus_window_id(mut srv, mut ipc, next) }
         return "ok"
     }
     if disp == "swapwindow" || disp == "swapnext" || disp == "movewindow" {
         let neighbor = if parse_dir(arg) is .Some(dir) {
-            osmund_wm.layout.find_directional_neighbor(c.tiled, c.focused_win, dir)
+            osmund_wm_core.layout.find_directional_neighbor(c.tiled, c.focused_win, dir)
         } else {
-            osmund_wm.layout.cycle_focus(c.tiled, c.focused_win, 1i32)
+            osmund_wm_core.layout.cycle_focus(c.tiled, c.focused_win, 1i32)
         }
         if neighbor != 0u32 {
             let swapped = if c.is_master_layout() {
@@ -1629,7 +1651,7 @@ pub fn Compositor.run_dispatcher(
                 if gid == 0u32 {
                     let ngid = c.next_group_id
                     c.next_group_id += 1u32
-                    c.groups.push(osmund_wm.layout.WindowGroup.new(ngid, c.focused_win))
+                    c.groups.push(osmund_wm_core.layout.WindowGroup.new(ngid, c.focused_win))
                     c.windows[mi].group_id = ngid
                     ipc.broadcast_event("togglegroup>>1,${c.focused_win}")
                 } else {
@@ -1662,7 +1684,7 @@ pub fn Compositor.run_dispatcher(
     }
     if disp == "moveintogroup" {
         if c.focused_win != 0u32 && parse_dir(arg) is .Some(dir) {
-            let target = osmund_wm.layout.find_directional_neighbor(c.tiled, c.focused_win, dir)
+            let target = osmund_wm_core.layout.find_directional_neighbor(c.tiled, c.focused_win, dir)
             if target != 0u32 {
                 if c.find_window_meta(target) is .Some(ti) {
                     let tgid = c.windows[ti].group_id
@@ -1762,15 +1784,15 @@ pub fn Compositor.run_dispatcher(
         // sendshortcut, MODS, KEY, [window]
         let parts = arg.split(",")
         if parts.len() >= 2u64 && c.focused_win != 0u32 {
-            let mod_mask = osmund_wm.hypr_config.parse_mod_mask(parts[0u64])
-            let code = osmund_wm.input.hypr_key_to_evdev(parts[1u64])
+            let mod_mask = osmund_wm_core.hypr_config.parse_mod_mask(parts[0u64])
+            let code = osmund_wm_core.input.hypr_key_to_evdev(parts[1u64])
             if code != 0u32 {
                 let now_ms = (std.perf.now_ns() / 1_000_000u64).to_u32()
                 let dep = 0u32
-                if (mod_mask & osmund_wm.hypr_config.MOD_SHIFT) != 0u32 { dep |= 1u32 }
-                if (mod_mask & osmund_wm.hypr_config.MOD_CTRL) != 0u32 { dep |= 4u32 }
-                if (mod_mask & osmund_wm.hypr_config.MOD_ALT) != 0u32 { dep |= 8u32 }
-                if (mod_mask & osmund_wm.hypr_config.MOD_SUPER) != 0u32 { dep |= 64u32 }
+                if (mod_mask & osmund_wm_core.hypr_config.MOD_SHIFT) != 0u32 { dep |= 1u32 }
+                if (mod_mask & osmund_wm_core.hypr_config.MOD_CTRL) != 0u32 { dep |= 4u32 }
+                if (mod_mask & osmund_wm_core.hypr_config.MOD_ALT) != 0u32 { dep |= 8u32 }
+                if (mod_mask & osmund_wm_core.hypr_config.MOD_SUPER) != 0u32 { dep |= 64u32 }
                 srv.send_keyboard_modifiers(c.focused_win, dep, 0u32, 0u32)
                 srv.send_keyboard_key(c.focused_win, now_ms, code, true)
                 srv.send_keyboard_key(c.focused_win, now_ms + 1u32, code, false)
@@ -1786,7 +1808,7 @@ pub fn Compositor.run_dispatcher(
         } else if arg.starts_with("class:") {
             let pat = arg[6u64..arg.len()].trim()
             for i in 0..c.windows.len() {
-                if osmund_wm.regex.regex_match(pat, c.windows[i].app_id) {
+                if osmund_wm_core.regex.regex_match(pat, c.windows[i].app_id) {
                     c.focus_window_id(mut srv, mut ipc, c.windows[i].win_id)
                     break
                 }
@@ -1801,13 +1823,13 @@ pub fn Compositor.run_dispatcher(
     }
     if disp == "theme" {
         let next_kind = if arg == "dover" || arg == "light" {
-            osmund_wm.theme.ThemeKind.DoverChalk
+            osmund_wm_core.theme.ThemeKind.DoverChalk
         } else if arg == "admiralty" || arg == "dark" {
-            osmund_wm.theme.ThemeKind.AdmiraltyDark
+            osmund_wm_core.theme.ThemeKind.AdmiraltyDark
         } else {
-            osmund_wm.theme.toggle_theme(c.config.palette.kind)
+            osmund_wm_core.theme.toggle_theme(c.config.palette.kind)
         }
-        c.config.palette = osmund_wm.theme.palette_for(next_kind)
+        c.config.palette = osmund_wm_core.theme.palette_for(next_kind)
         c.bg_dirty = true
         c.damage_dirty = true
         return "ok"
@@ -1842,7 +1864,7 @@ pub fn Compositor.dump_ppm(c: Compositor, path: str) needs { std.sys.Fs } fails 
 }
 
 test "Compositor handles layer exclusive zones, Master+Dwindle layouts, and named special workspaces" {
-    let cfg = osmund_wm.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+    let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
     let comp = Compositor.new(
         CompositorInit {
             width: 1920i32, height: 1200i32, mon_name: "eDP-1", mon_desc: "BOE 0x0A34"
@@ -1858,14 +1880,14 @@ test "Compositor handles layer exclusive zones, Master+Dwindle layouts, and name
         width: 1920u32, height: 24u32, anchor: 13u32, exclusive_zone: 24i32
         m_top: 0i32, m_right: 0i32, m_bottom: 0i32, m_left: 0i32
         kb_interactivity: 0u32, no_anim: false
-        rect: osmund_wm.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 24i32 }
+        rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 24i32 }
     })
     comp.layers.push(LayerMeta {
         win_id: 101u32, layer: 2u32, namespace_name: "obuntu-dock"
         width: 800u32, height: 48u32, anchor: 2u32, exclusive_zone: 48i32
         m_top: 0i32, m_right: 0i32, m_bottom: 0i32, m_left: 0i32
         kb_interactivity: 0u32, no_anim: false
-        rect: osmund_wm.layout.Rect { x: 560i32, y: 1152i32, w: 800i32, h: 48i32 }
+        rect: osmund_wm_core.layout.Rect { x: 560i32, y: 1152i32, w: 800i32, h: 48i32 }
     })
     comp.recompute_layers()
     let wa = comp.work_area()

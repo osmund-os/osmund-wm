@@ -1,0 +1,127 @@
+/*
+ * Portable POSIX stub for `osmund_wm_win` so full workspace `blood check` & unit tests
+ * pass cleanly on Linux as well as Windows (where `win32_wm.c` is linked instead).
+ */
+
+#ifndef _WIN32
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t g_quit = 0;
+static void on_sig(int s) { (void)s; g_quit = 1; }
+
+void osw_win_install_ctrl_handler(void) {
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, on_sig);
+    signal(SIGTERM, on_sig);
+    g_quit = 0;
+}
+
+uint32_t osw_win_quit_requested(void) { return g_quit ? 1u : 0u; }
+void osw_win_sleep_ms(uint32_t ms) { usleep(ms * 1000u); }
+
+uint64_t osw_win_get_monitors(int32_t *out_rects, size_t out_len) {
+    if (!out_rects || out_len < 7u) return 0u;
+    out_rects[0] = 0; out_rects[1] = 0;
+    out_rects[2] = 1920; out_rects[3] = 1040;
+    out_rects[4] = 1920; out_rects[5] = 1080;
+    out_rects[6] = 1;
+    return 1u;
+}
+
+uint64_t osw_win_enum_windows(uint64_t *hwnds_out, size_t hwnds_len,
+                              uint32_t *pids_out, size_t pids_len,
+                              int32_t *rects_out, size_t rects_len) {
+    (void)hwnds_out; (void)hwnds_len;
+    (void)pids_out; (void)pids_len;
+    (void)rects_out; (void)rects_len;
+    return 0u;
+}
+
+void osw_win_get_window_meta(uint64_t hwnd_raw,
+                             uint8_t *title_buf, size_t title_cap, uint64_t *title_len,
+                             uint8_t *class_buf, size_t class_cap, uint64_t *class_len) {
+    (void)hwnd_raw; (void)title_buf; (void)title_cap; (void)class_buf; (void)class_cap;
+    if (title_len) *title_len = 0u;
+    if (class_len) *class_len = 0u;
+}
+
+uint64_t osw_win_get_foreground(void) { return 0u; }
+void osw_win_focus_window(uint64_t hwnd_raw) { (void)hwnd_raw; }
+void osw_win_close_window(uint64_t hwnd_raw) { (void)hwnd_raw; }
+void osw_win_show_window(uint64_t hwnd_raw, uint32_t visible) { (void)hwnd_raw; (void)visible; }
+void osw_win_set_window_rect(uint64_t hwnd_raw, int32_t x, int32_t y, int32_t w, int32_t h) {
+    (void)hwnd_raw; (void)x; (void)y; (void)w; (void)h;
+}
+void osw_win_set_dwm_theme(uint64_t hwnd_raw, uint32_t argb_color, uint32_t corner_pref) {
+    (void)hwnd_raw; (void)argb_color; (void)corner_pref;
+}
+uint32_t osw_win_register_hotkey(int32_t id, uint32_t hypr_mods, uint32_t vk) {
+    (void)id; (void)hypr_mods; (void)vk; return 0u;
+}
+int32_t osw_win_poll_hotkey(void) { return -1; }
+int32_t osw_win_spawn_cmd(const uint8_t *cmd, size_t cmd_len) { (void)cmd; (void)cmd_len; return -1; }
+
+int64_t osw_win_ipc_listen(uint16_t port, uint16_t *bound_port_out) {
+    if (bound_port_out) *bound_port_out = 0u;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, 32) < 0) {
+        close(fd);
+        return -1;
+    }
+    socklen_t alen = sizeof(addr);
+    if (getsockname(fd, (struct sockaddr *)&addr, &alen) == 0 && bound_port_out) {
+        *bound_port_out = ntohs(addr.sin_port);
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    return (int64_t)fd;
+}
+
+int32_t osw_win_ipc_accept_cmd(int64_t listen_sock, int64_t *client_out,
+                               uint8_t *buf, size_t cap, uint64_t *len_out) {
+    if (len_out) *len_out = 0u;
+    if (client_out) *client_out = -1;
+    if (listen_sock < 0) return 0;
+    int c = accept((int)listen_sock, NULL, NULL);
+    if (c < 0) return 0;
+    ssize_t n = read(c, buf, cap);
+    if (n <= 0) { close(c); return 0; }
+    if (client_out) *client_out = (int64_t)c;
+    if (len_out) *len_out = (uint64_t)n;
+    return 1;
+}
+
+void osw_win_ipc_reply_close(int64_t client_sock, const uint8_t *data, size_t len) {
+    if (client_sock < 0) return;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = write((int)client_sock, data + sent, len - sent);
+        if (n <= 0) break;
+        sent += (size_t)n;
+    }
+    close((int)client_sock);
+}
+
+void osw_win_ipc_close(int64_t sock) {
+    if (sock >= 0) close((int)sock);
+}
+
+#endif

@@ -1,0 +1,383 @@
+/*
+ * Native Win32 + DWM + Winsock2 Platform Shim for `osmund-wm` on Windows 10/11.
+ * Links strictly built-in Windows OS libraries (user32, dwmapi, gdi32, shell32, ws2_32).
+ * All layout, Hyprland 0.53 config/regex/mods, workspace/group state, and IPC
+ * dispatch logic runs in 100% pure zero-unsafe Bloodlang (`osmund_wm_core` + `osmund_wm_win`).
+ */
+
+#ifdef _WIN32
+
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <dwmapi.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+#ifndef DWMWA_CLOAKED
+#define DWMWA_CLOAKED 14
+#endif
+#ifndef DWMWA_EXTENDED_FRAME_BOUNDS
+#define DWMWA_EXTENDED_FRAME_BOUNDS 9
+#endif
+
+static volatile LONG g_win_quit = 0;
+static int g_wsa_ready = 0;
+
+static BOOL WINAPI on_console_ctrl(DWORD ctrl_type) {
+    (void)ctrl_type;
+    InterlockedExchange(&g_win_quit, 1);
+    return TRUE;
+}
+
+void osw_win_install_ctrl_handler(void) {
+    InterlockedExchange(&g_win_quit, 0);
+    SetConsoleCtrlHandler(on_console_ctrl, TRUE);
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (!g_wsa_ready) {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) g_wsa_ready = 1;
+    }
+}
+
+uint32_t osw_win_quit_requested(void) {
+    return InterlockedCompareExchange(&g_win_quit, 0, 0) ? 1u : 0u;
+}
+
+void osw_win_sleep_ms(uint32_t ms) {
+    Sleep(ms);
+}
+
+/* ---------------- Multi-Monitor Enumeration ---------------- */
+
+typedef struct {
+    int32_t *out;
+    uint64_t cap;
+    uint64_t count;
+} MonEnumCtx;
+
+static BOOL CALLBACK enum_mon_cb(HMONITOR hmon, HDC hdc, LPRECT lprc, LPARAM data) {
+    (void)hdc;
+    (void)lprc;
+    MonEnumCtx *ctx = (MonEnumCtx *)data;
+    if (ctx->count >= ctx->cap) return FALSE;
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hmon, &mi)) return TRUE;
+    int32_t *dst = ctx->out + ctx->count * 7u;
+    dst[0] = (int32_t)mi.rcWork.left;
+    dst[1] = (int32_t)mi.rcWork.top;
+    dst[2] = (int32_t)(mi.rcWork.right - mi.rcWork.left);
+    dst[3] = (int32_t)(mi.rcWork.bottom - mi.rcWork.top);
+    dst[4] = (int32_t)(mi.rcMonitor.right - mi.rcMonitor.left);
+    dst[5] = (int32_t)(mi.rcMonitor.bottom - mi.rcMonitor.top);
+    dst[6] = (mi.dwFlags & MONITORINFOF_PRIMARY) ? 1 : 0;
+    ctx->count++;
+    return TRUE;
+}
+
+/* Writes 7 i32s per monitor: work_x, work_y, work_w, work_h, full_w, full_h, is_primary */
+uint64_t osw_win_get_monitors(int32_t *out_rects, size_t out_len) {
+    if (!out_rects || out_len < 7u) return 0u;
+    MonEnumCtx ctx = { out_rects, (uint64_t)(out_len / 7u), 0u };
+    EnumDisplayMonitors(NULL, NULL, enum_mon_cb, (LPARAM)&ctx);
+    return ctx.count;
+}
+
+/* ---------------- Top-Level Window Enumeration ---------------- */
+
+typedef struct {
+    uint64_t *hwnds;
+    uint32_t *pids;
+    int32_t *rects;
+    uint64_t cap;
+    uint64_t count;
+} WinEnumCtx;
+
+static int is_manageable_window(HWND hwnd) {
+    if (!IsWindowVisible(hwnd)) return 0;
+    if (IsIconic(hwnd)) return 0;
+    HWND owner = GetWindow(hwnd, GW_OWNER);
+    if (owner != NULL) return 0;
+
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (ex & WS_EX_TOOLWINDOW) return 0;
+    if (ex & WS_EX_NOACTIVATE) return 0;
+
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if (style & WS_CHILD) return 0;
+
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return 0;
+    }
+
+    wchar_t cls[128];
+    int clen = GetClassNameW(hwnd, cls, 127);
+    if (clen <= 0) return 0;
+    cls[clen] = L'\0';
+    if (wcscmp(cls, L"Progman") == 0 ||
+        wcscmp(cls, L"WorkerW") == 0 ||
+        wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+        wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+        wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0) {
+        return 0;
+    }
+
+    int tlen = GetWindowTextLengthW(hwnd);
+    if (tlen <= 0) return 0;
+
+    RECT rc;
+    if (!GetWindowRect(hwnd, &rc)) return 0;
+    if ((rc.right - rc.left) < 40 || (rc.bottom - rc.top) < 30) return 0;
+    return 1;
+}
+
+static BOOL CALLBACK enum_win_cb(HWND hwnd, LPARAM data) {
+    WinEnumCtx *ctx = (WinEnumCtx *)data;
+    if (ctx->count >= ctx->cap) return FALSE;
+    if (!is_manageable_window(hwnd)) return TRUE;
+
+    RECT rc;
+    if (!GetWindowRect(hwnd, &rc)) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+
+    uint64_t idx = ctx->count;
+    ctx->hwnds[idx] = (uint64_t)(uintptr_t)hwnd;
+    ctx->pids[idx] = (uint32_t)pid;
+    ctx->rects[idx * 4u + 0u] = (int32_t)rc.left;
+    ctx->rects[idx * 4u + 1u] = (int32_t)rc.top;
+    ctx->rects[idx * 4u + 2u] = (int32_t)(rc.right - rc.left);
+    ctx->rects[idx * 4u + 3u] = (int32_t)(rc.bottom - rc.top);
+    ctx->count++;
+    return TRUE;
+}
+
+uint64_t osw_win_enum_windows(uint64_t *hwnds_out, size_t hwnds_len,
+                              uint32_t *pids_out, size_t pids_len,
+                              int32_t *rects_out, size_t rects_len) {
+    if (!hwnds_out || !pids_out || !rects_out) return 0u;
+    size_t cap = hwnds_len;
+    if (pids_len < cap) cap = pids_len;
+    if (rects_len / 4u < cap) cap = rects_len / 4u;
+    if (cap == 0u) return 0u;
+    WinEnumCtx ctx = { hwnds_out, pids_out, rects_out, (uint64_t)cap, 0u };
+    EnumWindows(enum_win_cb, (LPARAM)&ctx);
+    return ctx.count;
+}
+
+static uint64_t wide_to_utf8(const wchar_t *src, uint8_t *dst, size_t cap) {
+    if (!src || !dst || cap == 0u) return 0u;
+    int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, (char *)dst, (int)cap, NULL, NULL);
+    if (n <= 1) return 0u;
+    return (uint64_t)(n - 1);
+}
+
+void osw_win_get_window_meta(uint64_t hwnd_raw,
+                             uint8_t *title_buf, size_t title_cap, uint64_t *title_len,
+                             uint8_t *class_buf, size_t class_cap, uint64_t *class_len) {
+    if (title_len) *title_len = 0u;
+    if (class_len) *class_len = 0u;
+    HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
+    if (!IsWindow(hwnd)) return;
+
+    wchar_t tbuf[256];
+    tbuf[0] = L'\0';
+    GetWindowTextW(hwnd, tbuf, 255);
+    if (title_len) *title_len = wide_to_utf8(tbuf, title_buf, title_cap);
+
+    wchar_t cbuf[128];
+    cbuf[0] = L'\0';
+    GetClassNameW(hwnd, cbuf, 127);
+    if (class_len) *class_len = wide_to_utf8(cbuf, class_buf, class_cap);
+}
+
+uint64_t osw_win_get_foreground(void) {
+    return (uint64_t)(uintptr_t)GetForegroundWindow();
+}
+
+void osw_win_focus_window(uint64_t hwnd_raw) {
+    HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
+    if (!IsWindow(hwnd)) return;
+    ShowWindow(hwnd, SW_SHOWNA);
+    SetForegroundWindow(hwnd);
+    BringWindowToTop(hwnd);
+}
+
+void osw_win_close_window(uint64_t hwnd_raw) {
+    HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
+    if (IsWindow(hwnd)) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+}
+
+void osw_win_show_window(uint64_t hwnd_raw, uint32_t visible) {
+    HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
+    if (!IsWindow(hwnd)) return;
+    ShowWindow(hwnd, visible ? SW_SHOWNA : SW_HIDE);
+}
+
+/* Sets exact visual tiled rect compensating for Windows 10/11 DWM invisible frame margins. */
+void osw_win_set_window_rect(uint64_t hwnd_raw, int32_t x, int32_t y, int32_t w, int32_t h) {
+    HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
+    if (!IsWindow(hwnd) || w < 40 || h < 30) return;
+
+    RECT wr, fr;
+    int32_t pad_l = 0, pad_t = 0, pad_r = 0, pad_b = 0;
+    if (GetWindowRect(hwnd, &wr) &&
+        SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &fr, sizeof(fr)))) {
+        pad_l = (int32_t)(fr.left - wr.left);
+        pad_t = (int32_t)(fr.top - wr.top);
+        pad_r = (int32_t)(wr.right - fr.right);
+        pad_b = (int32_t)(wr.bottom - fr.bottom);
+    }
+
+    SetWindowPos(
+        hwnd,
+        NULL,
+        x - pad_l,
+        y - pad_t,
+        w + pad_l + pad_r,
+        h + pad_t + pad_b,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+    );
+}
+
+/* Native Windows 11 DWM border color (`0xAARRGGBB` -> `COLORREF 0x00BBGGRR`) & corner preference. */
+void osw_win_set_dwm_theme(uint64_t hwnd_raw, uint32_t argb_color, uint32_t corner_pref) {
+    HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
+    if (!IsWindow(hwnd)) return;
+    uint32_t r = (argb_color >> 16) & 0xFFu;
+    uint32_t g = (argb_color >> 8) & 0xFFu;
+    uint32_t b = argb_color & 0xFFu;
+    COLORREF cref = (COLORREF)((b << 16) | (g << 8) | r);
+    DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &cref, sizeof(cref));
+    DWORD pref = (DWORD)corner_pref;
+    DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref, sizeof(pref));
+}
+
+/* ---------------- Global Hotkeys & Process Spawn ---------------- */
+
+uint32_t osw_win_register_hotkey(int32_t id, uint32_t hypr_mods, uint32_t vk) {
+    UINT fs = MOD_NOREPEAT;
+    if (hypr_mods & 1u) fs |= MOD_SHIFT;
+    if (hypr_mods & 2u) fs |= MOD_CONTROL;
+    if (hypr_mods & 4u) fs |= MOD_ALT;
+    if (hypr_mods & 8u) fs |= MOD_WIN;
+    return RegisterHotKey(NULL, id, fs, vk) ? 1u : 0u;
+}
+
+int32_t osw_win_poll_hotkey(void) {
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+        if (msg.message == WM_HOTKEY) return (int32_t)msg.wParam;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return -1;
+}
+
+int32_t osw_win_spawn_cmd(const uint8_t *cmd, size_t cmd_len) {
+    if (!cmd || cmd_len == 0u || cmd_len > 2048u) return -1;
+    char full_u8[2100];
+    snprintf(full_u8, sizeof(full_u8), "cmd.exe /C %.*s", (int)cmd_len, (const char *)cmd);
+    wchar_t full_w[2100];
+    int wn = MultiByteToWideChar(CP_UTF8, 0, full_u8, -1, full_w, 2099);
+    if (wn <= 0) return -1;
+
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    if (!CreateProcessW(NULL, full_w, NULL, NULL, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, NULL, &si, &pi)) {
+        return -1;
+    }
+    DWORD pid = pi.dwProcessId;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int32_t)pid;
+}
+
+/* ---------------- Winsock2 Nonblocking TCP Loopback Hyprland IPC ---------------- */
+
+int64_t osw_win_ipc_listen(uint16_t port, uint16_t *bound_port_out) {
+    if (bound_port_out) *bound_port_out = 0u;
+    if (!g_wsa_ready) {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) g_wsa_ready = 1;
+    }
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return -1;
+    int yes = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&yes, sizeof(yes));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port);
+    if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(s, 32) != 0) {
+        closesocket(s);
+        return -1;
+    }
+    int alen = sizeof(addr);
+    if (getsockname(s, (struct sockaddr *)&addr, &alen) == 0 && bound_port_out) {
+        *bound_port_out = ntohs(addr.sin_port);
+    }
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    return (int64_t)s;
+}
+
+int32_t osw_win_ipc_accept_cmd(int64_t listen_sock, int64_t *client_out,
+                               uint8_t *buf, size_t cap, uint64_t *len_out) {
+    if (len_out) *len_out = 0u;
+    if (client_out) *client_out = -1;
+    if (listen_sock < 0) return 0;
+
+    SOCKET c = accept((SOCKET)listen_sock, NULL, NULL);
+    if (c == INVALID_SOCKET) return 0;
+
+    /* Set brief receive timeout so client commands finish cleanly */
+    DWORD tv = 500;
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+    u_long blocking = 0;
+    ioctlsocket(c, FIONBIO, &blocking);
+
+    int n = recv(c, (char *)buf, (int)cap, 0);
+    if (n <= 0) {
+        closesocket(c);
+        return 0;
+    }
+    if (client_out) *client_out = (int64_t)c;
+    if (len_out) *len_out = (uint64_t)n;
+    return 1;
+}
+
+void osw_win_ipc_reply_close(int64_t client_sock, const uint8_t *data, size_t len) {
+    if (client_sock < 0) return;
+    SOCKET c = (SOCKET)client_sock;
+    size_t sent = 0;
+    while (sent < len) {
+        int n = send(c, (const char *)(data + sent), (int)(len - sent), 0);
+        if (n <= 0) break;
+        sent += (size_t)n;
+    }
+    closesocket(c);
+}
+
+void osw_win_ipc_close(int64_t sock) {
+    if (sock >= 0) closesocket((SOCKET)sock);
+}
+
+#endif /* _WIN32 */

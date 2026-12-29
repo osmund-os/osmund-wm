@@ -9,7 +9,7 @@
 ///  - Legacy single-line `windowrulev2`, `windowrule`, `layerrule`
 ///  - `monitor = ...`, `env = KEY,VAL`, `workspace = ...`, `exec-once`, `exec`
 ///  - `bind`, `bindl`, `binde`, `bindr`, `bindm`, `bindel`, `unbind`, `submap`
-namespace osmund_wm.hypr_config
+namespace osmund_wm_core.hypr_config
 
 pub const MOD_SHIFT: u32 = 1u32
 pub const MOD_CTRL: u32 = 2u32
@@ -148,7 +148,7 @@ pub struct WorkspaceRule {
 }
 
 pub struct HyprConfig {
-    pub palette: osmund_wm.theme.Palette
+    pub palette: osmund_wm_core.theme.Palette
     pub layout_name: str
     pub kb_layout: str
     pub kb_variant: str
@@ -196,6 +196,8 @@ pub struct HyprConfig {
     pub cursor_no_warps: bool
     // Collections
     pub vars: Map<str, str>
+    priv sorted_var_keys: Vec<str>
+    priv vars_dirty: bool
     pub envs: Vec<EnvVar>
     pub monitors: Vec<MonitorConfig>
     pub workspace_rules: Vec<WorkspaceRule>
@@ -207,8 +209,8 @@ pub struct HyprConfig {
     pub sources_loaded: u32
 }
 
-pub fn HyprConfig.default_osmund(kind: osmund_wm.theme.ThemeKind) -> HyprConfig {
-    let pal = osmund_wm.theme.palette_for(kind)
+pub fn HyprConfig.default_osmund(kind: osmund_wm_core.theme.ThemeKind) -> HyprConfig {
+    let pal = osmund_wm_core.theme.palette_for(kind)
     let cfg = HyprConfig {
         palette: pal
         layout_name: "dwindle"
@@ -258,17 +260,21 @@ pub fn HyprConfig.default_osmund(kind: osmund_wm.theme.ThemeKind) -> HyprConfig 
         focus_on_activate: true
         cursor_no_warps: true
         vars: Map.new()
-        envs: Vec.new()
-        monitors: Vec.new()
-        workspace_rules: Vec.new()
-        binds: Vec.new()
-        window_rules: Vec.new()
-        layer_rules: Vec.new()
-        exec_once: Vec.new()
+        sorted_var_keys: Vec.with_capacity(24u64)
+        vars_dirty: true
+        envs: Vec.with_capacity(16u64)
+        monitors: Vec.with_capacity(4u64)
+        workspace_rules: Vec.with_capacity(8u64)
+        binds: Vec.with_capacity(64u64)
+        window_rules: Vec.with_capacity(24u64)
+        layer_rules: Vec.with_capacity(8u64)
+        exec_once: Vec.with_capacity(24u64)
         exec_always: Vec.new()
         sources_loaded: 0u32
     }
     cfg.vars.insert("$$mod", "SUPER")
+    cfg.sorted_var_keys.push("$$mod")
+    cfg.vars_dirty = false
     cfg
 }
 
@@ -277,19 +283,23 @@ priv fn parse_bool(val: str) -> bool {
     v == "true" || v == "yes" || v == "on" || v == "1"
 }
 
-priv fn expand_vars(vars: Map<str, str>, input: str) -> str {
+priv fn expand_vars_cached(mut cfg: HyprConfig, input: str) -> str {
     if !input.contains("$$") { return input.clone() }
+    if cfg.vars_dirty {
+        let keys = cfg.vars.keys_view()
+        cfg.sorted_var_keys.clear()
+        for i in 0..keys.len() { cfg.sorted_var_keys.push(keys[i].clone()) }
+        cfg.sorted_var_keys.sort_by { a, b => b.len().cmp(a.len()) }
+        cfg.vars_dirty = false
+    }
     let out = input.clone()
-    let keys = vars.keys_view()
-    let sorted: Vec<str> = Vec.with_capacity(keys.len())
-    for i in 0..keys.len() { sorted.push(keys[i].clone()) }
-    sorted.sort_by { a, b => b.len().cmp(a.len()) }
-    for i in 0..sorted.len() {
-        let k = sorted[i]
+    for i in 0..cfg.sorted_var_keys.len() {
+        let k = cfg.sorted_var_keys[i]
         if out.contains(k) {
-            if vars.get_view(k) is .Some(v) {
+            if cfg.vars.get_view(k) is .Some(v) {
                 out = out.replace(k, v)
             }
+            if !out.contains("$$") { break }
         }
     }
     out
@@ -431,9 +441,11 @@ priv fn apply_rule_effect(mut rule: WindowRule, eff: str) {
 }
 
 priv fn section_path(stack: [str]) -> str {
-    if stack.is_empty() { return "" }
+    let n = stack.len()
+    if n == 0u64 { return "" }
+    if n == 1u64 { return stack[0u64].clone() }
     let out = stack[0u64].clone()
-    for i in 1..stack.len() {
+    for i in 1..n {
         out.push(":")
         out.push(stack[i])
     }
@@ -484,10 +496,11 @@ pub fn parse_config_text(mut cfg: HyprConfig, text: str, home: str, mut pending_
         if eq >= body.len() { continue }
         let key = body[0u64..eq].trim()
         let raw_val = body[eq + 1u64..body.len()].trim()
-        let val = expand_vars(cfg.vars, raw_val)
+        let val = expand_vars_cached(mut cfg, raw_val)
 
         if key.starts_with("$$") {
             cfg.vars.insert(key, val)
+            cfg.vars_dirty = true
             continue
         }
 
@@ -713,7 +726,7 @@ priv fn apply_scoped_setting(mut cfg: HyprConfig, full_key: str, val: str) {
         let toks = val.split(" ")
         let first_set = false
         for ti in 0..toks.len() {
-            if osmund_wm.theme.parse_hypr_color(toks[ti]) is .Some(col) {
+            if osmund_wm_core.theme.parse_hypr_color(toks[ti]) is .Some(col) {
                 if !first_set {
                     cfg.palette.active_border_a = col
                     cfg.palette.active_border_b = col
@@ -725,7 +738,7 @@ priv fn apply_scoped_setting(mut cfg: HyprConfig, full_key: str, val: str) {
             }
         }
     } else if full_key == "general:col.inactive_border" {
-        if osmund_wm.theme.parse_hypr_color(val) is .Some(col) {
+        if osmund_wm_core.theme.parse_hypr_color(val) is .Some(col) {
             cfg.palette.inactive_border = col
         }
     } else if full_key == "decoration:rounding" {
@@ -775,19 +788,19 @@ priv fn apply_scoped_setting(mut cfg: HyprConfig, full_key: str, val: str) {
     } else if full_key == "master:orientation" {
         cfg.master_orientation = val.clone()
     } else if full_key == "group:col.border_active" {
-        if osmund_wm.theme.parse_hypr_color(val) is .Some(col) { cfg.group_border_active = col }
+        if osmund_wm_core.theme.parse_hypr_color(val) is .Some(col) { cfg.group_border_active = col }
     } else if full_key == "group:col.border_inactive" {
-        if osmund_wm.theme.parse_hypr_color(val) is .Some(col) { cfg.group_border_inactive = col }
+        if osmund_wm_core.theme.parse_hypr_color(val) is .Some(col) { cfg.group_border_inactive = col }
     } else if full_key == "group:groupbar:enabled" {
         cfg.groupbar_enabled = parse_bool(val)
     } else if full_key == "group:groupbar:height" {
         cfg.groupbar_height = (std.num.parse_i64(val) ?? cfg.groupbar_height.to_i64()).to_i32()
     } else if full_key == "group:groupbar:col.active" {
-        if osmund_wm.theme.parse_hypr_color(val) is .Some(col) { cfg.groupbar_active_bg = col }
+        if osmund_wm_core.theme.parse_hypr_color(val) is .Some(col) { cfg.groupbar_active_bg = col }
     } else if full_key == "group:groupbar:col.inactive" {
-        if osmund_wm.theme.parse_hypr_color(val) is .Some(col) { cfg.groupbar_inactive_bg = col }
+        if osmund_wm_core.theme.parse_hypr_color(val) is .Some(col) { cfg.groupbar_inactive_bg = col }
     } else if full_key == "group:groupbar:text_color" {
-        if osmund_wm.theme.parse_hypr_color(val) is .Some(col) { cfg.groupbar_text_color = col }
+        if osmund_wm_core.theme.parse_hypr_color(val) is .Some(col) { cfg.groupbar_text_color = col }
     } else if full_key == "animations:enabled" {
         cfg.animations_enabled = parse_bool(val)
     } else if full_key == "animations:bezier" {

@@ -4,7 +4,7 @@
 /// Maps Linux evdev scancodes (`<linux/input-event-codes.h>`) to Hyprland bind names,
 /// tracks modifier state, matches active submap + session-lock rules (`bind`/`bindl`/`bindr`/`bindm`),
 /// and converts `sendshortcut` key names back to evdev scancodes.
-namespace osmund_wm.input
+namespace osmund_wm_core.input
 
 pub const BTN_LEFT: u32 = 272u32
 pub const BTN_RIGHT: u32 = 273u32
@@ -42,7 +42,7 @@ pub struct InputState {
     pub drag_win_id: u32
     pub drag_start_x: i32
     pub drag_start_y: i32
-    pub drag_orig_rect: osmund_wm.layout.Rect
+    pub drag_orig_rect: osmund_wm_core.layout.Rect
     pub active_submap: str
 }
 
@@ -57,7 +57,7 @@ pub fn InputState.new(w: i32, h: i32) -> InputState {
         drag_win_id: 0u32
         drag_start_x: 0i32
         drag_start_y: 0i32
-        drag_orig_rect: osmund_wm.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+        drag_orig_rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
         active_submap: ""
     }
 }
@@ -65,13 +65,13 @@ pub fn InputState.new(w: i32, h: i32) -> InputState {
 /// Updates tracked modifier mask when an evdev modifier key changes. Returns `true` if modifier changed.
 pub fn InputState.update_modifier(mut st: InputState, keycode: u32, pressed: bool) -> bool {
     let bit = if keycode == KEY_LSHIFT || keycode == KEY_RSHIFT {
-        osmund_wm.hypr_config.MOD_SHIFT
+        osmund_wm_core.hypr_config.MOD_SHIFT
     } else if keycode == KEY_LCTRL || keycode == KEY_RCTRL {
-        osmund_wm.hypr_config.MOD_CTRL
+        osmund_wm_core.hypr_config.MOD_CTRL
     } else if keycode == KEY_LALT || keycode == KEY_RALT {
-        osmund_wm.hypr_config.MOD_ALT
+        osmund_wm_core.hypr_config.MOD_ALT
     } else if keycode == KEY_LWIN || keycode == KEY_RWIN {
-        osmund_wm.hypr_config.MOD_SUPER
+        osmund_wm_core.hypr_config.MOD_SUPER
     } else if keycode == KEY_CAPSLOCK {
         if pressed { st.caps_locked = !st.caps_locked }
         return true
@@ -85,10 +85,10 @@ pub fn InputState.update_modifier(mut st: InputState, keycode: u32, pressed: boo
 /// Converts tracked Hyprland mod mask to XKB `mods_depressed` bitmask (`Shift=1, Ctrl=4, Mod1=8, Mod4=64`).
 pub fn InputState.xkb_depressed(st: InputState) -> u32 {
     let out = 0u32
-    if (st.mods & osmund_wm.hypr_config.MOD_SHIFT) != 0u32 { out |= 1u32 }
-    if (st.mods & osmund_wm.hypr_config.MOD_CTRL) != 0u32 { out |= 4u32 }
-    if (st.mods & osmund_wm.hypr_config.MOD_ALT) != 0u32 { out |= 8u32 }
-    if (st.mods & osmund_wm.hypr_config.MOD_SUPER) != 0u32 { out |= 64u32 }
+    if (st.mods & osmund_wm_core.hypr_config.MOD_SHIFT) != 0u32 { out |= 1u32 }
+    if (st.mods & osmund_wm_core.hypr_config.MOD_CTRL) != 0u32 { out |= 4u32 }
+    if (st.mods & osmund_wm_core.hypr_config.MOD_ALT) != 0u32 { out |= 8u32 }
+    if (st.mods & osmund_wm_core.hypr_config.MOD_SUPER) != 0u32 { out |= 64u32 }
     out
 }
 
@@ -221,7 +221,7 @@ pub struct KeyMatchCtx {
 
 /// Finds a matching Hyprland keybinding index in `binds` for `(ctx, submap)`.
 pub fn match_keybind(
-    binds: [osmund_wm.hypr_config.KeyBind],
+    binds: [osmund_wm_core.hypr_config.KeyBind],
     ctx: KeyMatchCtx,
     submap: str,
 ) -> Option<u64> {
@@ -250,12 +250,12 @@ pub fn match_keybind(
 test "evdev keycode engine tracks modifiers and matches Obuntu Hyprland binds" {
     let st = InputState.new(1920i32, 1080i32)
     assert st.update_modifier(KEY_LWIN, true)
-    assert st.mods == osmund_wm.hypr_config.MOD_SUPER
+    assert st.mods == osmund_wm_core.hypr_config.MOD_SUPER
     assert st.xkb_depressed() == 64u32
 
-    let binds: Vec<osmund_wm.hypr_config.KeyBind> = [
-        osmund_wm.hypr_config.KeyBind {
-            mods: osmund_wm.hypr_config.MOD_SUPER
+    let binds: Vec<osmund_wm_core.hypr_config.KeyBind> = [
+        osmund_wm_core.hypr_config.KeyBind {
+            mods: osmund_wm_core.hypr_config.MOD_SUPER
             key: "Q"
             dispatcher: "killactive"
             arg: ""

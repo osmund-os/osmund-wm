@@ -3,7 +3,7 @@
 /// Zero-unsafe, zero-allocation hot-path BSP/dwindle tree with generational slot
 /// handles `(index, gen)`, true 2D geometric directional focus/swap (`l/r/u/d`),
 /// split toggle, and `@overflow(wrap)` trap-free inner loops.
-namespace osmund_wm.layout
+namespace osmund_wm_core.layout
 
 pub const INVALID_SLOT: u32 = 0xFFFFFFFFu32
 pub const DEFAULT_RATIO_BP: i32 = 5000i32

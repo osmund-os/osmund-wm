@@ -1,0 +1,848 @@
+/// `osmund-wm-win` — Native Windows 10/11 Hyprland-Compatible Tiling Window Manager
+///
+/// 100% Pure Safe Bloodlang — ZERO `std.Unsafe`, zero third-party DLLs.
+/// Shares the exact `osmund_wm_core` engine with Linux `osmund-wm`:
+///  - `@budget(max_heap_allocs: 0)` BSP/Dwindle & Master-Stack tiling layouts
+///  - Tabbed Window Groups + 10 numbered workspaces + arbitrary named special workspaces
+///  - Full Hyprland 0.53 config (`hyprland.conf`, `windowrule { ... }`, regex, mods)
+///  - Native Windows 11 DWM active/inactive borders (Admiralty Dark / Dover Chalk) & rounded corners
+///  - Multi-monitor work area (`EnumDisplayMonitors` + `rcWork` taskbar awareness)
+///  - Global Hyprland hotkeys (`RegisterHotKey`) + `CreateProcessW` `exec`/`exec-once`
+///  - Full Hyprland IPC over loopback TCP (`127.0.0.1:<port>`) compatible with `osmund-wm-mcp.exe`
+///  - Safe `--dry-run` inspection mode (zero desktop disturbance) + `--bench-layout`/`--bench-simd`/`--bench-damage`
+namespace osmund_wm_win
+
+pub extern service Win32Platform {
+    fn install_ctrl_handler() = "osw_win_install_ctrl_handler"
+    fn quit_requested() -> u32 = "osw_win_quit_requested"
+    fn sleep_ms(ms: u32) = "osw_win_sleep_ms"
+    fn get_monitors(mut out_rects: [i32]) -> u64 = "osw_win_get_monitors"
+    fn enum_windows(
+        mut hwnds_out: [u64],
+        mut pids_out: [u32],
+        mut rects_out: [i32],
+    ) -> u64 = "osw_win_enum_windows"
+    fn get_window_meta(
+        hwnd: u64,
+        mut title_buf: [u8],
+        mut title_len: u64,
+        mut class_buf: [u8],
+        mut class_len: u64,
+    ) = "osw_win_get_window_meta"
+    fn get_foreground() -> u64 = "osw_win_get_foreground"
+    fn focus_window(hwnd: u64) = "osw_win_focus_window"
+    fn close_window(hwnd: u64) = "osw_win_close_window"
+    fn show_window(hwnd: u64, visible: u32) = "osw_win_show_window"
+    fn set_window_rect(hwnd: u64, x: i32, y: i32, w: i32, h: i32) = "osw_win_set_window_rect"
+    fn set_dwm_theme(hwnd: u64, argb_color: u32, corner_pref: u32) = "osw_win_set_dwm_theme"
+    fn register_hotkey(id: i32, hypr_mods: u32, vk: u32) -> u32 = "osw_win_register_hotkey"
+    fn poll_hotkey() -> i32 = "osw_win_poll_hotkey"
+    fn spawn_cmd(cmd: [u8]) -> i32 = "osw_win_spawn_cmd"
+    fn ipc_listen(port: u16, mut bound_port_out: u16) -> i64 = "osw_win_ipc_listen"
+    fn ipc_accept_cmd(
+        listen_sock: i64,
+        mut client_out: i64,
+        mut buf: [u8],
+        mut len_out: u64,
+    ) -> i32 = "osw_win_ipc_accept_cmd"
+    fn ipc_reply_close(client_sock: i64, data: [u8]) = "osw_win_ipc_reply_close"
+    fn ipc_close(sock: i64) = "osw_win_ipc_close"
+}
+
+priv const WS_COUNT: u64 = 16u64
+
+priv struct WinMonitor {
+    id: u32
+    name: str
+    work: osmund_wm_core.layout.Rect
+    full_w: i32
+    full_h: i32
+    primary: bool
+}
+
+priv struct ManagedWin {
+    win_id: u32
+    hwnd: u64
+    pid: u32
+    workspace: u32
+    title: str
+    class_name: str
+    floating: bool
+    fullscreen: bool
+    pinned: bool
+    hidden_by_wm: bool
+    group_id: u32
+    rect: osmund_wm_core.layout.Rect
+}
+
+priv struct WinCompositor {
+    monitors: Vec<WinMonitor>
+    active_ws: u32
+    prev_ws: u32
+    special_visible: bool
+    active_special_name: str
+    special_names: Map<str, u32>
+    next_special_slot: u32
+    config: osmund_wm_core.hypr_config.HyprConfig
+    config_path: str
+    home_dir: str
+    mods: osmund_wm_core.mods.ModEngine
+    ws_trees: Vec<osmund_wm_core.layout.DwindleTree>
+    ws_masters: Vec<osmund_wm_core.layout.MasterLayout>
+    ws_focused: [u32; 16]
+    groups: Vec<osmund_wm_core.layout.WindowGroup>
+    next_group_id: u32
+    next_win_id: u32
+    tiled: Vec<osmund_wm_core.layout.TiledRect>
+    windows: Vec<ManagedWin>
+    focused_win: u32
+    dry_run: bool
+    running: bool
+    layout_runs: u64
+    layout_total_ns: u64
+    ipc_commands: u64
+}
+
+priv fn WinCompositor.new(
+    move config: osmund_wm_core.hypr_config.HyprConfig,
+    config_path: str,
+    home_dir: str,
+    dry_run: bool,
+) -> WinCompositor {
+    let trees: Vec<osmund_wm_core.layout.DwindleTree> = Vec.with_capacity(WS_COUNT)
+    let masters: Vec<osmund_wm_core.layout.MasterLayout> = Vec.with_capacity(WS_COUNT)
+    let is_new_master = config.master_new_status == "master"
+    for _ in 0..WS_COUNT {
+        trees.push(osmund_wm_core.layout.DwindleTree.new())
+        masters.push(osmund_wm_core.layout.MasterLayout.new(config.master_mfact, is_new_master, config.master_orientation))
+    }
+    let smap: Map<str, u32> = Map.new()
+    smap.insert("scratchpad", 0u32)
+    smap.insert("dropdown", 11u32)
+    WinCompositor {
+        monitors: Vec.new()
+        active_ws: 1u32
+        prev_ws: 1u32
+        special_visible: false
+        active_special_name: "scratchpad"
+        special_names: smap
+        next_special_slot: 12u32
+        config: move config
+        config_path: config_path.clone()
+        home_dir: home_dir.clone()
+        mods: osmund_wm_core.mods.ModEngine.new()
+        ws_trees: trees
+        ws_masters: masters
+        ws_focused: [0u32; 16]
+        groups: Vec.with_capacity(8u64)
+        next_group_id: 1u32
+        next_win_id: 1u32
+        tiled: Vec.with_capacity(64u64)
+        windows: Vec.with_capacity(32u64)
+        focused_win: 0u32
+        dry_run: dry_run
+        running: true
+        layout_runs: 0u64
+        layout_total_ns: 0u64
+        ipc_commands: 0u64
+    }
+}
+
+priv fn WinCompositor.ws_idx(c: WinCompositor) -> u64 {
+    if c.special_visible {
+        if c.special_names.lookup(c.active_special_name) is .Some(slot) { return slot.to_u64() }
+        return 0u64
+    }
+    std.num.clamp(c.active_ws.to_u64(), 1u64, 10u64)
+}
+
+priv fn WinCompositor.primary_work_area(c: WinCompositor) -> osmund_wm_core.layout.Rect {
+    for i in 0..c.monitors.len() {
+        if c.monitors[i].primary { return c.monitors[i].work }
+    }
+    if !c.monitors.is_empty() { return c.monitors[0u64].work }
+    osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1040i32 }
+}
+
+priv fn WinCompositor.refresh_monitors(mut c: WinCompositor) needs { Win32Platform } {
+    let raw: [i32; 56] = [0i32; 56] // up to 8 monitors x 7 i32s
+    let cnt = Win32Platform.get_monitors(mut raw)
+    c.monitors.clear()
+    for i in 0..cnt {
+        let base = i * 7u64
+        c.monitors.push(WinMonitor {
+            id: i.to_u32()
+            name: "DISPLAY-${i + 1u64}"
+            work: osmund_wm_core.layout.Rect {
+                x: raw[base]
+                y: raw[base + 1u64]
+                w: std.num.max(raw[base + 2u64], 320i32)
+                h: std.num.max(raw[base + 3u64], 240i32)
+            }
+            full_w: std.num.max(raw[base + 4u64], 320i32)
+            full_h: std.num.max(raw[base + 5u64], 240i32)
+            primary: raw[base + 6u64] != 0i32
+        })
+    }
+    if c.monitors.is_empty() {
+        c.monitors.push(WinMonitor {
+            id: 0u32
+            name: "DISPLAY-1"
+            work: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1040i32 }
+            full_w: 1920i32
+            full_h: 1080i32
+            primary: true
+        })
+    }
+}
+
+priv fn WinCompositor.find_by_hwnd(c: WinCompositor, hwnd: u64) -> Option<u64> {
+    for i in 0..c.windows.len() {
+        if c.windows[i].hwnd == hwnd { return .Some(i) }
+    }
+    .None
+}
+
+priv fn WinCompositor.find_by_id(c: WinCompositor, win_id: u32) -> Option<u64> {
+    for i in 0..c.windows.len() {
+        if c.windows[i].win_id == win_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn WinCompositor.sync_live_windows(mut c: WinCompositor) needs { Win32Platform } {
+    let hwnds: [u64; 64] = [0u64; 64]
+    let pids: [u32; 64] = [0u32; 64]
+    let rects: [i32; 256] = [0i32; 256]
+    let count = Win32Platform.enum_windows(mut hwnds, mut pids, mut rects)
+
+    let tbuf: [u8; 256] = [0u8; 256]
+    let cbuf: [u8; 128] = [0u8; 128]
+    let work = c.primary_work_area()
+    let wi = c.ws_idx()
+    let changed = false
+
+    // Add newly discovered visible Win32 windows
+    for i in 0..count {
+        let h = hwnds[i]
+        if c.find_by_hwnd(h) is .None {
+            let tlen: u64 = 0u64
+            let clen: u64 = 0u64
+            Win32Platform.get_window_meta(h, mut tbuf, mut tlen, mut cbuf, mut clen)
+            let title = if tlen > 0u64 {
+                try { std.text.from_utf8_slice(tbuf[0u64..tlen])? } catch { _ => "" }
+            } else { "" }
+            let cls = if clen > 0u64 {
+                try { std.text.from_utf8_slice(cbuf[0u64..clen])? } catch { _ => "" }
+            } else { "" }
+
+            let eval = c.mods.evaluate_window_rules(
+                c.config.window_rules,
+                cls,
+                title,
+                false,
+                work.w,
+                work.h,
+            )
+            let wid = c.next_win_id
+            c.next_win_id += 1u32
+            let rb = i * 4u64
+            let cur_r = osmund_wm_core.layout.Rect {
+                x: rects[rb]
+                y: rects[rb + 1u64]
+                w: rects[rb + 2u64]
+                h: rects[rb + 3u64]
+            }
+            let is_float = eval.floating || eval.pinned
+            c.windows.push(ManagedWin {
+                win_id: wid
+                hwnd: h
+                pid: pids[i]
+                workspace: wi.to_u32()
+                title: title
+                class_name: cls
+                floating: is_float
+                fullscreen: eval.fullscreen
+                pinned: eval.pinned
+                hidden_by_wm: false
+                group_id: 0u32
+                rect: cur_r
+            })
+            if !is_float {
+                let _ = c.ws_trees[wi].insert_window(wid, c.ws_focused[wi], work)
+                c.ws_masters[wi].insert_window(wid)
+            }
+            if c.focused_win == 0u32 {
+                c.focused_win = wid
+                c.ws_focused[wi] = wid
+                c.mods.on_focus(wid)
+            }
+            changed = true
+        }
+    }
+
+    // Track current Windows foreground window
+    let fg = Win32Platform.get_foreground()
+    if fg != 0u64 {
+        if c.find_by_hwnd(fg) is .Some(fi) {
+            let fwid = c.windows[fi].win_id
+            if fwid != c.focused_win {
+                c.focused_win = fwid
+                c.ws_focused[wi] = fwid
+                c.mods.on_focus(fwid)
+                changed = true
+            }
+        }
+    }
+
+    if changed { c.recompute_and_apply() }
+}
+
+priv fn WinCompositor.recompute_and_apply(mut c: WinCompositor) needs { Win32Platform } {
+    let t0 = std.perf.now_ns()
+    let work = c.primary_work_area()
+    let wi = c.ws_idx()
+    let is_master = c.config.layout_name == "master"
+    let cnt = if is_master { c.ws_masters[wi].windows.len().to_u32() } else { c.ws_trees[wi].window_count }
+    let (g_in, g_out) = c.mods.effective_gaps(c.config.palette.gaps_in, c.config.palette.gaps_out, cnt)
+
+    if is_master {
+        c.ws_masters[wi].recompute(work, g_in, g_out, 0i32, mut c.tiled)
+    } else {
+        c.ws_trees[wi].recompute(work, g_in, g_out, 0i32, mut c.tiled)
+    }
+
+    let dt = std.perf.now_ns() - t0
+    c.layout_runs += 1u64
+    c.layout_total_ns += dt
+
+    if c.dry_run { return }
+
+    let cur_ws = wi.to_u32()
+    let corner_pref: u32 = if c.config.palette.rounding > 0i32 { 2u32 } else { 1u32 } // DWMWCP_ROUND / DONOTROUND
+    for i in 0..c.windows.len() {
+        let on_ws = c.windows[i].workspace == cur_ws || c.windows[i].pinned
+        if !on_ws {
+            if !c.windows[i].hidden_by_wm {
+                Win32Platform.show_window(c.windows[i].hwnd, 0u32)
+                c.windows[i].hidden_by_wm = true
+            }
+        } else {
+            if c.windows[i].hidden_by_wm {
+                Win32Platform.show_window(c.windows[i].hwnd, 1u32)
+                c.windows[i].hidden_by_wm = false
+            }
+            let active = c.windows[i].win_id == c.focused_win
+            let bcol = if active { c.config.palette.active_border_a } else { c.config.palette.inactive_border }
+            Win32Platform.set_dwm_theme(c.windows[i].hwnd, bcol, corner_pref)
+        }
+    }
+    for i in 0..c.tiled.len() {
+        let tr = c.tiled[i]
+        if c.find_by_id(tr.win_id) is .Some(mi) {
+            c.windows[mi].rect = tr.frame
+            Win32Platform.set_window_rect(c.windows[mi].hwnd, tr.frame.x, tr.frame.y, tr.frame.w, tr.frame.h)
+        }
+    }
+}
+
+priv fn WinCompositor.restore_all_windows(mut c: WinCompositor) needs { Win32Platform } {
+    if c.dry_run { return }
+    for i in 0..c.windows.len() {
+        if c.windows[i].hidden_by_wm {
+            Win32Platform.show_window(c.windows[i].hwnd, 1u32)
+            c.windows[i].hidden_by_wm = false
+        }
+    }
+}
+
+priv fn json_esc(s: str) -> str {
+    if !s.contains("\"") && !s.contains("\\") { return s.clone() }
+    s.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+priv fn parse_dir(arg: str) -> Option<osmund_wm_core.layout.Direction> {
+    if arg == "l" || arg == "left" { return .Some(.Left) }
+    if arg == "r" || arg == "right" { return .Some(.Right) }
+    if arg == "u" || arg == "up" { return .Some(.Up) }
+    if arg == "d" || arg == "down" { return .Some(.Down) }
+    .None
+}
+
+priv fn WinCompositor.handle_ipc(mut c: WinCompositor, raw_cmd: str) -> str needs { Win32Platform, std.sys.Fs } {
+    let trimmed = raw_cmd.trim()
+    if trimmed.starts_with("[[BATCH]]") {
+        let rest = trimmed[9u64..trimmed.len()].trim()
+        let parts = rest.split(";")
+        let out = std.bytes.Bytes.new()
+        for i in 0..parts.len() {
+            let sub = parts[i].trim()
+            if sub.is_empty() { continue }
+            if out.len() > 0u64 { out.push_str("\n\n\n") }
+            out.push_str(c.handle_single_ipc(sub))
+        }
+        return out.to_str() ?? "ok"
+    }
+    c.handle_single_ipc(trimmed)
+}
+
+priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> str needs { Win32Platform, std.sys.Fs } {
+    c.ipc_commands += 1u64
+    let cmd = raw_cmd.trim()
+    if cmd.starts_with("/j/") { cmd = cmd[3u64..cmd.len()].trim() }
+    else if cmd.starts_with("j/") { cmd = cmd[2u64..cmd.len()].trim() }
+    else if cmd.starts_with("/") { cmd = cmd[1u64..cmd.len()].trim() }
+
+    if cmd == "clients" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("[")
+        for i in 0..c.windows.len() {
+            let w = c.windows[i]
+            let r = w.rect
+            if !w.floating {
+                for ti in 0..c.tiled.len() {
+                    if c.tiled[ti].win_id == w.win_id { r = c.tiled[ti].frame; break }
+                }
+            }
+            if i > 0u64 { out.push_str(",") }
+            let fl = if w.floating { "true" } else { "false" }
+            let pin = if w.pinned { "true" } else { "false" }
+            let foc = if w.win_id == c.focused_win { "true" } else { "false" }
+            let fhid = c.mods.focus_history_id(w.win_id)
+            let cls = json_esc(w.class_name)
+            let ttl = json_esc(w.title)
+            out.push_str("{\"address\":\"0x${w.hwnd}\",\"id\":${w.win_id},\"mapped\":true,\"at\":[${r.x},${r.y}],\"size\":[${r.w},${r.h}],\"workspace\":{\"id\":${w.workspace},\"name\":\"${w.workspace}\"},\"floating\":$fl,\"pinned\":$pin,\"pid\":${w.pid},\"class\":\"$cls\",\"title\":\"$ttl\",\"focused\":$foc,\"focusHistoryID\":$fhid}")
+        }
+        out.push_str("]")
+        return out.to_str() ?? "[]"
+    }
+    if cmd == "activewindow" {
+        if c.find_by_id(c.focused_win) is .Some(wi) {
+            let w = c.windows[wi]
+            let cls = json_esc(w.class_name)
+            let ttl = json_esc(w.title)
+            return "{\"address\":\"0x${w.hwnd}\",\"id\":${w.win_id},\"workspace\":{\"id\":${w.workspace},\"name\":\"${w.workspace}\"},\"pid\":${w.pid},\"class\":\"$cls\",\"title\":\"$ttl\"}"
+        }
+        return "{}"
+    }
+    if cmd == "monitors" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("[")
+        for i in 0..c.monitors.len() {
+            let m = c.monitors[i]
+            if i > 0u64 { out.push_str(",") }
+            let foc = if m.primary { "true" } else { "false" }
+            out.push_str("{\"id\":${m.id},\"name\":\"${m.name}\",\"width\":${m.full_w},\"height\":${m.full_h},\"workArea\":[${m.work.x},${m.work.y},${m.work.w},${m.work.h}],\"activeWorkspace\":{\"id\":${c.ws_idx()},\"name\":\"${c.ws_idx()}\"},\"focused\":$foc}")
+        }
+        out.push_str("]")
+        return out.to_str() ?? "[]"
+    }
+    if cmd == "activeworkspace" {
+        let wi = c.ws_idx()
+        let cnt = if c.config.layout_name == "master" { c.ws_masters[wi].windows.len().to_u32() } else { c.ws_trees[wi].window_count }
+        return "{\"id\":$wi,\"name\":\"$wi\",\"monitor\":\"DISPLAY-1\",\"windows\":$cnt,\"lastwindow\":\"0x${c.focused_win}\"}"
+    }
+    if cmd == "workspaces" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("[")
+        let emitted = 0u32
+        for ws in 0..WS_COUNT {
+            let cnt = if c.config.layout_name == "master" { c.ws_masters[ws].windows.len().to_u32() } else { c.ws_trees[ws].window_count }
+            if cnt > 0u32 || ws == c.ws_idx() {
+                if emitted > 0u32 { out.push_str(",") }
+                out.push_str("{\"id\":$ws,\"name\":\"$ws\",\"monitor\":\"DISPLAY-1\",\"windows\":$cnt,\"lastwindow\":\"0x${c.ws_focused[ws]}\"}")
+                emitted += 1u32
+            }
+        }
+        out.push_str("]")
+        return out.to_str() ?? "[]"
+    }
+    if cmd == "binds" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("[")
+        let lim = std.num.min(c.config.binds.len(), 256u64)
+        for i in 0..lim {
+            let b = c.config.binds[i]
+            if i > 0u64 { out.push_str(",") }
+            let arg_e = json_esc(b.arg)
+            out.push_str("{\"modmask\":${b.mods},\"key\":\"${b.key}\",\"dispatcher\":\"${b.dispatcher}\",\"arg\":\"$arg_e\"}")
+        }
+        out.push_str("]")
+        return out.to_str() ?? "[]"
+    }
+    if cmd == "layers" { return "[]" }
+    if cmd == "devices" { return "{\"mice\":[{\"name\":\"win32-mouse\"}],\"keyboards\":[{\"name\":\"win32-keyboard\",\"layout\":\"${c.config.kb_layout}\"}]}" }
+    if cmd == "animations" { return "[[],[]]" }
+    if cmd == "mods" { return c.mods.list_json() }
+    if cmd == "version" {
+        return "{\"name\":\"osmund-wm\",\"platform\":\"windows-win32\",\"version\":\"1.1.0\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"layout\":\"${c.config.layout_name}\",\"workspaces\":16,\"dwm_theming\":true}"
+    }
+    if cmd == "telemetry" {
+        let avg_l = if c.layout_runs > 0u64 { c.layout_total_ns / c.layout_runs } else { 0u64 }
+        return "{\"platform\":\"windows-win32\",\"windows\":${c.windows.len()},\"monitors\":${c.monitors.len()},\"layout_runs\":${c.layout_runs},\"layout_avg_ns\":$avg_l,\"ipc_commands\":${c.ipc_commands}}"
+    }
+    if cmd.starts_with("getoption ") {
+        return osmund_wm_core.hypr_config.get_option_json(c.config, cmd[10u64..cmd.len()].trim())
+    }
+    if cmd == "reload" {
+        if !c.config_path.is_empty() {
+            let fresh = osmund_wm_core.hypr_config.HyprConfig.default_osmund(c.config.palette.kind)
+            osmund_wm_core.hypr_config.load_hyprland_config(mut fresh, c.config_path, c.home_dir)
+            c.config = move fresh
+            c.recompute_and_apply()
+        }
+        return "ok"
+    }
+    if cmd.starts_with("keyword ") {
+        let rest = cmd[8u64..cmd.len()].trim()
+        let sp = rest.find(" ") ?? rest.len()
+        if sp < rest.len() {
+            let k = rest[0u64..sp].trim()
+            let v = rest[sp + 1u64..rest.len()].trim()
+            let _ = osmund_wm_core.hypr_config.apply_keyword(mut c.config, k, v)
+            c.recompute_and_apply()
+            return "ok"
+        }
+        return "err: invalid keyword"
+    }
+    if cmd.starts_with("dispatch ") {
+        let rest = cmd[9u64..cmd.len()].trim()
+        let sp = rest.find(" ") ?? rest.len()
+        let disp = if sp < rest.len() { rest[0u64..sp].trim() } else { rest }
+        let arg = if sp < rest.len() { rest[sp + 1u64..rest.len()].trim() } else { "" }
+        return c.run_dispatcher(disp, arg)
+    }
+    "unknown request"
+}
+
+priv fn WinCompositor.run_dispatcher(mut c: WinCompositor, disp: str, arg: str) -> str needs { Win32Platform } {
+    let wi = c.ws_idx()
+    if disp == "exec" {
+        let b: [u8] = arg
+        let _ = Win32Platform.spawn_cmd(b)
+        return "ok"
+    }
+    if disp == "killactive" {
+        if !c.dry_run {
+            if c.find_by_id(c.focused_win) is .Some(mi) { Win32Platform.close_window(c.windows[mi].hwnd) }
+        }
+        return "ok"
+    }
+    if disp == "togglesplit" {
+        if c.ws_trees[wi].toggle_split(c.focused_win) { c.recompute_and_apply() }
+        return "ok"
+    }
+    if disp == "togglefloating" {
+        if c.find_by_id(c.focused_win) is .Some(mi) {
+            let nf = !c.windows[mi].floating
+            c.windows[mi].floating = nf
+            if nf {
+                let _ = c.ws_trees[wi].remove_window(c.focused_win)
+                let _ = c.ws_masters[wi].remove_window(c.focused_win)
+            } else {
+                let _ = c.ws_trees[wi].insert_window(c.focused_win, 0u32, c.primary_work_area())
+                c.ws_masters[wi].insert_window(c.focused_win)
+            }
+            c.recompute_and_apply()
+        }
+        return "ok"
+    }
+    if disp == "movefocus" || disp == "cyclenext" {
+        let next = if disp == "movefocus" && parse_dir(arg) is .Some(dir) {
+            osmund_wm_core.layout.find_directional_neighbor(c.tiled, c.focused_win, dir)
+        } else {
+            osmund_wm_core.layout.cycle_focus(c.tiled, c.focused_win, if arg == "prev" { -1i32 } else { 1i32 })
+        }
+        if next != 0u32 {
+            c.focused_win = next
+            c.ws_focused[wi] = next
+            c.mods.on_focus(next)
+            if !c.dry_run {
+                if c.find_by_id(next) is .Some(mi) { Win32Platform.focus_window(c.windows[mi].hwnd) }
+            }
+            c.recompute_and_apply()
+        }
+        return "ok"
+    }
+    if disp == "swapwindow" || disp == "movewindow" {
+        let nb = if parse_dir(arg) is .Some(dir) {
+            osmund_wm_core.layout.find_directional_neighbor(c.tiled, c.focused_win, dir)
+        } else {
+            osmund_wm_core.layout.cycle_focus(c.tiled, c.focused_win, 1i32)
+        }
+        if nb != 0u32 {
+            let _ = c.ws_trees[wi].swap_windows(c.focused_win, nb)
+            let _ = c.ws_masters[wi].swap_windows(c.focused_win, nb)
+            c.recompute_and_apply()
+        }
+        return "ok"
+    }
+    if disp == "splitratio" {
+        let delta = if arg.starts_with("-") { -500i32 } else { 500i32 }
+        if c.config.layout_name == "master" { c.ws_masters[wi].adjust_mfact(delta) }
+        else { let _ = c.ws_trees[wi].adjust_ratio(c.focused_win, delta) }
+        c.recompute_and_apply()
+        return "ok"
+    }
+    if disp == "layoutmsg" {
+        if arg == "swapwithmaster" { let _ = c.ws_masters[wi].swap_with_master(c.focused_win) }
+        else if arg == "addmaster" { c.ws_masters[wi].master_count += 1u32 }
+        else if arg == "removemaster" && c.ws_masters[wi].master_count > 1u32 { c.ws_masters[wi].master_count -= 1u32 }
+        else if arg == "orientationleft" { c.ws_masters[wi].orientation = .Left }
+        else if arg == "orientationright" { c.ws_masters[wi].orientation = .Right }
+        c.recompute_and_apply()
+        return "ok"
+    }
+    if disp == "workspace" {
+        c.special_visible = false
+        let target = if arg == "e+1" {
+            if c.active_ws >= 10u32 { 1u32 } else { c.active_ws + 1u32 }
+        } else if arg == "e-1" {
+            if c.active_ws <= 1u32 { 10u32 } else { c.active_ws - 1u32 }
+        } else if arg == "previous" {
+            c.prev_ws
+        } else {
+            std.num.clamp((std.num.parse_u64(arg) ?? c.active_ws.to_u64()).to_u32(), 1u32, 10u32)
+        }
+        if target != c.active_ws { c.prev_ws = c.active_ws; c.active_ws = target }
+        c.focused_win = c.ws_focused[c.ws_idx()]
+        c.recompute_and_apply()
+        return "ok"
+    }
+    if disp == "togglespecialworkspace" {
+        c.special_visible = !c.special_visible
+        c.recompute_and_apply()
+        return "ok"
+    }
+    if disp == "theme" {
+        let nk = if arg == "dover" || arg == "light" {
+            osmund_wm_core.theme.ThemeKind.DoverChalk
+        } else if arg == "admiralty" || arg == "dark" {
+            osmund_wm_core.theme.ThemeKind.AdmiraltyDark
+        } else {
+            osmund_wm_core.theme.toggle_theme(c.config.palette.kind)
+        }
+        c.config.palette = osmund_wm_core.theme.palette_for(nk)
+        c.recompute_and_apply()
+        return "ok"
+    }
+    if disp == "togglemod" {
+        if c.mods.toggle_mod(arg) { c.recompute_and_apply(); return "ok" }
+        return "err: unknown mod"
+    }
+    if disp == "exit" {
+        c.running = false
+        return "ok"
+    }
+    "ok"
+}
+
+priv fn run_layout_bench(iters: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let counts: [u64; 5] = [1u64, 5u64, 10u64, 20u64, 50u64]
+    let vp = osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1080i32 }
+    std.sys.Stdio.write_out("{\"bench\":\"dwindle_recompute\",\"platform\":\"windows\",\"iters\":$iters,\"results\":[")?
+    for ci in 0..counts.len() {
+        let wn = counts[ci]
+        let tree = osmund_wm_core.layout.DwindleTree.new()
+        let out: Vec<osmund_wm_core.layout.TiledRect> = Vec.with_capacity(wn + 4u64)
+        for w in 1..=wn {
+            let anchor = if w > 1u64 { (w - 1u64).to_u32() } else { 0u32 }
+            let _ = tree.insert_window(w.to_u32(), anchor, vp)
+            tree.recompute(vp, 4i32, 8i32, 2i32, mut out)
+        }
+        for _ in 0..200u64 { tree.recompute(vp, 4i32, 8i32, 2i32, mut out) }
+        let samples: Vec<u64> = Vec.with_capacity(iters)
+        let tot: u64 = 0u64
+        let chk: u64 = 0u64
+        for _ in 0..iters {
+            let t0 = std.perf.now_ns()
+            tree.recompute(vp, 4i32, 8i32, 2i32, mut out)
+            let dt = std.perf.now_ns() - t0
+            samples.push(dt)
+            tot += dt
+            chk += out[0u64].client.w.to_u64()
+        }
+        let _ = chk.black_box()
+        samples.sort()
+        let sep = if ci > 0u64 { "," } else { "" }
+        std.sys.Stdio.write_out("${sep}{\"windows\":$wn,\"mean_ns\":${tot / iters},\"p50_ns\":${samples[iters / 2u64]},\"p95_ns\":${samples[(iters * 95u64) / 100u64]},\"p99_ns\":${samples[(iters * 99u64) / 100u64]}}")?
+    }
+    std.sys.Stdio.write_out("]}\n")?
+}
+
+priv fn run_simd_bench(iters: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n: u64 = 1920u64 * 1080u64
+    let fb = Vec.filled(n, 0xFF040B1Cu32)
+    for _ in 0..20u64 { osmund_wm_core.render.simd_fill_u32(mut fb, 0xFF040B1Cu32) }
+    let samples: Vec<u64> = Vec.with_capacity(iters)
+    let tot: u64 = 0u64
+    for i in 0..iters {
+        let col = if (i & 1u64) == 0u64 { 0xFF040B1Cu32 } else { 0xFFF7F5F0u32 }
+        let t0 = std.perf.now_ns()
+        osmund_wm_core.render.simd_fill_u32(mut fb, col)
+        let dt = std.perf.now_ns() - t0
+        samples.push(dt)
+        tot += dt
+    }
+    let _ = fb[0u64].black_box()
+    samples.sort()
+    std.sys.Stdio.write_out("{\"bench\":\"simd_1080p_clear_4x_unrolled\",\"platform\":\"windows\",\"pixels\":$n,\"iters\":$iters,\"mean_ns\":${tot / iters},\"p50_ns\":${samples[iters / 2u64]},\"p99_ns\":${samples[(iters * 99u64) / 100u64]}}\n")?
+}
+
+priv fn run_damage_bench(iters: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let fb = Vec.filled(1920u64 * 1080u64, 0xFF040B1Cu32)
+    let src_w = 946i32
+    let src_h = 1060i32
+    let stride = (src_w * 4i32).to_u64()
+    let src = Vec.filled(stride * src_h.to_u64(), 0x55u8)
+    for _ in 0..50u64 {
+        osmund_wm_core.render.simd_blit_readmap_rect(src, 0u64, src_w, src_h, stride, mut fb, 1920i32, 1080i32, 10i32, 10i32, src_w, src_h, 0i32, 200i32, src_w, 24i32, true)
+    }
+    let ls: Vec<u64> = Vec.with_capacity(iters)
+    for _ in 0..iters {
+        let t0 = std.perf.now_ns()
+        osmund_wm_core.render.simd_blit_readmap_rect(src, 0u64, src_w, src_h, stride, mut fb, 1920i32, 1080i32, 10i32, 10i32, src_w, src_h, 0i32, 200i32, src_w, 24i32, true)
+        ls.push(std.perf.now_ns() - t0)
+    }
+    ls.sort()
+    let ts: Vec<u64> = Vec.with_capacity(iters)
+    for _ in 0..iters {
+        let t0 = std.perf.now_ns()
+        osmund_wm_core.render.simd_blit_readmap_rect(src, 0u64, src_w, src_h, stride, mut fb, 1920i32, 1080i32, 10i32, 10i32, src_w, src_h, 0i32, 0i32, src_w, src_h, false)
+        ts.push(std.perf.now_ns() - t0)
+    }
+    let _ = fb[19210u64].black_box()
+    ts.sort()
+    std.sys.Stdio.write_out("{\"bench\":\"simd_damage_blit\",\"platform\":\"windows\",\"iters\":$iters,\"line_946x24_p50_ns\":${ls[iters / 2u64]},\"line_946x24_p99_ns\":${ls[(iters * 99u64) / 100u64]},\"tile_946x1060_p50_ns\":${ts[iters / 2u64]},\"tile_946x1060_p99_ns\":${ts[(iters * 99u64) / 100u64]}}\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let start_ns = std.perf.now_ns()
+    let args = std.os.args()
+
+    let theme = osmund_wm_core.theme.ThemeKind.AdmiraltyDark
+    let cfg_path = ""
+    let port: u16 = 0u16
+    let dry_run = false
+    let oneshot = false
+    let bench_layout: u64 = 0u64
+    let bench_simd: u64 = 0u64
+    let bench_damage: u64 = 0u64
+
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--theme" && i + 1u64 < args.len() {
+            i += 1u64
+            theme = if args[i] == "dover" || args[i] == "light" { .DoverChalk } else { .AdmiraltyDark }
+        } else if a == "--config" && i + 1u64 < args.len() {
+            i += 1u64
+            cfg_path = args[i].clone()
+        } else if a == "--port" && i + 1u64 < args.len() {
+            i += 1u64
+            port = (std.num.parse_u64(args[i]) ?? 0u64).to_u16()
+        } else if a == "--dry-run" {
+            dry_run = true
+        } else if a == "--oneshot" {
+            oneshot = true
+        } else if a == "--bench-layout" && i + 1u64 < args.len() {
+            i += 1u64
+            bench_layout = std.num.parse_u64(args[i]) ?? 10000u64
+        } else if a == "--bench-simd" && i + 1u64 < args.len() {
+            i += 1u64
+            bench_simd = std.num.parse_u64(args[i]) ?? 500u64
+        } else if a == "--bench-damage" && i + 1u64 < args.len() {
+            i += 1u64
+            bench_damage = std.num.parse_u64(args[i]) ?? 1000u64
+        }
+        i += 1u64
+    }
+
+    if bench_layout > 0u64 {
+        try { run_layout_bench(bench_layout)?; return 0u8 } catch { _ => { return 1u8 } }
+    }
+    if bench_simd > 0u64 {
+        try { run_simd_bench(bench_simd)?; return 0u8 } catch { _ => { return 1u8 } }
+    }
+    if bench_damage > 0u64 {
+        try { run_damage_bench(bench_damage)?; return 0u8 } catch { _ => { return 1u8 } }
+    }
+
+    let home = std.sys.Env.var("USERPROFILE") ?? (std.sys.Env.var("HOME") ?? "")
+    let hcfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(theme)
+    if !cfg_path.is_empty() {
+        osmund_wm_core.hypr_config.load_hyprland_config(mut hcfg, cfg_path, home)
+    }
+
+    provide { Win32Platform } {
+        Win32Platform.install_ctrl_handler()
+        let comp = WinCompositor.new(move hcfg, cfg_path, home, dry_run)
+        comp.refresh_monitors()
+        comp.sync_live_windows()
+
+        let bound_port: u16 = 0u16
+        let listen_sock = Win32Platform.ipc_listen(port, mut bound_port)
+        let startup_us = (std.perf.now_ns() - start_ns) / 1000u64
+        let mode_s = if dry_run { "dry-run" } else { "live" }
+        try {
+            std.sys.Stdio.write_out("READY platform=windows ipc=tcp://127.0.0.1:$bound_port mode=$mode_s startup_us=$startup_us monitors=${comp.monitors.len()} windows=${comp.windows.len()} binds=${comp.config.binds.len()}\n")?
+        } catch {
+            _ => {}
+        }
+
+        if !oneshot {
+            let cmd_buf: [u8; 4096] = [0u8; 4096]
+            let poll_tick = 0u32
+            while comp.running && Win32Platform.quit_requested() == 0u32 {
+                // Drain pending IPC commands
+                if listen_sock >= 0i64 {
+                    loop () {
+                        let c_sock: i64 = -1i64
+                        let clen: u64 = 0u64
+                        let got = Win32Platform.ipc_accept_cmd(listen_sock, mut c_sock, mut cmd_buf, mut clen)
+                        if got == 0i32 { break }
+                        let cmd_str = try { std.text.from_utf8_slice(cmd_buf[0u64..clen])? } catch { _ => "" }
+                        let reply = comp.handle_ipc(cmd_str)
+                        let rbytes: [u8] = reply
+                        Win32Platform.ipc_reply_close(c_sock, rbytes)
+                        continue()
+                    }
+                }
+                let hk = Win32Platform.poll_hotkey()
+                if hk >= 0i32 && hk.to_u64() < comp.config.binds.len() {
+                    let bi = hk.to_u64()
+                    let d = comp.config.binds[bi].dispatcher.clone()
+                    let a = comp.config.binds[bi].arg.clone()
+                    let _ = comp.run_dispatcher(d, a)
+                }
+                poll_tick += 1u32
+                if poll_tick >= 16u32 {
+                    poll_tick = 0u32
+                    comp.sync_live_windows()
+                }
+                Win32Platform.sleep_ms(16u32)
+            }
+        }
+
+        comp.restore_all_windows()
+        Win32Platform.ipc_close(listen_sock)
+    }
+    0u8
+}
+
+test "WinCompositor executes shared Dwindle/Master tiling, Hyprland batch IPC, and theme toggling" {
+    let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+    provide { std.sys.MemFs } {
+        provide { Win32Platform } {
+            let comp = WinCompositor.new(move cfg, "", "", true)
+            comp.refresh_monitors()
+            assert comp.monitors.len() >= 1u64
+            let ver = comp.handle_ipc("j/version")
+            assert ver.contains("windows-win32")
+            let b = comp.handle_ipc("[[BATCH]]keyword general:layout master ; dispatch workspace 2 ; dispatch theme dover")
+            assert b.contains("ok")
+            assert comp.config.layout_name == "master"
+            assert comp.active_ws == 2u32
+        }
+    }
+}

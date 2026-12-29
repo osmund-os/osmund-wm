@@ -3,7 +3,7 @@
 /// Implements Hyprland `animations { bezier = ...; animation = windows, fade, workspaces }`
 /// with zero per-frame heap allocations, VFR sleep when idle (`active_count == 0`),
 /// and deterministic Newton-Raphson cubic bezier curve evaluation.
-namespace osmund_wm.anim
+namespace osmund_wm_core.anim
 
 @derive(Copy)
 pub struct Curve {
@@ -109,7 +109,7 @@ pub fn AnimEngine.has_active(a: AnimEngine) -> bool {
 pub fn AnimEngine.start_window_move(
     mut a: AnimEngine,
     win_id: u32,
-    to_rect: osmund_wm.layout.Rect,
+    to_rect: osmund_wm_core.layout.Rect,
     to_alpha: u8,
     dur_ms: u64,
     curve: Curve,
@@ -242,19 +242,19 @@ pub fn AnimEngine.tick(mut a: AnimEngine, now_ns: u64) -> bool {
     changed
 }
 
-pub fn AnimEngine.current_rect(a: AnimEngine, win_id: u32, fallback: osmund_wm.layout.Rect) -> (osmund_wm.layout.Rect, u8) {
+pub fn AnimEngine.current_rect(a: AnimEngine, win_id: u32, fallback: osmund_wm_core.layout.Rect) -> (osmund_wm_core.layout.Rect, u8) {
     if !a.enabled { return (fallback, 255u8) }
     for i in 0..a.win_anims.len() {
         if a.win_anims[i].win_id == win_id {
             let wa = a.win_anims[i]
             return (
-                osmund_wm.layout.Rect { x: wa.cur_x + a.ws_slide_offset_x, y: wa.cur_y, w: wa.cur_w, h: wa.cur_h },
+                osmund_wm_core.layout.Rect { x: wa.cur_x + a.ws_slide_offset_x, y: wa.cur_y, w: wa.cur_w, h: wa.cur_h },
                 wa.cur_alpha,
             )
         }
     }
     (
-        osmund_wm.layout.Rect { x: fallback.x + a.ws_slide_offset_x, y: fallback.y, w: fallback.w, h: fallback.h },
+        osmund_wm_core.layout.Rect { x: fallback.x + a.ws_slide_offset_x, y: fallback.y, w: fallback.w, h: fallback.h },
         255u8,
     )
 }
@@ -267,7 +267,7 @@ test "Cubic bezier animation engine eases smoothly with exact endpoints and VFR 
     assert mid > 0.7 && mid < 1.0
 
     let eng = AnimEngine.new(true)
-    let r = osmund_wm.layout.Rect { x: 100i32, y: 100i32, w: 800i32, h: 600i32 }
+    let r = osmund_wm_core.layout.Rect { x: 100i32, y: 100i32, w: 800i32, h: 600i32 }
     eng.start_window_move(1u32, r, 255u8, 200u64, ease, 1000u64)
     assert eng.has_active()
     assert eng.tick(100_001_000u64)

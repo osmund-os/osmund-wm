@@ -5,7 +5,7 @@
 /// `monitor_w*F` / `monitor_h*F` / percentage size & move expressions, plus
 /// composable safe Bloodlang mods (`smart-gaps`, `auto-ssd`, `focus-history`,
 /// `animations`, `group-tabs`).
-namespace osmund_wm.mods
+namespace osmund_wm_core.mods
 
 pub struct WindowRuleEval {
     pub floating: bool
@@ -117,7 +117,7 @@ pub fn eval_dim_expr(expr: str, mon_w: i32, mon_h: i32, axis_ref: i32) -> i32 {
 /// matching Hyprland's exact rule pipeline semantics).
 pub fn ModEngine.evaluate_window_rules(
     mut m: ModEngine,
-    rules: [osmund_wm.hypr_config.WindowRule],
+    rules: [osmund_wm_core.hypr_config.WindowRule],
     app_id: str,
     title: str,
     is_xwayland: bool,
@@ -134,8 +134,8 @@ pub fn ModEngine.evaluate_window_rules(
             r.match_pin >= 0i8 || r.match_xwayland >= 0i8
         if !has_pred { continue }
 
-        if !r.match_class.is_empty() && !osmund_wm.regex.regex_match(r.match_class, app_id) { continue }
-        if !r.match_title.is_empty() && !osmund_wm.regex.regex_match(r.match_title, title) { continue }
+        if !r.match_class.is_empty() && !osmund_wm_core.regex.regex_match(r.match_class, app_id) { continue }
+        if !r.match_title.is_empty() && !osmund_wm_core.regex.regex_match(r.match_title, title) { continue }
         if r.match_xwayland == 1i8 && !is_xwayland { continue }
         if r.match_xwayland == 0i8 && is_xwayland { continue }
         if r.match_float == 1i8 && !out.floating { continue }
@@ -189,14 +189,14 @@ pub fn ModEngine.evaluate_window_rules(
 
 pub fn ModEngine.evaluate_layer_rules(
     mut m: ModEngine,
-    rules: [osmund_wm.hypr_config.LayerRule],
+    rules: [osmund_wm_core.hypr_config.LayerRule],
     ns: str,
 ) -> LayerRuleEval {
     let out = LayerRuleEval { no_anim: false, blur: false, ignore_alpha: 0.0 }
     if !m.layer_rules_enabled { return out }
     for i in 0..rules.len() {
         let r = rules[i]
-        if !r.match_namespace.is_empty() && osmund_wm.regex.regex_match(r.match_namespace, ns) {
+        if !r.match_namespace.is_empty() && osmund_wm_core.regex.regex_match(r.match_namespace, ns) {
             m.layer_rule_hits += 1u64
             if r.no_anim { out.no_anim = true }
             if r.blur { out.blur = true }
@@ -279,7 +279,7 @@ pub fn ModEngine.list_json(m: ModEngine) -> str {
 
 test "ModEngine evaluates Hyprland 0.53 block rules with monitor_w/h math, layer rules, and focusHistoryID" {
     let m = ModEngine.new()
-    let cfg = osmund_wm.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+    let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
     let text = r#"
 windowrule {
     name = picture-in-picture
@@ -301,7 +301,7 @@ layerrule {
 }
 "#
     let srcs: Vec<str> = []
-    osmund_wm.hypr_config.parse_config_text(mut cfg, text, "/home/test", mut srcs)
+    osmund_wm_core.hypr_config.parse_config_text(mut cfg, text, "/home/test", mut srcs)
 
     let pip = m.evaluate_window_rules(cfg.window_rules, "firefox", "Picture-in-Picture", false, 1920i32, 1080i32)
     assert pip.floating && pip.pinned && pip.has_size && pip.has_move

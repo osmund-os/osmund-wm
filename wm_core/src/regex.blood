@@ -9,7 +9,7 @@
 ///  - Quantifiers: `*`, `+`, `?`
 ///  - Fast path for plain literals and `^literal$`
 ///  - Bounded step budget (DoS-safe against catastrophic backtracking)
-namespace osmund_wm.regex
+namespace osmund_wm_core.regex
 
 priv const MAX_STEPS: u32 = 4096u32
 

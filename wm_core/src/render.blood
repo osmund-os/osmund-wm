@@ -7,7 +7,7 @@
 ///  - Division-free 45-degree gradient rounded borders (`draw_window_border`)
 ///  - Hyprland `groupbar` tab strip renderer (`draw_groupbar`)
 ///  - Crisp software arrow cursor sprite (`draw_cursor`)
-namespace osmund_wm.render
+namespace osmund_wm_core.render
 
 /// 4x-unrolled AVX2 256-bit SIMD framebuffer clear (32 pixels / 128B per iteration).
 @inline @overflow(wrap)
@@ -52,13 +52,27 @@ pub fn fill_rect(mut fb: [u32], fb_w: i32, fb_h: i32, rx: i32, ry: i32, rw: i32,
     }
 }
 
-/// Trap-free, spill-free AVX2 row blit: copies `dst_row.len()` XRGB/ARGB pixels from `src_row`.
+/// Trap-free, spill-free 4x-unrolled AVX2 row blit (32 pixels / 128B per iter):
+/// copies `dst_row.len()` XRGB/ARGB pixels from `src_row` at hardware DRAM bandwidth.
 @inline @overflow(wrap)
 priv fn blit_row_avx2(src_row: [u8], mut dst_row: [u32]) {
     let cw_u = dst_row.len()
     if src_row.len() < cw_u * 4u64 { return }
-    let simd_w = cw_u & 0xFFFF_FFFF_FFFF_FFF8u64
+    let unroll_w = cw_u & 0xFFFF_FFFF_FFFF_FFE0u64
     let col: u64 = 0u64
+    while col < unroll_w {
+        let off = col * 4u64
+        let v0 = std.simd.u32x8.load(src_row, off)
+        let v1 = std.simd.u32x8.load(src_row, off + 32u64)
+        let v2 = std.simd.u32x8.load(src_row, off + 64u64)
+        let v3 = std.simd.u32x8.load(src_row, off + 96u64)
+        std.simd.u32x8.store_slice(v0, mut dst_row, col)
+        std.simd.u32x8.store_slice(v1, mut dst_row, col + 8u64)
+        std.simd.u32x8.store_slice(v2, mut dst_row, col + 16u64)
+        std.simd.u32x8.store_slice(v3, mut dst_row, col + 24u64)
+        col += 32u64
+    }
+    let simd_w = cw_u & 0xFFFF_FFFF_FFFF_FFF8u64
     while col < simd_w {
         let v = std.simd.u32x8.load(src_row, col * 4u64)
         std.simd.u32x8.store_slice(v, mut dst_row, col)
@@ -75,6 +89,78 @@ priv fn blit_row_avx2(src_row: [u8], mut dst_row: [u32]) {
 priv fn div255(v: u32) -> u32 {
     let t = v + 128u32
     (t + (t >> 8u32)) >> 8u32
+}
+
+/// 8-lane AVX2 bit-exact division-free `div255` for lanes in `0..=65025`.
+@inline @overflow(wrap)
+priv fn div255_vec8(v: simd<u32, 8>) -> simd<u32, 8> {
+    let c128 = std.simd.u32x8.splat(128u32)
+    let sh8 = std.simd.u32x8.splat(8u32)
+    let t = v + c128
+    (t + (t >> sh8)) >> sh8
+}
+
+/// 8-lane AVX2 branchless packed-channel constant-opacity blend for XRGB8888 surfaces.
+/// Because `255 * opa + 255 * (255 - opa) + 128 + 254 = 65407 <= 65535`, the packed
+/// R (bits 16..31) and B (bits 0..15) channels never carry into each other!
+@inline @overflow(wrap)
+priv fn blend_const_alpha_vec8(
+    dst: simd<u32, 8>,
+    src: simd<u32, 8>,
+    opa_v: simd<u32, 8>,
+    inv_v: simd<u32, 8>,
+) -> simd<u32, 8> {
+    let mask_rb = std.simd.u32x8.splat(0x00FF_00FFu32)
+    let mask_b = std.simd.u32x8.splat(0x0000_00FFu32)
+    let mask_g = std.simd.u32x8.splat(0x0000_FF00u32)
+    let half_rb = std.simd.u32x8.splat(0x0080_0080u32)
+    let half_g = std.simd.u32x8.splat(128u32)
+    let sh8 = std.simd.u32x8.splat(8u32)
+    let opaque_a = std.simd.u32x8.splat(0xFF00_0000u32)
+
+    let sum_rb = (src & mask_rb) * opa_v + (dst & mask_rb) * inv_v + half_rb
+    let rb_out = ((sum_rb + ((sum_rb >> sh8) & mask_rb)) >> sh8) & mask_rb
+
+    let sum_g = ((src >> sh8) & mask_b) * opa_v + ((dst >> sh8) & mask_b) * inv_v + half_g
+    let g_out = (sum_g + (sum_g >> sh8)) & mask_g
+
+    opaque_a | rb_out | g_out
+}
+
+/// 8-lane AVX2 branchless premultiplied Porter-Duff `SrcOver` blend for ARGB8888 surfaces.
+@inline @overflow(wrap)
+priv fn blend_src_over_vec8(dst: simd<u32, 8>, src: simd<u32, 8>, opa: u32) -> simd<u32, 8> {
+    let mask_rb = std.simd.u32x8.splat(0x00FF_00FFu32)
+    let mask_b = std.simd.u32x8.splat(0x0000_00FFu32)
+    let half_rb = std.simd.u32x8.splat(0x0080_0080u32)
+    let c255 = std.simd.u32x8.splat(255u32)
+    let sh8 = std.simd.u32x8.splat(8u32)
+    let sh16 = std.simd.u32x8.splat(16u32)
+    let sh24 = std.simd.u32x8.splat(24u32)
+    let opaque_a = std.simd.u32x8.splat(0xFF00_0000u32)
+
+    let sa_raw = src >> sh24
+    let sa = if opa == 255u32 {
+        sa_raw
+    } else {
+        div255_vec8(sa_raw * std.simd.u32x8.splat(opa))
+    }
+    let sr_raw = (src >> sh16) & mask_b
+    let sg_raw = (src >> sh8) & mask_b
+    let sb_raw = src & mask_b
+    let sr = if opa == 255u32 { sr_raw } else { div255_vec8(sr_raw * std.simd.u32x8.splat(opa)) }
+    let sg = if opa == 255u32 { sg_raw } else { div255_vec8(sg_raw * std.simd.u32x8.splat(opa)) }
+    let sb = if opa == 255u32 { sb_raw } else { div255_vec8(sb_raw * std.simd.u32x8.splat(opa)) }
+
+    let inv_a = c255 - sa
+    let d_rb_sum = (dst & mask_rb) * inv_a + half_rb
+    let d_rb = ((d_rb_sum + ((d_rb_sum >> sh8) & mask_rb)) >> sh8) & mask_rb
+    let d_g = div255_vec8(((dst >> sh8) & mask_b) * inv_a)
+
+    let or = std.simd.u32x8.min(sr + (d_rb >> sh16), c255)
+    let og = std.simd.u32x8.min(sg + d_g, c255)
+    let ob = std.simd.u32x8.min(sb + (d_rb & mask_b), c255)
+    opaque_a | (or << sh16) | (og << sh8) | ob
 }
 
 /// Fast division-free premultiplied Porter-Duff `SrcOver` blend with optional global opacity `opa in 0..=255`.
@@ -100,33 +186,72 @@ pub fn blend_src_over(dst: u32, src: u32, opa: u32) -> u32 {
     0xFF00_0000u32 | (or << 16u32) | (og << 8u32) | ob
 }
 
-/// Fast hybrid AVX2 + SrcOver row blender:
-/// When `opa == 255` and a 8-pixel AVX2 chunk is fully opaque (`alpha == 0xFF` across all 8 lanes),
-/// stores all 8 pixels in a single 256-bit `vmovdqu` store! Falls back to exact Porter-Duff SrcOver
-/// only for genuinely translucent pixels or global window fade (`opa < 255`).
+/// 2x-unrolled AVX2 constant-opacity XRGB8888 row blender (16 pixels/iter, zero scalar fallback).
+@inline @overflow(wrap)
+priv fn blit_row_const_alpha_avx2(src_row: [u8], mut dst_row: [u32], opa: u32) {
+    let cw_u = dst_row.len()
+    if src_row.len() < cw_u * 4u64 { return }
+    if opa >= 255u32 {
+        blit_row_avx2(src_row, mut dst_row)
+        return
+    }
+    if opa == 0u32 { return }
+    let opa_v = std.simd.u32x8.splat(opa)
+    let inv_v = std.simd.u32x8.splat(255u32 - opa)
+    let unroll_w = cw_u & 0xFFFF_FFFF_FFFF_FFF0u64
+    let col: u64 = 0u64
+    while col < unroll_w {
+        let off = col * 4u64
+        let s0 = std.simd.u32x8.load(src_row, off)
+        let s1 = std.simd.u32x8.load(src_row, off + 32u64)
+        let d0 = std.simd.u32x8.load_slice(dst_row, col)
+        let d1 = std.simd.u32x8.load_slice(dst_row, col + 8u64)
+        let o0 = blend_const_alpha_vec8(d0, s0, opa_v, inv_v)
+        let o1 = blend_const_alpha_vec8(d1, s1, opa_v, inv_v)
+        std.simd.u32x8.store_slice(o0, mut dst_row, col)
+        std.simd.u32x8.store_slice(o1, mut dst_row, col + 8u64)
+        col += 16u64
+    }
+    let simd_w = cw_u & 0xFFFF_FFFF_FFFF_FFF8u64
+    while col < simd_w {
+        let s0 = std.simd.u32x8.load(src_row, col * 4u64)
+        let d0 = std.simd.u32x8.load_slice(dst_row, col)
+        std.simd.u32x8.store_slice(blend_const_alpha_vec8(d0, s0, opa_v, inv_v), mut dst_row, col)
+        col += 8u64
+    }
+    while col < cw_u {
+        let spx = std.bytes.load_u32_le(src_row, col * 4u64) | 0xFF00_0000u32
+        dst_row[col] = blend_src_over(dst_row[col], spx, opa)
+        col += 1u64
+    }
+}
+
+/// Full-AVX2 ARGB8888 SrcOver row blender:
+/// - Skips all-transparent 8-pixel chunks with zero destination reads or writes
+/// - Copies all-opaque 8-pixel chunks with a single `vmovdqu` store when `opa == 255`
+/// - Vectorizes mixed-alpha and global-fade pixels 8-wide in AVX2 (`blend_src_over_vec8`)
 @inline @overflow(wrap)
 priv fn blit_row_alpha(src_row: [u8], mut dst_row: [u32], opa: u32) {
     let cw_u = dst_row.len()
     if src_row.len() < cw_u * 4u64 { return }
+    let mask_a = std.simd.u32x8.splat(0xFF00_0000u32)
+    let zero_v = std.simd.u32x8.splat(0u32)
+    let simd_w = cw_u & 0xFFFF_FFFF_FFFF_FFF8u64
     let col: u64 = 0u64
-    if opa == 255u32 {
-        let mask_a = std.simd.u32x8.splat(0xFF00_0000u32)
-        let simd_w = cw_u & 0xFFFF_FFFF_FFFF_FFF8u64
-        while col < simd_w {
-            let v = std.simd.u32x8.load(src_row, col * 4u64)
-            let a_and = v & mask_a
-            // Fast opaque check: if all 8 pixels have alpha == 0xFF, store directly with AVX2!
-            if (a_and == mask_a).all() {
-                std.simd.u32x8.store_slice(v, mut dst_row, col)
-            } else {
-                for k in 0..8u64 {
-                    let idx = col + k
-                    let spx = std.bytes.load_u32_le(src_row, idx * 4u64)
-                    dst_row[idx] = blend_src_over(dst_row[idx], spx, 255u32)
-                }
-            }
+    while col < simd_w {
+        let s = std.simd.u32x8.load(src_row, col * 4u64)
+        let a_and = s & mask_a
+        if (a_and == zero_v).all() {
             col += 8u64
+            continue
         }
+        if opa == 255u32 && (a_and == mask_a).all() {
+            std.simd.u32x8.store_slice(s, mut dst_row, col)
+        } else {
+            let d = std.simd.u32x8.load_slice(dst_row, col)
+            std.simd.u32x8.store_slice(blend_src_over_vec8(d, s, opa), mut dst_row, col)
+        }
+        col += 8u64
     }
     while col < cw_u {
         let spx = std.bytes.load_u32_le(src_row, col * 4u64)
@@ -193,6 +318,51 @@ pub fn simd_blit_readmap_rect(
     }
 }
 
+/// AVX2 constant-opacity sub-rect blit (used for XRGB8888 window fade-in/out & translucency).
+@overflow(wrap)
+pub fn blit_const_alpha_readmap_rect(
+    src_bytes: [u8],
+    src_off: u64,
+    src_w: i32,
+    src_h: i32,
+    src_stride: u64,
+    mut fb: [u32],
+    fb_w: i32,
+    fb_h: i32,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    opa: u8,
+) {
+    let max_w = std.num.min(src_w, dst_w)
+    let max_h = std.num.min(src_h, dst_h)
+    if max_w <= 0i32 || max_h <= 0i32 || opa == 0u8 { return }
+
+    let clip_left = if dst_x < 0i32 { -dst_x } else { 0i32 }
+    let clip_top = if dst_y < 0i32 { -dst_y } else { 0i32 }
+    let eff_x = dst_x + clip_left
+    let eff_y = dst_y + clip_top
+    let cw = std.num.min(max_w - clip_left, fb_w - eff_x)
+    let ch = std.num.min(max_h - clip_top, fb_h - eff_y)
+    if cw <= 0i32 || ch <= 0i32 { return }
+
+    let cw_u = cw.to_u64()
+    let cw_bytes = cw_u * 4u64
+    let sx0_bytes = clip_left.to_u64() * 4u64
+    let fb_w_u = fb_w.to_u64()
+    let out_x_u = eff_x.to_u64()
+    let opa_u = opa.to_u32()
+
+    for row in 0..ch.to_u64() {
+        let srow = src_off + (clip_top.to_u64() + row) * src_stride + sx0_bytes
+        if srow + cw_bytes > src_bytes.len() { break }
+        let drow = (eff_y.to_u64() + row) * fb_w_u + out_x_u
+        if drow + cw_u > fb.len() { break }
+        blit_row_const_alpha_avx2(src_bytes[srow..srow + cw_bytes], mut fb[drow..drow + cw_u], opa_u)
+    }
+}
+
 /// Alpha-blended sub-rect blit (used for ARGB8888 layers/popups/transparent terminals & fade animations).
 @overflow(wrap)
 pub fn blit_alpha_readmap_rect(
@@ -254,11 +424,11 @@ pub fn draw_window_border(
     mut fb: [u32],
     fb_w: i32,
     fb_h: i32,
-    frame: osmund_wm.layout.Rect,
+    frame: osmund_wm_core.layout.Rect,
     border: i32,
     rounding: i32,
     active: bool,
-    pal: osmund_wm.theme.Palette,
+    pal: osmund_wm_core.theme.Palette,
 ) {
     if border <= 0i32 { return }
     let x0 = std.num.max(frame.x, 0i32)
@@ -276,42 +446,65 @@ pub fn draw_window_border(
 
     if !active {
         let col = pal.inactive_border
+        let mid_x0 = std.num.clamp(frame.x + r, x0, x1)
+        let mid_x1 = std.num.clamp(frame.x + frame.w - r, mid_x0, x1)
+        let mid_y0 = std.num.clamp(frame.y + r, top_end, bot_start)
+        let mid_y1 = std.num.clamp(frame.y + frame.h - r, mid_y0, bot_start)
         for y_i in y0.to_u64()..top_end.to_u64() {
             let ly = y_i.to_i32() - frame.y
             let row_off = y_i * w_u
-            for x_i in x0.to_u64()..x1.to_u64() {
-                if !outside_rounded_corner(x_i.to_i32() - frame.x, ly, frame.w, frame.h, r) {
-                    fb[row_off + x_i] = col
-                }
+            for x_i in x0.to_u64()..mid_x0.to_u64() {
+                if !outside_rounded_corner(x_i.to_i32() - frame.x, ly, frame.w, frame.h, r) { fb[row_off + x_i] = col }
+            }
+            if mid_x1 > mid_x0 {
+                simd_fill_u32(mut fb[row_off + mid_x0.to_u64()..row_off + mid_x1.to_u64()], col)
+            }
+            for x_i in mid_x1.to_u64()..x1.to_u64() {
+                if !outside_rounded_corner(x_i.to_i32() - frame.x, ly, frame.w, frame.h, r) { fb[row_off + x_i] = col }
             }
         }
         for y_i in bot_start.to_u64()..y1.to_u64() {
             let ly = y_i.to_i32() - frame.y
             let row_off = y_i * w_u
-            for x_i in x0.to_u64()..x1.to_u64() {
-                if !outside_rounded_corner(x_i.to_i32() - frame.x, ly, frame.w, frame.h, r) {
-                    fb[row_off + x_i] = col
-                }
+            for x_i in x0.to_u64()..mid_x0.to_u64() {
+                if !outside_rounded_corner(x_i.to_i32() - frame.x, ly, frame.w, frame.h, r) { fb[row_off + x_i] = col }
+            }
+            if mid_x1 > mid_x0 {
+                simd_fill_u32(mut fb[row_off + mid_x0.to_u64()..row_off + mid_x1.to_u64()], col)
+            }
+            for x_i in mid_x1.to_u64()..x1.to_u64() {
+                if !outside_rounded_corner(x_i.to_i32() - frame.x, ly, frame.w, frame.h, r) { fb[row_off + x_i] = col }
             }
         }
-        for y_i in top_end.to_u64()..bot_start.to_u64() {
+        for y_i in top_end.to_u64()..mid_y0.to_u64() {
             let ly = y_i.to_i32() - frame.y
             let row_off = y_i * w_u
             for x_i in x0.to_u64()..left_end.to_u64() {
-                if !outside_rounded_corner(x_i.to_i32() - frame.x, ly, frame.w, frame.h, r) {
-                    fb[row_off + x_i] = col
-                }
+                if !outside_rounded_corner(x_i.to_i32() - frame.x, ly, frame.w, frame.h, r) { fb[row_off + x_i] = col }
             }
             for x_i in right_start.to_u64()..x1.to_u64() {
-                if !outside_rounded_corner(x_i.to_i32() - frame.x, ly, frame.w, frame.h, r) {
-                    fb[row_off + x_i] = col
-                }
+                if !outside_rounded_corner(x_i.to_i32() - frame.x, ly, frame.w, frame.h, r) { fb[row_off + x_i] = col }
+            }
+        }
+        for y_i in mid_y0.to_u64()..mid_y1.to_u64() {
+            let row_off = y_i * w_u
+            for x_i in x0.to_u64()..left_end.to_u64() { fb[row_off + x_i] = col }
+            for x_i in right_start.to_u64()..x1.to_u64() { fb[row_off + x_i] = col }
+        }
+        for y_i in mid_y1.to_u64()..bot_start.to_u64() {
+            let ly = y_i.to_i32() - frame.y
+            let row_off = y_i * w_u
+            for x_i in x0.to_u64()..left_end.to_u64() {
+                if !outside_rounded_corner(x_i.to_i32() - frame.x, ly, frame.w, frame.h, r) { fb[row_off + x_i] = col }
+            }
+            for x_i in right_start.to_u64()..x1.to_u64() {
+                if !outside_rounded_corner(x_i.to_i32() - frame.x, ly, frame.w, frame.h, r) { fb[row_off + x_i] = col }
             }
         }
         return
     }
 
-    let grad = osmund_wm.theme.BorderGrad.new(pal, frame.w, frame.h)
+    let grad = osmund_wm_core.theme.BorderGrad.new(pal, frame.w, frame.h)
     for y_i in y0.to_u64()..top_end.to_u64() {
         let ly = y_i.to_i32() - frame.y
         let row_off = y_i * w_u
@@ -356,7 +549,7 @@ pub fn draw_groupbar(
     mut fb: [u32],
     fb_w: i32,
     fb_h: i32,
-    frame: osmund_wm.layout.Rect,
+    frame: osmund_wm_core.layout.Rect,
     tab_count: u64,
     active_idx: u64,
     bar_h: i32,
@@ -400,9 +593,11 @@ pub fn draw_cursor(mut fb: [u32], fb_w: i32, fb_h: i32, cx: i32, cy: i32) {
 @budget(max_heap_allocs: 0)
 priv fn simd_blit_zero_alloc_probe(src: [u8], mut fb: [u32]) {
     simd_blit_readmap_rect(src, 0u64, 64i32, 32i32, 256u64, mut fb, 256i32, 128i32, 10i32, 10i32, 64i32, 32i32, 8i32, 4i32, 32i32, 16i32, true)
+    blit_const_alpha_readmap_rect(src, 0u64, 64i32, 32i32, 256u64, mut fb, 256i32, 128i32, 10i32, 10i32, 64i32, 32i32, 128u8)
+    blit_alpha_readmap_rect(src, 0u64, 64i32, 32i32, 256u64, mut fb, 256i32, 128i32, 10i32, 10i32, 64i32, 32i32, 180u8)
 }
 
-test "AVX2 SIMD zero-alloc blit, ARGB SrcOver alpha blend, rounded border, groupbar, and cursor" {
+test "AVX2 SIMD zero-alloc blit, AVX2 constant-alpha & ARGB SrcOver blend, rounded border, groupbar, and cursor" {
     let fb: Vec<u32> = Vec.filled(256u64 * 128u64, 0xFF040B1Cu32)
     simd_fill_u32(mut fb, 0xFF040B1Cu32)
     assert fb[0u64] == 0xFF040B1Cu32
@@ -414,9 +609,30 @@ test "AVX2 SIMD zero-alloc blit, ARGB SrcOver alpha blend, rounded border, group
         src[i * 4u64 + 2u64] = 0x11u8
         src[i * 4u64 + 3u64] = 0xFFu8
     }
-    simd_blit_zero_alloc_probe(src, mut fb)
+    simd_blit_readmap_rect(src, 0u64, 64i32, 32i32, 256u64, mut fb, 256i32, 128i32, 10i32, 10i32, 64i32, 32i32, 8i32, 4i32, 32i32, 16i32, true)
     assert fb[14u64 * 256u64 + 18u64] == 0xFF112233u32
     assert fb[10u64 * 256u64 + 10u64] == 0xFF040B1Cu32
+    simd_blit_zero_alloc_probe(src, mut fb)
+
+    // Verify AVX2 blend_const_alpha_vec8 & blend_src_over_vec8 match scalar blend_src_over
+    let dst_px = std.simd.u32x8.splat(0xFF104080u32)
+    let src_px = std.simd.u32x8.splat(0x80604020u32)
+    let vec_over = blend_src_over_vec8(dst_px, src_px, 255u32)
+    let sca_over = blend_src_over(0xFF104080u32, 0x80604020u32, 255u32)
+    assert std.simd.u32x8.lane(vec_over, 0u64) == sca_over
+    assert std.simd.u32x8.lane(vec_over, 7u64) == sca_over
+
+    let vec_fade = blend_src_over_vec8(dst_px, src_px, 180u32)
+    let sca_fade = blend_src_over(0xFF104080u32, 0x80604020u32, 180u32)
+    assert std.simd.u32x8.lane(vec_fade, 0u64) == sca_fade
+
+    let vec_const = blend_const_alpha_vec8(
+        std.simd.u32x8.splat(0xFF000000u32),
+        std.simd.u32x8.splat(0xFFFFFFFFu32),
+        std.simd.u32x8.splat(128u32),
+        std.simd.u32x8.splat(127u32),
+    )
+    assert std.simd.u32x8.lane(vec_const, 0u64) == 0xFF808080u32
 
     // Bit-exact verification of division-free div255 across all 256x256 products
     for a in 0..=255u32 {
@@ -428,8 +644,8 @@ test "AVX2 SIMD zero-alloc blit, ARGB SrcOver alpha blend, rounded border, group
     assert ((blended >> 16u32) & 0xFFu32) == 0x80u32
 
     // Rounded border clips outer corner pixel (8,8) when rounding=6, keeps interior edge (16,8)
-    let pal = osmund_wm.theme.palette_for(.AdmiraltyDark)
-    let r = osmund_wm.layout.Rect { x: 8i32, y: 8i32, w: 80i32, h: 60i32 }
+    let pal = osmund_wm_core.theme.palette_for(.AdmiraltyDark)
+    let r = osmund_wm_core.layout.Rect { x: 8i32, y: 8i32, w: 80i32, h: 60i32 }
     draw_window_border(mut fb, 256i32, 128i32, r, 2i32, 6i32, true, pal)
     assert fb[8u64 * 256u64 + 8u64] == 0xFF040B1Cu32
     assert fb[8u64 * 256u64 + 16u64] != 0xFF040B1Cu32
@@ -439,6 +655,6 @@ test "AVX2 SIMD zero-alloc blit, ARGB SrcOver alpha blend, rounded border, group
     assert fb[53u64 * 256u64 + 101u64] == 0xFFF7F5F0u32
 
     // Off-screen sliding animation frames must clip cleanly with zero out-of-bounds traps!
-    draw_window_border(mut fb, 256i32, 128i32, osmund_wm.layout.Rect { x: -40i32, y: -10i32, w: 80i32, h: 60i32 }, 2i32, 6i32, true, pal)
-    draw_window_border(mut fb, 256i32, 128i32, osmund_wm.layout.Rect { x: 220i32, y: 100i32, w: 80i32, h: 60i32 }, 2i32, 6i32, false, pal)
+    draw_window_border(mut fb, 256i32, 128i32, osmund_wm_core.layout.Rect { x: -40i32, y: -10i32, w: 80i32, h: 60i32 }, 2i32, 6i32, true, pal)
+    draw_window_border(mut fb, 256i32, 128i32, osmund_wm_core.layout.Rect { x: 220i32, y: 100i32, w: 80i32, h: 60i32 }, 2i32, 6i32, false, pal)
 }
