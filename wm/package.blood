@@ -4,6 +4,8 @@ Package {
     entry: "osmund_wm.main"
     deps: [
         Dep { name: "osmund_wm_core", source: .Path { path: "../wm_core" }, caps: [.Fs] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
     ]
     ffi: Ffi {
         symbols: ["osw_sys_*"]

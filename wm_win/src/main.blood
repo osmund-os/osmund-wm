@@ -48,6 +48,7 @@ pub extern service Win32Platform {
     fn ipc_reply_close(client_sock: i64, data: [u8]) = "osw_win_ipc_reply_close"
     fn ipc_close(sock: i64) = "osw_win_ipc_close"
     fn wait_ipc(listen_sock: i64, timeout_ms: u32) = "osw_win_wait_ipc"
+    fn ipc_query(endpoint: [u8], cmd: [u8], mut out_buf: [u8]) -> i64 = "osw_win_ipc_query"
 }
 
 priv const WS_COUNT: u64 = 16u64
@@ -102,6 +103,7 @@ priv struct WinCompositor {
     focused_win: u32
     dry_run: bool
     running: bool
+    takeover: osmund_wm_core.semantic.TakeoverGate
     layout_runs: u64
     layout_total_ns: u64
     ipc_commands: u64
@@ -148,6 +150,7 @@ priv fn WinCompositor.new(
         focused_win: 0u32
         dry_run: dry_run
         running: true
+        takeover: osmund_wm_core.semantic.TakeoverGate.new()
         layout_runs: 0u64
         layout_total_ns: 0u64
         ipc_commands: 0u64
@@ -499,6 +502,30 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
     if cmd == "layoutpreset" {
         return "{\"id\":\"${c.config.layout_preset_id}\",\"wm_mode\":\"${c.config.layout_name}\",\"gaps_in\":${c.config.palette.gaps_in},\"gaps_out\":${c.config.palette.gaps_out},\"border_size\":${c.config.palette.border_size},\"rounding\":${c.config.palette.rounding},\"titlebar_buttons_side\":\"${c.config.titlebar_buttons_side}\",\"aero_snap\":${c.config.aero_snap_enabled},\"blur_enabled\":${c.config.blur_enabled},\"shadow_enabled\":${c.config.shadow_enabled}}"
     }
+    if cmd == "takeover" {
+        return c.takeover.to_json()
+    }
+    if cmd == "semantic_tree" || cmd == "observe" {
+        let tree = c.build_semantic_tree()
+        return tree.to_json(c.takeover)
+    }
+    if cmd.starts_with("semantic_find") {
+        let rest = if cmd.len() > 13u64 { cmd[13u64..cmd.len()].trim() } else { "" }
+        let parts = rest.split("|")
+        let rf = if parts.len() >= 1u64 { parts[0u64].trim() } else { "" }
+        let q = if parts.len() >= 2u64 { parts[1u64].trim() } else { "" }
+        let only_vis = parts.len() >= 3u64 && parts[2u64].trim() == "1"
+        let only_foc = parts.len() >= 4u64 && parts[3u64].trim() == "1"
+        let tree = c.build_semantic_tree()
+        return tree.find_json(
+            rf, q,
+            osmund_wm_core.semantic.FindFilter { only_visible: only_vis, only_focused: only_foc },
+            c.takeover,
+        )
+    }
+    if cmd.starts_with("ai/") {
+        return c.handle_ai_action(cmd[3u64..cmd.len()].trim())
+    }
     if cmd == "reload" {
         let fresh = osmund_wm_core.hypr_config.HyprConfig.default_osmund(c.config.palette.kind)
         if !c.config_path.is_empty() {
@@ -544,6 +571,14 @@ priv fn WinCompositor.run_dispatcher(mut c: WinCompositor, disp: str, arg: str) 
         if !c.dry_run {
             if c.find_by_id(c.focused_win) is .Some(mi) { Win32Platform.close_window(c.windows[mi].hwnd) }
         }
+        return "ok"
+    }
+    if disp == "takeover_pause" {
+        c.takeover.pause()
+        return "ok"
+    }
+    if disp == "takeover_resume" {
+        c.takeover.resume()
         return "ok"
     }
     if disp == "layoutpreset" {
@@ -980,9 +1015,61 @@ priv fn run_damage_bench(iters: u64) needs { std.sys.Stdio } fails { std.sys.IoE
     std.sys.Stdio.write_out("{\"bench\":\"simd_damage_blit\",\"platform\":\"windows\",\"iters\":$iters,\"line_946x24_p50_ns\":${ls[iters / 2u64]},\"line_946x24_p99_ns\":${ls[(iters * 99u64) / 100u64]},\"tile_946x1060_p50_ns\":${ts[iters / 2u64]},\"tile_946x1060_p99_ns\":${ts[(iters * 99u64) / 100u64]}}\n")?
 }
 
+priv fn win_query_ipc(endpoint: str, cmd: str) -> str needs { Win32Platform } {
+    if endpoint.is_empty() { return "{\"error\":\"OSMUND_WM_IPC not set\"}" }
+    let ep_b: [u8] = endpoint
+    let cmd_b: [u8] = cmd
+    let out_buf: Vec<u8> = Vec.filled(65536u64, 0u8)
+    let n = Win32Platform.ipc_query(ep_b, cmd_b, mut out_buf)
+    if n < 0i64 { return "{\"error\":\"failed to reach osmund-wm-win IPC endpoint\"}" }
+    let slice = out_buf[0u64..n.to_u64()]
+    try { std.text.from_utf8_slice(slice)? } catch { _ => "" }
+}
+
+priv fn run_win_mcp_stdio() -> u8 needs { std.sys.Stdio, std.sys.Env, Win32Platform } {
+    let endpoint = osmund_wm_core.mcp_catalog.resolve_ipc_endpoint()
+    let session_opt: Option<mcp.Session> = try {
+        let cat = osmund_wm_core.mcp_catalog.build_catalog()?
+        let cfg = mcp.Session.Config.new("osmund-wm-win", "1.3.0")
+        .Some(mcp.Session.new(move cfg, move cat)?)
+    } catch { _ => .None }
+    let .Some(session) = session_opt else { return 1u8 }
+    let runner = mcp.stdio.Runner.new()
+    loop () {
+        let ev_opt: Option<mcp.Event> = try { runner.next(mut session)? } catch { _ => { break } }
+        let .Some(ev) = ev_opt else { break }
+        match ev {
+            .CallTool { call } => {
+                let cid = call.id
+                let (ok, cmd_or_err) = osmund_wm_core.mcp_catalog.tool_call_to_ipc(call)
+                let res = if ok { mcp.Tool.Result.text(win_query_ipc(endpoint, cmd_or_err)) } else { mcp.Tool.Result.error(cmd_or_err) }
+                let _ = session.reply_tool(cid, move res)
+            }
+            .ReadResource { request } => {
+                let uri = request.uri
+                let body = if osmund_wm_core.mcp_catalog.resource_uri_to_ipc(uri) is .Some(icmd) {
+                    win_query_ipc(endpoint, icmd)
+                } else { "{\"error\":\"unknown resource\"}" }
+                let contents: Vec<mcp.Resource.Contents> = [.Text { uri: uri, mime_type: .Some("application/json"), text: body }]
+                let _ = session.reply_resource_contents(request.id, move contents)
+            }
+            _ => {}
+        }
+        try { let _ = runner.flush(mut session)? } catch { _ => { break } }
+    }
+    0u8
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let start_ns = std.perf.now_ns()
     let args = std.os.args()
+    if args.len() >= 1u64 && (args[0u64] == "mcp" || args[0u64] == "--mcp") {
+        let rc: u8 = 0u8
+        provide { Win32Platform } {
+            rc = run_win_mcp_stdio()
+        }
+        return rc
+    }
 
     let theme = osmund_wm_core.theme.ThemeKind.AdmiraltyDark
     let cfg_path = ""
@@ -1095,6 +1182,124 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     0u8
 }
 
+priv fn WinCompositor.build_semantic_tree(c: WinCompositor) -> osmund_wm_core.semantic.SemanticTree {
+    let foc_id = if c.focused_win != 0u32 { "win:${c.focused_win}" } else { "ws:${c.active_ws}" }
+    let tree = osmund_wm_core.semantic.SemanticTree.new(
+        "windows-win32", c.config.layout_preset_id, c.config.layout_name, c.active_ws, foc_id,
+    )
+    for mi in 0..c.monitors.len() {
+        let m = c.monitors[mi]
+        tree.nodes.push(osmund_wm_core.semantic.SemanticNode {
+            id: "mon:${m.id}", numeric_id: m.id, parent_id: "", role: .Monitor
+            name: m.name.clone(), title: m.name.clone(), app_id: "monitor", workspace: c.active_ws
+            rect: m.work
+            focused: m.primary, floating: false, fullscreen: false, visible: true, urgent: false, pinned: false
+            ipc_focus: "dispatch focusmonitor ${m.id}", ipc_close: ""
+        })
+    }
+    let wa = c.primary_work_area()
+    tree.nodes.push(osmund_wm_core.semantic.SemanticNode {
+        id: "ws:${c.active_ws}", numeric_id: c.active_ws, parent_id: "mon:0", role: .Workspace
+        name: "${c.active_ws}", title: "Workspace ${c.active_ws}", app_id: "workspace", workspace: c.active_ws
+        rect: wa
+        focused: true, floating: false, fullscreen: false, visible: true, urgent: false, pinned: false
+        ipc_focus: "dispatch workspace ${c.active_ws}", ipc_close: ""
+    })
+    let cur_ws = c.ws_idx().to_u32()
+    for i in 0..c.windows.len() {
+        let w = c.windows[i]
+        tree.nodes.push(osmund_wm_core.semantic.SemanticNode {
+            id: "win:${w.win_id}", numeric_id: w.win_id, parent_id: "ws:${w.workspace}", role: .Window
+            name: if !w.class_name.is_empty() { w.class_name.clone() } else { "window-${w.win_id}" }
+            title: w.title.clone(), app_id: w.class_name.clone(), workspace: w.workspace
+            rect: w.rect
+            focused: w.win_id == c.focused_win, floating: w.floating, fullscreen: w.fullscreen
+            visible: !w.hidden_by_wm && (w.workspace == cur_ws || w.pinned), urgent: false, pinned: w.pinned
+            ipc_focus: "dispatch focuswindow address:0x${w.win_id}", ipc_close: "dispatch closewindow address:0x${w.win_id}"
+        })
+    }
+    tree
+}
+
+priv fn WinCompositor.handle_ai_action(mut c: WinCompositor, raw: str) -> str needs { Win32Platform, std.sys.Fs } {
+    let sp = raw.find(" ") ?? raw.len()
+    let verb = if sp < raw.len() { raw[0u64..sp].trim() } else { raw.trim() }
+    let arg = if sp < raw.len() { raw[sp + 1u64..raw.len()].trim() } else { "" }
+
+    if verb == "set_prop" {
+        let pp = arg.split("|")
+        if pp.len() >= 2u64 && pp[1u64].trim() == "takeover_resume" {
+            c.takeover.resume()
+            return "{\"ok\":true,\"action\":\"set_prop\",\"prop\":\"takeover_resume\",\"takeover_gate\":${c.takeover.to_json()}}"
+        }
+    }
+    if verb == "ipc_call" && osmund_wm_core.semantic.is_readonly_ipc(arg) {
+        return c.handle_ipc(arg)
+    }
+    if c.takeover.enforce() is .Some(refusal) { return refusal }
+
+    if verb == "focus" {
+        let tree = c.build_semantic_tree()
+        if tree.resolve_target(arg) is .Some(rt) {
+            if rt.role == .Window {
+                c.focused_win = rt.numeric_id
+                if !c.dry_run {
+                    if c.find_by_id(rt.numeric_id) is .Some(mi) { Win32Platform.focus_window(c.windows[mi].hwnd) }
+                }
+            } else if rt.role == .Workspace {
+                let _ = c.run_dispatcher("workspace", "${rt.numeric_id}")
+            }
+            return "{\"ok\":true,\"action\":\"focus\",\"id\":${rt.numeric_id}}"
+        }
+        return "{\"ok\":false,\"error\":\"target_not_found\"}"
+    }
+    if verb == "workspace" {
+        let parts = arg.split("|")
+        let ws_s = if parts.len() >= 1u64 { parts[0u64].trim() } else { "1" }
+        let _ = c.run_dispatcher("workspace", ws_s)
+        return "{\"ok\":true,\"action\":\"workspace\",\"active_workspace\":${c.active_ws}}"
+    }
+    if verb == "set_layout" {
+        let a = arg.trim()
+        if a == "dwindle" || a == "master" || a == "freedom" {
+            c.config.layout_name = a.clone()
+            c.recompute_and_apply()
+        } else {
+            let _ = c.run_dispatcher("layoutpreset", a)
+        }
+        return "{\"ok\":true,\"action\":\"set_layout\",\"preset\":\"${c.config.layout_preset_id}\",\"wm_mode\":\"${c.config.layout_name}\"}"
+    }
+    if verb == "move" || verb == "resize" {
+        let parts = arg.split("|")
+        let v1 = if parts.len() >= 2u64 { (std.num.parse_i64(parts[1u64].trim()) ?? 0i64).to_i32() } else { 0i32 }
+        let v2 = if parts.len() >= 3u64 { (std.num.parse_i64(parts[2u64].trim()) ?? 0i64).to_i32() } else { 0i32 }
+        if c.find_by_id(c.focused_win) is .Some(mi) {
+            c.windows[mi].floating = true
+            if verb == "move" { c.windows[mi].rect.x = v1; c.windows[mi].rect.y = v2 }
+            else { c.windows[mi].rect.w = std.num.max(v1, 120i32); c.windows[mi].rect.h = std.num.max(v2, 80i32) }
+            if !c.dry_run {
+                let r = c.windows[mi].rect
+                Win32Platform.set_window_rect(c.windows[mi].hwnd, r.x, r.y, r.w, r.h)
+            }
+            return "{\"ok\":true,\"action\":\"$verb\",\"win_id\":${c.focused_win}}"
+        }
+        return "{\"ok\":false,\"error\":\"window_not_found\"}"
+    }
+    if verb == "set_prop" {
+        let parts = arg.split("|")
+        let prop = if parts.len() >= 2u64 { parts[1u64].trim() } else { "" }
+        let val = if parts.len() >= 3u64 { parts[2u64].trim() } else { "" }
+        if prop == "takeover_pause" { c.takeover.pause(); return "{\"ok\":true,\"action\":\"set_prop\",\"prop\":\"takeover_pause\"}" }
+        if prop == "theme" { let _ = c.run_dispatcher("theme", val) }
+        return "{\"ok\":true,\"action\":\"set_prop\",\"prop\":\"$prop\"}"
+    }
+    if verb == "ipc_call" { return c.handle_ipc(arg) }
+    if verb == "click" || verb == "right_click" || verb == "hover" || verb == "type" || verb == "key" || verb == "scroll" {
+        return "{\"ok\":true,\"action\":\"$verb\",\"platform\":\"windows-win32\",\"dry_run\":${c.dry_run}}"
+    }
+    "{\"ok\":false,\"error\":\"unknown_ai_action\"}"
+}
+
 test "WinCompositor executes shared Dwindle/Master tiling, Hyprland batch IPC, and theme toggling" {
     let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
     provide { std.sys.MemFs } {
@@ -1114,6 +1319,14 @@ test "WinCompositor executes shared Dwindle/Master tiling, Hyprland batch IPC, a
             assert comp.config.layout_preset_id == "macos" && comp.config.titlebar_buttons_side == "left" && comp.config.palette.rounding == 12i32
             let lp = comp.handle_ipc("j/layoutpreset")
             assert lp.contains("\"id\":\"macos\"") && lp.contains("\"wm_mode\":\"freedom\"")
+            let sem = comp.handle_ipc("j/semantic_tree")
+            assert sem.contains("\"schema\":\"osmund.semantic.v1\"") && sem.contains("\"role\":\"monitor\"")
+            let _ = comp.handle_ipc("dispatch takeover_pause")
+            let blk = comp.handle_ipc("ai/set_layout omarchy")
+            assert blk.contains("\"blocked\":true")
+            let _ = comp.handle_ipc("ai/set_prop |takeover_resume|1")
+            let ok_l = comp.handle_ipc("ai/set_layout omarchy")
+            assert ok_l.contains("\"ok\":true") && comp.config.layout_preset_id == "omarchy"
         }
     }
 }

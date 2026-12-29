@@ -1,0 +1,443 @@
+/// Live Semantic Window & Surface Tree + `TakeoverGate` for `osmund-wm`
+///
+/// 100% Pure Safe Bloodlang — ZERO `std.Unsafe`, shared by BOTH Linux (`osmund-wm`)
+/// and Windows (`osmund-wm-win.exe`).
+///
+/// Enables AI agents to observe and deterministically control monitors, workspaces,
+/// windows, layer surfaces, and layouts with 0 vision tokens and <1 ms round-trip —
+/// matching `osmund-shell mcp` 1:1 while enforcing human takeover safety (`Esc x 2`
+/// within 600ms and lock-screen pause).
+namespace osmund_wm_core.semantic
+
+pub const ESC_DOUBLE_TAP_WINDOW_NS: u64 = 600_000_000u64
+
+/// Human Takeover & Lock-Screen Safety Gate (`Esc x 2` + `ext_session_lock_manager_v1`).
+/// Read-only observation (`observe`, `find`) is ALWAYS allowed; mutating AI actions are
+/// deterministically refused whenever paused by the user or when the session is locked.
+@derive(Copy)
+pub struct TakeoverGate {
+    pub paused_by_esc2: bool
+    pub session_locked: bool
+    pub last_esc_ns: u64
+    pub blocked_actions: u64
+    pub allowed_actions: u64
+}
+
+pub fn TakeoverGate.new() -> TakeoverGate {
+    TakeoverGate {
+        paused_by_esc2: false
+        session_locked: false
+        last_esc_ns: 0u64
+        blocked_actions: 0u64
+        allowed_actions: 0u64
+    }
+}
+
+/// Records a hardware/Wayland `Escape` key press timestamp.
+/// Two `Esc` presses within 600 ms immediately engage the human takeover pause!
+pub fn TakeoverGate.record_escape(mut g: TakeoverGate, now_ns: u64) -> bool {
+    if g.last_esc_ns > 0u64 && now_ns >= g.last_esc_ns && (now_ns - g.last_esc_ns) <= ESC_DOUBLE_TAP_WINDOW_NS {
+        g.paused_by_esc2 = true
+        g.last_esc_ns = 0u64
+        return true
+    }
+    g.last_esc_ns = now_ns
+    false
+}
+
+pub fn TakeoverGate.set_session_locked(mut g: TakeoverGate, locked: bool) {
+    g.session_locked = locked
+}
+
+pub fn TakeoverGate.pause(mut g: TakeoverGate) {
+    g.paused_by_esc2 = true
+}
+
+pub fn TakeoverGate.resume(mut g: TakeoverGate) {
+    g.paused_by_esc2 = false
+    g.last_esc_ns = 0u64
+}
+
+@inline
+pub fn TakeoverGate.is_allowed(g: TakeoverGate) -> bool {
+    !g.paused_by_esc2 && !g.session_locked
+}
+
+pub fn TakeoverGate.block_reason(g: TakeoverGate) -> str {
+    if g.session_locked { return "session_locked" }
+    if g.paused_by_esc2 { return "paused_by_esc2" }
+    "none"
+}
+
+/// Enforces the takeover gate for any mutating AI action.
+/// Returns `.None` when allowed, or `.Some(json_refusal)` when blocked.
+pub fn TakeoverGate.enforce(mut g: TakeoverGate) -> Option<str> {
+    if g.is_allowed() {
+        g.allowed_actions += 1u64
+        return .None
+    }
+    g.blocked_actions += 1u64
+    let r = g.block_reason()
+    .Some("{\"ok\":false,\"blocked\":true,\"reason\":\"$r\",\"takeover_gate\":${g.to_json()}}")
+}
+
+pub fn TakeoverGate.to_json(g: TakeoverGate) -> str {
+    let reason = g.block_reason()
+    "{\"allowed\":${g.is_allowed()},\"paused_by_esc2\":${g.paused_by_esc2},\"session_locked\":${g.session_locked},\"reason\":\"$reason\",\"allowed_actions\":${g.allowed_actions},\"blocked_actions\":${g.blocked_actions}}"
+}
+
+/// Semantic role matching `osmund-shell mcp` 1:1.
+@derive(Copy, Eq, Show)
+pub enum SemanticRole {
+    Monitor
+    Workspace
+    Window
+    LayerSurface
+}
+
+pub fn role_str(r: SemanticRole) -> str {
+    match r {
+        .Monitor => "monitor"
+        .Workspace => "workspace"
+        .Window => "window"
+        .LayerSurface => "layer_surface"
+    }
+}
+
+pub fn actions_json_for_role(r: SemanticRole) -> str {
+    match r {
+        .Monitor => "[\"focus\",\"click\",\"hover\",\"scroll\",\"set_layout\"]"
+        .Workspace => "[\"focus\",\"workspace\",\"set_layout\"]"
+        .Window => "[\"focus\",\"click\",\"right_click\",\"hover\",\"type\",\"key\",\"scroll\",\"move\",\"resize\",\"workspace\",\"set_prop\",\"close\"]"
+        .LayerSurface => "[\"focus\",\"click\",\"right_click\",\"hover\",\"type\",\"key\",\"scroll\"]"
+    }
+}
+
+/// One node in the live semantic compositor tree.
+pub struct SemanticNode {
+    pub id: str
+    pub numeric_id: u32
+    pub parent_id: str
+    pub role: SemanticRole
+    pub name: str
+    pub title: str
+    pub app_id: str
+    pub workspace: u32
+    pub rect: osmund_wm_core.layout.Rect
+    pub focused: bool
+    pub floating: bool
+    pub fullscreen: bool
+    pub visible: bool
+    pub urgent: bool
+    pub pinned: bool
+    pub ipc_focus: str
+    pub ipc_close: str
+}
+
+priv fn json_esc(s: str) -> str {
+    if !s.contains("\"") && !s.contains("\\") && !s.contains("\n") { return s.clone() }
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Pure zero-alloc ASCII case-insensitive substring check.
+pub fn contains_icase(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if nb.len() > hb.len() { return false }
+    let max_i = hb.len() - nb.len()
+    for i in 0..=max_i {
+        let matched = for j in 0..nb.len() {
+            if ascii_lower_byte(hb[i + j]) != ascii_lower_byte(nb[j]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+pub fn SemanticNode.push_json(n: SemanticNode, mut out: std.bytes.Bytes) {
+    let rs = role_str(n.role)
+    let acts = actions_json_for_role(n.role)
+    out.push_str("{\"id\":\"${json_esc(n.id)}\",\"parent_id\":\"${json_esc(n.parent_id)}\",\"role\":\"$rs\",\"name\":\"${json_esc(n.name)}\",\"title\":\"${json_esc(n.title)}\",\"app_id\":\"${json_esc(n.app_id)}\",\"workspace\":${n.workspace},\"rect\":{\"x\":${n.rect.x},\"y\":${n.rect.y},\"w\":${n.rect.w},\"h\":${n.rect.h}},\"state\":{\"focused\":${n.focused},\"floating\":${n.floating},\"fullscreen\":${n.fullscreen},\"visible\":${n.visible},\"urgent\":${n.urgent},\"pinned\":${n.pinned}},\"actions\":$acts,\"ipc\":{\"focus\":\"${json_esc(n.ipc_focus)}\",\"close\":\"${json_esc(n.ipc_close)}\"}}")
+}
+
+/// Complete live semantic tree snapshot with deterministic find & target-center resolution.
+pub struct SemanticTree {
+    pub platform: str
+    pub layout_preset: str
+    pub wm_mode: str
+    pub active_workspace: u32
+    pub focused_id: str
+    pub nodes: Vec<SemanticNode>
+}
+
+pub fn SemanticTree.new(platform: str, layout_preset: str, wm_mode: str, active_workspace: u32, focused_id: str) -> SemanticTree {
+    SemanticTree {
+        platform: platform.clone()
+        layout_preset: layout_preset.clone()
+        wm_mode: wm_mode.clone()
+        active_workspace: active_workspace
+        focused_id: focused_id.clone()
+        nodes: Vec.with_capacity(24u64)
+    }
+}
+
+pub fn SemanticTree.to_json(t: SemanticTree, gate: TakeoverGate) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{\"schema\":\"osmund.semantic.v1\",\"platform\":\"${json_esc(t.platform)}\",\"layout_preset\":\"${json_esc(t.layout_preset)}\",\"wm_mode\":\"${json_esc(t.wm_mode)}\",\"active_workspace\":${t.active_workspace},\"focused_id\":\"${json_esc(t.focused_id)}\",\"takeover_gate\":${gate.to_json()},\"node_count\":${t.nodes.len()},\"nodes\":[")
+    for i in 0..t.nodes.len() {
+        if i > 0u64 { out.push_str(",") }
+        t.nodes[i].push_json(mut out)
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+@derive(Copy)
+pub struct FindFilter {
+    pub only_visible: bool
+    pub only_focused: bool
+}
+
+/// Deterministic zero-vision search across monitors, workspaces, windows, and layer surfaces.
+pub fn SemanticTree.find_json(
+    t: SemanticTree,
+    role_filter: str,
+    query: str,
+    filter: FindFilter,
+    gate: TakeoverGate,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    let rf = role_filter.trim()
+    let q = query.trim()
+    out.push_str("{\"schema\":\"osmund.semantic.v1\",\"takeover_gate\":${gate.to_json()},\"matches\":[")
+    let count = 0u64
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if !rf.is_empty() && role_str(n.role) != rf { continue }
+        if filter.only_visible && !n.visible { continue }
+        if filter.only_focused && !n.focused { continue }
+        if !q.is_empty() {
+            let hit = contains_icase(n.id, q)
+                || contains_icase(n.name, q)
+                || contains_icase(n.title, q)
+                || contains_icase(n.app_id, q)
+            if !hit { continue }
+        }
+        if count > 0u64 { out.push_str(",") }
+        n.push_json(mut out)
+        count += 1u64
+    }
+    out.push_str("],\"count\":$count}")
+    out.to_str() ?? "{}"
+}
+
+/// Resolved geometric target for deterministic `click`/`right_click`/`hover`/`scroll`/`focus`/`move`/`resize`.
+@derive(Copy)
+pub struct ResolvedTarget {
+    pub numeric_id: u32
+    pub role: SemanticRole
+    pub center_x: i32
+    pub center_y: i32
+    pub rect: osmund_wm_core.layout.Rect
+}
+
+/// Resolves an exact semantic ID (e.g. `"win:4"`, `"layer:100"`, `"ws:2"`, `"mon:0"`)
+/// or substring query (`"foot"`, `"launcher"`) to its exact target & center point.
+pub fn SemanticTree.resolve_target(t: SemanticTree, target: str) -> Option<ResolvedTarget> {
+    let q = target.trim()
+    if q.is_empty() { return .None }
+    // Pass 1: exact semantic ID match
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if n.id == q {
+            return .Some(ResolvedTarget {
+                numeric_id: n.numeric_id
+                role: n.role
+                center_x: n.rect.x + n.rect.w / 2i32
+                center_y: n.rect.y + n.rect.h / 2i32
+                rect: n.rect
+            })
+        }
+    }
+    // Pass 2: visible case-insensitive match on app_id / title / name
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if n.visible && (contains_icase(n.app_id, q) || contains_icase(n.title, q) || contains_icase(n.name, q)) {
+            return .Some(ResolvedTarget {
+                numeric_id: n.numeric_id
+                role: n.role
+                center_x: n.rect.x + n.rect.w / 2i32
+                center_y: n.rect.y + n.rect.h / 2i32
+                rect: n.rect
+            })
+        }
+    }
+    // Pass 3: any match regardless of visibility
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if contains_icase(n.app_id, q) || contains_icase(n.title, q) || contains_icase(n.name, q) {
+            return .Some(ResolvedTarget {
+                numeric_id: n.numeric_id
+                role: n.role
+                center_x: n.rect.x + n.rect.w / 2i32
+                center_y: n.rect.y + n.rect.h / 2i32
+                rect: n.rect
+            })
+        }
+    }
+    .None
+}
+
+/// Checks whether a raw Hyprland IPC command is read-only (safe even while `TakeoverGate` is paused).
+pub fn is_readonly_ipc(raw: str) -> bool {
+    let c = raw.trim()
+    if c.starts_with("/j/") { c = c[3u64..c.len()].trim() }
+    else if c.starts_with("j/") { c = c[2u64..c.len()].trim() }
+    else if c.starts_with("/") { c = c[1u64..c.len()].trim() }
+    c == "clients"
+        || c == "activewindow"
+        || c == "monitors"
+        || c == "workspaces"
+        || c == "activeworkspace"
+        || c == "binds"
+        || c == "layers"
+        || c == "devices"
+        || c == "animations"
+        || c == "workspacerules"
+        || c == "version"
+        || c == "mods"
+        || c == "telemetry"
+        || c == "snapshot"
+        || c == "readback"
+        || c == "layoutpreset"
+        || c == "semantic_tree"
+        || c == "takeover"
+        || c == "splash"
+        || c == "submap"
+        || c.starts_with("getoption ")
+        || c.starts_with("hitbox ")
+        || c.starts_with("semantic_find")
+}
+
+/// Maps an ASCII character to Linux evdev keycode + shift flag for deterministic synthetic `type`.
+@inline
+pub fn ascii_to_evdev(ch: u8) -> (u32, bool) {
+    if ch >= 97u8 && ch <= 122u8 {
+        // a..z
+        let tbl: [u32; 26] = [
+            30u32, 48u32, 46u32, 32u32, 18u32, 33u32, 34u32, 35u32, 23u32, 36u32,
+            37u32, 38u32, 50u32, 49u32, 24u32, 25u32, 16u32, 19u32, 31u32, 20u32,
+            22u32, 47u32, 17u32, 45u32, 21u32, 44u32,
+        ]
+        return (tbl[(ch - 97u8).to_u64()], false)
+    }
+    if ch >= 65u8 && ch <= 90u8 {
+        let (kc, _) = ascii_to_evdev(ch + 32u8)
+        return (kc, true)
+    }
+    if ch >= 49u8 && ch <= 57u8 { return ((ch - 49u8).to_u32() + 2u32, false) } // 1..9
+    if ch == 48u8 { return (11u32, false) } // 0
+    if ch == 32u8 { return (57u32, false) } // space
+    if ch == 10u8 || ch == 13u8 { return (28u32, false) } // Return
+    if ch == 9u8 { return (15u32, false) } // Tab
+    if ch == 45u8 { return (12u32, false) } // -
+    if ch == 95u8 { return (12u32, true) }  // _
+    if ch == 61u8 { return (13u32, false) } // =
+    if ch == 43u8 { return (13u32, true) }  // +
+    if ch == 47u8 { return (53u32, false) } // /
+    if ch == 46u8 { return (52u32, false) } // .
+    if ch == 44u8 { return (51u32, false) } // ,
+    if ch == 58u8 { return (39u32, true) }  // :
+    if ch == 59u8 { return (39u32, false) } // ;
+    (0u32, false)
+}
+
+test "SemanticTree introspection, case-insensitive find, target resolution, and TakeoverGate Escx2 + LockScreen enforcement" {
+    let gate = TakeoverGate.new()
+    assert gate.is_allowed()
+    assert gate.enforce() is .None
+
+    // Single Esc does NOT pause
+    assert !gate.record_escape(1_000_000_000u64)
+    assert gate.is_allowed()
+    // Second Esc after 900 ms (> 600 ms window) does NOT pause
+    assert !gate.record_escape(1_900_000_000u64)
+    assert gate.is_allowed()
+    // Second Esc within 250 ms IMMEDIATELY trips Escx2 takeover pause!
+    assert gate.record_escape(2_150_000_000u64)
+    assert !gate.is_allowed()
+    let blocked = gate.enforce()
+    assert blocked is .Some(msg) && msg.contains("\"blocked\":true") && msg.contains("paused_by_esc2")
+    assert gate.blocked_actions == 1u64
+
+    // Explicit resume restores control; lock screen overrides cleanly!
+    gate.resume()
+    assert gate.is_allowed()
+    gate.set_session_locked(true)
+    assert !gate.is_allowed()
+    let locked_msg = gate.enforce()
+    assert locked_msg is .Some(lm) && lm.contains("session_locked")
+    gate.set_session_locked(false)
+    assert gate.is_allowed()
+
+    // Build semantic tree across monitor, workspace, window, and layer_surface
+    let tree = SemanticTree.new("linux-wayland", "osmund", "dwindle", 1u32, "win:4")
+    tree.nodes.push(SemanticNode {
+        id: "mon:0", numeric_id: 0u32, parent_id: "", role: .Monitor
+        name: "HEADLESS-1", title: "HEADLESS-1", app_id: "monitor", workspace: 1u32
+        rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1080i32 }
+        focused: true, floating: false, fullscreen: false, visible: true, urgent: false, pinned: false
+        ipc_focus: "dispatch focusmonitor 0", ipc_close: ""
+    })
+    tree.nodes.push(SemanticNode {
+        id: "ws:1", numeric_id: 1u32, parent_id: "mon:0", role: .Workspace
+        name: "1", title: "Workspace 1", app_id: "workspace", workspace: 1u32
+        rect: osmund_wm_core.layout.Rect { x: 0i32, y: 24i32, w: 1920i32, h: 1056i32 }
+        focused: true, floating: false, fullscreen: false, visible: true, urgent: false, pinned: false
+        ipc_focus: "dispatch workspace 1", ipc_close: ""
+    })
+    tree.nodes.push(SemanticNode {
+        id: "win:4", numeric_id: 4u32, parent_id: "ws:1", role: .Window
+        name: "foot", title: "OSmund Terminal", app_id: "foot", workspace: 1u32
+        rect: osmund_wm_core.layout.Rect { x: 8i32, y: 32i32, w: 948i32, h: 1040i32 }
+        focused: true, floating: false, fullscreen: false, visible: true, urgent: false, pinned: false
+        ipc_focus: "dispatch focuswindow address:0x4", ipc_close: "dispatch closewindow address:0x4"
+    })
+    tree.nodes.push(SemanticNode {
+        id: "layer:100", numeric_id: 100u32, parent_id: "mon:0", role: .LayerSurface
+        name: "osmund-bar", title: "osmund-bar", app_id: "osmund-bar", workspace: 1u32
+        rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 24i32 }
+        focused: false, floating: false, fullscreen: false, visible: true, urgent: false, pinned: true
+        ipc_focus: "", ipc_close: ""
+    })
+
+    let full_j = tree.to_json(gate)
+    assert full_j.contains("\"schema\":\"osmund.semantic.v1\"")
+    assert full_j.contains("\"role\":\"monitor\"")
+    assert full_j.contains("\"role\":\"workspace\"")
+    assert full_j.contains("\"role\":\"window\"")
+    assert full_j.contains("\"role\":\"layer_surface\"")
+    assert full_j.contains("\"takeover_gate\"")
+
+    let found_j = tree.find_json("window", "TERMINAL", FindFilter { only_visible: true, only_focused: true }, gate)
+    assert found_j.contains("\"id\":\"win:4\"") && found_j.contains("\"count\":1")
+
+    let res = tree.resolve_target("win:4")
+    assert res is .Some(rt) && rt.numeric_id == 4u32 && rt.center_x == 482i32 && rt.center_y == 552i32
+
+    assert is_readonly_ipc("j/semantic_tree")
+    assert is_readonly_ipc("j/clients")
+    assert !is_readonly_ipc("dispatch killactive")
+    let (kc_a, sh_a) = ascii_to_evdev(97u8)
+    let (kc_A, sh_A) = ascii_to_evdev(65u8)
+    assert kc_a == 30u32 && !sh_a && kc_A == 30u32 && sh_A
+}

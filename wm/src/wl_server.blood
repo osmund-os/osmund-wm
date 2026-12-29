@@ -2281,6 +2281,22 @@ pub fn WlServer.send_pointer_button(mut s: WlServer, win_id: u32, time_ms: u32, 
     flush_client_out(mut s.clients[ci])
 }
 
+pub fn WlServer.send_pointer_axis(mut s: WlServer, win_id: u32, time_ms: u32, axis: u32, value_256: i32) needs { osmund_wm.os_unix.PosixScm } {
+    if win_id == 0u32 || value_256 == 0i32 { return }
+    let .Some(ci) = s.find_client_idx_by_win(win_id) else { return }
+    for pi in 0..s.clients[ci].pointers.len() {
+        let pid = s.clients[ci].pointers[pi]
+        let ha = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, pid, 4u16)
+        s.clients[ci].out_buf.push_u32_le(time_ms)
+        s.clients[ci].out_buf.push_u32_le(axis)
+        s.clients[ci].out_buf.push_u32_le(value_256.to_u32())
+        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, ha, 4u16)
+        let hf = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, pid, 5u16)
+        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hf, 5u16)
+    }
+    flush_client_out(mut s.clients[ci])
+}
+
 pub fn WlServer.fire_frame_callbacks(mut s: WlServer, time_ms: u32) needs { osmund_wm.os_unix.PosixScm } {
     for ci in 0..s.clients.len() {
         let sent_any = false

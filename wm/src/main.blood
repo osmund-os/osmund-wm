@@ -268,9 +268,76 @@ priv fn open_selected_backend(cli: CliConfig, runtime_dir: str) -> osmund_wm.bac
     osmund_wm.backend.DisplayBackend.headless(cli.width, cli.height)
 }
 
+priv fn query_wm_ipc(endpoint: str, cmd: str) -> str needs { osmund_wm.os_unix.PosixScm } {
+    if endpoint.is_empty() {
+        return "{\"error\":\"OSmund WM IPC endpoint not configured (set OSMUND_WM_IPC or HYPRLAND_INSTANCE_SIGNATURE)\"}"
+    }
+    let ep_b: [u8] = endpoint
+    let cmd_b: [u8] = cmd
+    let out_buf: Vec<u8> = Vec.filled(65536u64, 0u8)
+    let n = osmund_wm.os_unix.PosixScm.ipc_query(ep_b, cmd_b, mut out_buf)
+    if n < 0i64 { return "{\"error\":\"failed to reach osmund-wm IPC endpoint at $endpoint\"}" }
+    let slice = out_buf[0u64..n.to_u64()]
+    try { std.text.from_utf8_slice(slice)? } catch { _ => "" }
+}
+
+priv fn run_native_mcp_stdio() -> u8 needs { std.sys.Stdio, std.sys.Env, osmund_wm.os_unix.PosixScm } {
+    let endpoint = osmund_wm_core.mcp_catalog.resolve_ipc_endpoint()
+    let session_opt: Option<mcp.Session> = try {
+        let cat = osmund_wm_core.mcp_catalog.build_catalog()?
+        let cfg = mcp.Session.Config.new("osmund-wm", "1.3.0")
+        .Some(mcp.Session.new(move cfg, move cat)?)
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("osmund-wm mcp: init error: $e")
+            .None
+        }
+    }
+    let .Some(session) = session_opt else { return 1u8 }
+    let runner = mcp.stdio.Runner.new()
+    loop () {
+        let ev_opt: Option<mcp.Event> = try { runner.next(mut session)? } catch { _ => { break } }
+        let .Some(ev) = ev_opt else { break }
+        match ev {
+            .CallTool { call } => {
+                let cid = call.id
+                let (ok, cmd_or_err) = osmund_wm_core.mcp_catalog.tool_call_to_ipc(call)
+                let res = if ok {
+                    mcp.Tool.Result.text(query_wm_ipc(endpoint, cmd_or_err))
+                } else {
+                    mcp.Tool.Result.error(cmd_or_err)
+                }
+                let _ = session.reply_tool(cid, move res)
+            }
+            .ReadResource { request } => {
+                let uri = request.uri
+                let body = if osmund_wm_core.mcp_catalog.resource_uri_to_ipc(uri) is .Some(icmd) {
+                    query_wm_ipc(endpoint, icmd)
+                } else {
+                    "{\"error\":\"unknown resource\"}"
+                }
+                let contents: Vec<mcp.Resource.Contents> = [
+                    .Text { uri: uri, mime_type: .Some("application/json"), text: body }
+                ]
+                let _ = session.reply_resource_contents(request.id, move contents)
+            }
+            _ => {}
+        }
+        try { let _ = runner.flush(mut session)? } catch { _ => { break } }
+    }
+    0u8
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll } {
     let start_ns = std.perf.now_ns()
     let args = std.os.args()
+    if args.len() >= 1u64 && (args[0u64] == "mcp" || args[0u64] == "--mcp") {
+        let rc: u8 = 0u8
+        provide { osmund_wm.os_unix.PosixScm } {
+            rc = run_native_mcp_stdio()
+        }
+        return rc
+    }
     let cli = parse_args(args)
 
     if cli.bench_layout_iters > 0u64 {

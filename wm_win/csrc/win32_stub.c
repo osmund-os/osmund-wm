@@ -13,6 +13,7 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -132,6 +133,44 @@ void osw_win_wait_ipc(int64_t listen_sock, uint32_t timeout_ms) {
     pfd.events = POLLIN;
     pfd.revents = 0;
     poll(&pfd, 1, (int)timeout_ms);
+}
+
+int64_t osw_win_ipc_query(const uint8_t *endpoint, size_t ep_len,
+                          const uint8_t *cmd, size_t cmd_len,
+                          uint8_t *out_buf, size_t out_cap) {
+    if (!endpoint || ep_len == 0 || !cmd || cmd_len == 0 || !out_buf || out_cap == 0) return -1;
+    const char *prefix = "tcp://127.0.0.1:";
+    size_t plen = strlen(prefix);
+    if (ep_len <= plen || memcmp(endpoint, prefix, plen) != 0) return -1;
+    char pbuf[16];
+    size_t rem = ep_len - plen;
+    if (rem >= sizeof(pbuf)) return -1;
+    memcpy(pbuf, endpoint + plen, rem);
+    pbuf[rem] = '\0';
+    int p = atoi(pbuf);
+    if (p <= 0 || p > 65535) return -1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)p);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) { close(fd); return -1; }
+    size_t sent = 0;
+    while (sent < cmd_len) {
+        ssize_t n = write(fd, cmd + sent, cmd_len - sent);
+        if (n <= 0) { close(fd); return -1; }
+        sent += (size_t)n;
+    }
+    size_t total = 0;
+    while (total < out_cap) {
+        ssize_t n = read(fd, out_buf + total, out_cap - total);
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    close(fd);
+    return (int64_t)total;
 }
 
 #endif

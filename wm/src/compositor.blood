@@ -155,6 +155,7 @@ pub struct Compositor {
     pub atlas: osmund_wm_core.pipeline.SurfaceAtlas
     pub pipelines: osmund_wm_core.pipeline.SharedPipelineCache
     pub retry: osmund_wm_core.pipeline.OutputRetryState
+    pub takeover: osmund_wm_core.semantic.TakeoverGate
     pub telemetry: FrameTelemetry
 }
 
@@ -256,6 +257,7 @@ pub fn Compositor.new(
         atlas: osmund_wm_core.pipeline.SurfaceAtlas.new(128u64)
         pipelines: osmund_wm_core.pipeline.SharedPipelineCache.new()
         retry: osmund_wm_core.pipeline.OutputRetryState.new()
+        takeover: osmund_wm_core.semantic.TakeoverGate.new()
         telemetry: FrameTelemetry.new()
     }
 }
@@ -575,6 +577,12 @@ pub fn Compositor.handle_backend_event(
     match ev {
         .CloseRequested => { c.running = false }
         .Key { keycode, pressed } => {
+            if pressed && keycode == 1u32 {
+                // Hardware/Wayland KEY_ESC double-tap within 600ms immediately engages TakeoverGate!
+                if c.takeover.record_escape(std.perf.now_ns()) {
+                    ipc.broadcast_event("takeover>>paused_by_esc2")
+                }
+            }
             if c.input.update_modifier(keycode, pressed) {
                 srv.send_keyboard_modifiers(c.focused_win, c.input.xkb_depressed(), 0u32, c.input.xkb_locked())
             }
@@ -937,6 +945,7 @@ pub fn Compositor.handle_wl_action(
         .SessionLockChanged { locked } => {
             c.session_locked = locked
             srv.session_locked = locked
+            c.takeover.set_session_locked(locked)
             c.bg_dirty = true
             c.damage_dirty = true
         }
@@ -1471,6 +1480,34 @@ priv fn Compositor.handle_single_ipc(
         return "{\"id\":\"${c.config.layout_preset_id}\",\"wm_mode\":\"${c.config.layout_name}\",\"gaps_in\":${c.config.palette.gaps_in},\"gaps_out\":${c.config.palette.gaps_out},\"border_size\":${c.config.palette.border_size},\"rounding\":${c.config.palette.rounding},\"titlebar_buttons_side\":\"${c.config.titlebar_buttons_side}\",\"aero_snap\":${c.config.aero_snap_enabled},\"blur_enabled\":${c.config.blur_enabled},\"shadow_enabled\":${c.config.shadow_enabled}}"
     }
 
+    if cmd == "takeover" {
+        return c.takeover.to_json()
+    }
+
+    if cmd == "semantic_tree" || cmd == "observe" {
+        let tree = c.build_semantic_tree()
+        return tree.to_json(c.takeover)
+    }
+
+    if cmd.starts_with("semantic_find") {
+        let rest = if cmd.len() > 13u64 { cmd[13u64..cmd.len()].trim() } else { "" }
+        let parts = rest.split("|")
+        let rf = if parts.len() >= 1u64 { parts[0u64].trim() } else { "" }
+        let q = if parts.len() >= 2u64 { parts[1u64].trim() } else { "" }
+        let only_vis = parts.len() >= 3u64 && parts[2u64].trim() == "1"
+        let only_foc = parts.len() >= 4u64 && parts[3u64].trim() == "1"
+        let tree = c.build_semantic_tree()
+        return tree.find_json(
+            rf, q,
+            osmund_wm_core.semantic.FindFilter { only_visible: only_vis, only_focused: only_foc },
+            c.takeover,
+        )
+    }
+
+    if cmd.starts_with("ai/") {
+        return c.handle_ai_action(mut srv, mut ipc, cmd[3u64..cmd.len()].trim())
+    }
+
     if cmd == "reload" {
         let fresh = osmund_wm_core.hypr_config.HyprConfig.default_osmund(c.config.palette.kind)
         if !c.config_path.is_empty() {
@@ -1788,6 +1825,16 @@ pub fn Compositor.run_dispatcher(
         }
         return "ok"
     }
+    if disp == "takeover_pause" {
+        c.takeover.pause()
+        ipc.broadcast_event("takeover>>paused_by_esc2")
+        return "ok"
+    }
+    if disp == "takeover_resume" {
+        c.takeover.resume()
+        ipc.broadcast_event("takeover>>resumed")
+        return "ok"
+    }
     if disp == "layoutpreset" {
         let dl = osmund_wm_core.layout_preset.DeclarativeLayout.for_preset(arg)
         osmund_wm_core.layout_preset.apply_to_hypr_config(dl, mut c.config)
@@ -2033,6 +2080,360 @@ pub fn Compositor.dump_ppm(c: Compositor, path: str) needs { std.sys.Fs } fails 
     std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move buf))?
 }
 
+/// Builds the live zero-vision Semantic Window & Surface Tree matching `osmund-shell mcp` 1:1.
+pub fn Compositor.build_semantic_tree(c: Compositor) -> osmund_wm_core.semantic.SemanticTree {
+    let foc_id = if c.focused_win != 0u32 { "win:${c.focused_win}" } else { "ws:${c.active_workspace}" }
+    let tree = osmund_wm_core.semantic.SemanticTree.new(
+        "linux-wayland", c.config.layout_preset_id, c.config.layout_name, c.active_workspace, foc_id,
+    )
+    let cur_ws = c.ws_idx().to_u32()
+
+    // 1. Monitors
+    for mi in 0..c.monitors.len() {
+        let m = c.monitors[mi]
+        tree.nodes.push(osmund_wm_core.semantic.SemanticNode {
+            id: "mon:${m.id}", numeric_id: m.id, parent_id: "", role: .Monitor
+            name: m.name.clone(), title: m.desc.clone(), app_id: "monitor", workspace: m.active_ws
+            rect: osmund_wm_core.layout.Rect { x: m.x, y: m.y, w: m.width, h: m.height }
+            focused: m.focused, floating: false, fullscreen: false, visible: m.dpms, urgent: false, pinned: false
+            ipc_focus: "dispatch focusmonitor ${m.id}", ipc_close: ""
+        })
+    }
+
+    // 2. Active & occupied workspaces
+    let wa = c.work_area()
+    for ws in 1..=10u32 {
+        let has_w = ws == c.active_workspace
+        if !has_w {
+            for wi in 0..c.windows.len() {
+                if c.windows[wi].workspace == ws { has_w = true; break }
+            }
+        }
+        if has_w {
+            tree.nodes.push(osmund_wm_core.semantic.SemanticNode {
+                id: "ws:$ws", numeric_id: ws, parent_id: "mon:0", role: .Workspace
+                name: "$ws", title: "Workspace $ws", app_id: "workspace", workspace: ws
+                rect: wa
+                focused: ws == c.active_workspace && !c.special_visible
+                floating: false, fullscreen: false, visible: ws == c.active_workspace && !c.special_visible
+                urgent: false, pinned: false
+                ipc_focus: "dispatch workspace $ws", ipc_close: ""
+            })
+        }
+    }
+
+    // 3. Windows (tiled & floating)
+    for i in 0..c.windows.len() {
+        let w = c.windows[i]
+        let r = w.float_rect
+        if !w.floating {
+            for ti in 0..c.tiled.len() {
+                if c.tiled[ti].win_id == w.win_id { r = c.tiled[ti].frame; break }
+            }
+        }
+        let vis = w.workspace == cur_ws || w.pinned
+        tree.nodes.push(osmund_wm_core.semantic.SemanticNode {
+            id: "win:${w.win_id}", numeric_id: w.win_id, parent_id: "ws:${w.workspace}", role: .Window
+            name: if !w.app_id.is_empty() { w.app_id.clone() } else { "window-${w.win_id}" }
+            title: w.title.clone(), app_id: w.app_id.clone(), workspace: w.workspace
+            rect: r
+            focused: w.win_id == c.focused_win, floating: w.floating, fullscreen: w.fullscreen
+            visible: vis, urgent: false, pinned: w.pinned
+            ipc_focus: "dispatch focuswindow address:0x${w.win_id}", ipc_close: "dispatch closewindow address:0x${w.win_id}"
+        })
+    }
+
+    // 4. Layer-Shell Surfaces (bars, docks, launchers, overlays)
+    for i in 0..c.layers.len() {
+        let l = c.layers[i]
+        tree.nodes.push(osmund_wm_core.semantic.SemanticNode {
+            id: "layer:${l.win_id}", numeric_id: l.win_id, parent_id: "mon:0", role: .LayerSurface
+            name: l.namespace_name.clone(), title: l.namespace_name.clone(), app_id: l.namespace_name.clone()
+            workspace: c.active_workspace, rect: l.rect
+            focused: false, floating: false, fullscreen: false, visible: true, urgent: false, pinned: true
+            ipc_focus: "", ipc_close: ""
+        })
+    }
+    tree
+}
+
+priv fn parse_xy_or_target(
+    tree: osmund_wm_core.semantic.SemanticTree,
+    spec: str,
+    fallback_x: i32,
+    fallback_y: i32,
+) -> (i32, i32, u32) {
+    let s = spec.trim()
+    if s.is_empty() { return (fallback_x, fallback_y, 0u32) }
+    if tree.resolve_target(s) is .Some(rt) {
+        return (rt.center_x, rt.center_y, rt.numeric_id)
+    }
+    let parts = s.split(",")
+    if parts.len() >= 2u64 {
+        let px = (std.num.parse_i64(parts[0u64].trim()) ?? fallback_x.to_i64()).to_i32()
+        let py = (std.num.parse_i64(parts[1u64].trim()) ?? fallback_y.to_i64()).to_i32()
+        return (px, py, 0u32)
+    }
+    (fallback_x, fallback_y, 0u32)
+}
+
+/// Deterministic AI action handler matching `osmund-shell mcp` 1:1 with `TakeoverGate` enforcement.
+priv fn Compositor.handle_ai_action(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+    mut ipc: osmund_wm.hypr_ipc.IpcServer,
+    raw: str,
+) -> str needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Fs } {
+    let sp = raw.find(" ") ?? raw.len()
+    let verb = if sp < raw.len() { raw[0u64..sp].trim() } else { raw.trim() }
+    let arg = if sp < raw.len() { raw[sp + 1u64..raw.len()].trim() } else { "" }
+
+    // Allow explicit takeover resume / read-only ipc_call even while paused!
+    if verb == "set_prop" {
+        let pp = arg.split("|")
+        if pp.len() >= 2u64 && pp[1u64].trim() == "takeover_resume" {
+            c.takeover.resume()
+            ipc.broadcast_event("takeover>>resumed")
+            return "{\"ok\":true,\"action\":\"set_prop\",\"prop\":\"takeover_resume\",\"takeover_gate\":${c.takeover.to_json()}}"
+        }
+    }
+    if verb == "ipc_call" && osmund_wm_core.semantic.is_readonly_ipc(arg) {
+        return c.handle_ipc_command(mut srv, mut ipc, arg)
+    }
+
+    // Enforce TakeoverGate (Escx2 / Lock-Screen Pause) on EVERY mutating AI action!
+    if c.takeover.enforce() is .Some(refusal) {
+        return refusal
+    }
+
+    let now_ms = (std.perf.now_ns() / 1_000_000u64).to_u32()
+
+    if verb == "focus" {
+        let tree = c.build_semantic_tree()
+        if tree.resolve_target(arg) is .Some(rt) {
+            match rt.role {
+                .Window => { c.focus_window_id(mut srv, mut ipc, rt.numeric_id) }
+                .Workspace => { c.switch_workspace(mut srv, mut ipc, rt.numeric_id) }
+                .Monitor => {
+                    if rt.numeric_id.to_u64() < c.monitors.len() {
+                        c.focused_monitor = rt.numeric_id.to_u64()
+                    }
+                }
+                .LayerSurface => {
+                    c.handle_pointer_move(mut srv, mut ipc, rt.center_x, rt.center_y, now_ms)
+                }
+            }
+            return "{\"ok\":true,\"action\":\"focus\",\"target\":\"${json_esc(arg)}\",\"id\":${rt.numeric_id}}"
+        }
+        return "{\"ok\":false,\"error\":\"target_not_found\",\"target\":\"${json_esc(arg)}\"}"
+    }
+
+    if verb == "hover" || verb == "click" || verb == "right_click" {
+        let tree = c.build_semantic_tree()
+        let (tx, ty, tid) = parse_xy_or_target(tree, arg, c.input.cursor_x, c.input.cursor_y)
+        let cx = std.num.clamp(tx, 0i32, c.width - 1i32)
+        let cy = std.num.clamp(ty, 0i32, c.height - 1i32)
+        c.handle_pointer_move(mut srv, mut ipc, cx, cy, now_ms)
+        if verb == "click" || verb == "right_click" {
+            let btn = if verb == "right_click" { 273u32 } else { 272u32 }
+            let (hit_win, _, _) = c.hit_test_window(cx, cy)
+            let eff_win = if hit_win != 0u32 { hit_win } else { tid }
+            if eff_win != 0u32 && eff_win != c.focused_win {
+                c.focus_window_id(mut srv, mut ipc, eff_win)
+            }
+            if eff_win != 0u32 {
+                srv.send_pointer_button(eff_win, now_ms, btn, true)
+                srv.send_pointer_button(eff_win, now_ms + 1u32, btn, false)
+            }
+        }
+        return "{\"ok\":true,\"action\":\"$verb\",\"x\":$cx,\"y\":$cy,\"target_id\":$tid}"
+    }
+
+    if verb == "scroll" {
+        let parts = arg.split("|")
+        let dx = if parts.len() >= 1u64 { (std.num.parse_i64(parts[0u64].trim()) ?? 0i64).to_i32() } else { 0i32 }
+        let dy = if parts.len() >= 2u64 { (std.num.parse_i64(parts[1u64].trim()) ?? 0i64).to_i32() } else { 0i32 }
+        let tspec = if parts.len() >= 3u64 { parts[2u64].trim() } else { "" }
+        let tree = c.build_semantic_tree()
+        let (tx, ty, tid) = parse_xy_or_target(tree, tspec, c.input.cursor_x, c.input.cursor_y)
+        c.handle_pointer_move(mut srv, mut ipc, std.num.clamp(tx, 0i32, c.width - 1i32), std.num.clamp(ty, 0i32, c.height - 1i32), now_ms)
+        let (hit_win, _, _) = c.hit_test_window(tx, ty)
+        let eff_win = if hit_win != 0u32 { hit_win } else if tid != 0u32 { tid } else { c.focused_win }
+        if eff_win != 0u32 {
+            if dy != 0i32 { srv.send_pointer_axis(eff_win, now_ms, 0u32, dy * 256i32) }
+            if dx != 0i32 { srv.send_pointer_axis(eff_win, now_ms, 1u32, dx * 256i32) }
+        }
+        return "{\"ok\":true,\"action\":\"scroll\",\"dx\":$dx,\"dy\":$dy,\"target_id\":$eff_win}"
+    }
+
+    if verb == "type" {
+        let sep = arg.find("|") ?? arg.len()
+        let submit = sep < arg.len() && arg[0u64..sep].trim() == "1"
+        let text = if sep < arg.len() { arg[sep + 1u64..arg.len()].clone() } else { arg.clone() }
+        let tb: [u8] = text
+        let sent = 0u64
+        if c.focused_win != 0u32 {
+            for i in 0..tb.len() {
+                let (kc, shift) = osmund_wm_core.semantic.ascii_to_evdev(tb[i])
+                if kc != 0u32 {
+                    if shift { srv.send_keyboard_modifiers(c.focused_win, 1u32, 0u32, 0u32) }
+                    srv.send_keyboard_key(c.focused_win, now_ms, kc, true)
+                    srv.send_keyboard_key(c.focused_win, now_ms + 1u32, kc, false)
+                    if shift { srv.send_keyboard_modifiers(c.focused_win, 0u32, 0u32, 0u32) }
+                    sent += 1u64
+                }
+            }
+            if submit {
+                srv.send_keyboard_key(c.focused_win, now_ms + 2u32, 28u32, true)
+                srv.send_keyboard_key(c.focused_win, now_ms + 3u32, 28u32, false)
+                sent += 1u64
+            }
+        }
+        return "{\"ok\":true,\"action\":\"type\",\"chars_sent\":$sent,\"submit\":$submit,\"focused\":${c.focused_win}}"
+    }
+
+    if verb == "key" {
+        let parts = arg.split("+")
+        let mod_mask = 0u32
+        let key_tok = arg.trim()
+        if parts.len() >= 2u64 {
+            key_tok = parts[parts.len() - 1u64].trim()
+            for i in 0..(parts.len() - 1u64) {
+                let m = parts[i].trim()
+                if m == "SHIFT" || m == "Shift" || m == "shift" { mod_mask = mod_mask | 1u32 }
+                else if m == "CTRL" || m == "Ctrl" || m == "ctrl" { mod_mask = mod_mask | 4u32 }
+                else if m == "ALT" || m == "Alt" || m == "alt" { mod_mask = mod_mask | 8u32 }
+                else if m == "SUPER" || m == "Super" || m == "super" { mod_mask = mod_mask | 64u32 }
+            }
+        }
+        let kc = osmund_wm_core.input.hypr_key_to_evdev(key_tok)
+        if kc != 0u32 && c.focused_win != 0u32 {
+            if mod_mask != 0u32 { srv.send_keyboard_modifiers(c.focused_win, mod_mask, 0u32, 0u32) }
+            srv.send_keyboard_key(c.focused_win, now_ms, kc, true)
+            srv.send_keyboard_key(c.focused_win, now_ms + 1u32, kc, false)
+            if mod_mask != 0u32 { srv.send_keyboard_modifiers(c.focused_win, 0u32, 0u32, 0u32) }
+        }
+        return "{\"ok\":true,\"action\":\"key\",\"key\":\"${json_esc(arg)}\",\"keycode\":$kc,\"mods\":$mod_mask}"
+    }
+
+    if verb == "move" || verb == "resize" {
+        let parts = arg.split("|")
+        let target = if parts.len() >= 1u64 { parts[0u64].trim() } else { "" }
+        let v1 = if parts.len() >= 2u64 { (std.num.parse_i64(parts[1u64].trim()) ?? 0i64).to_i32() } else { 0i32 }
+        let v2 = if parts.len() >= 3u64 { (std.num.parse_i64(parts[2u64].trim()) ?? 0i64).to_i32() } else { 0i32 }
+        let wid = c.focused_win
+        if !target.is_empty() {
+            let tree = c.build_semantic_tree()
+            if tree.resolve_target(target) is .Some(rt) { wid = rt.numeric_id }
+        }
+        if wid != 0u32 {
+            if c.find_window_meta(wid) is .Some(mi) {
+                if !c.windows[mi].floating {
+                    c.remove_from_ws(c.ws_idx(), wid)
+                    c.windows[mi].floating = true
+                }
+                if verb == "move" {
+                    c.windows[mi].float_rect.x = v1
+                    c.windows[mi].float_rect.y = v2
+                } else {
+                    c.windows[mi].float_rect.w = std.num.max(v1, 120i32)
+                    c.windows[mi].float_rect.h = std.num.max(v2, 80i32)
+                }
+                c.apply_layout_to_clients(mut srv)
+                let r = c.windows[mi].float_rect
+                return "{\"ok\":true,\"action\":\"$verb\",\"win_id\":$wid,\"rect\":{\"x\":${r.x},\"y\":${r.y},\"w\":${r.w},\"h\":${r.h}}}"
+            }
+        }
+        return "{\"ok\":false,\"error\":\"window_not_found\"}"
+    }
+
+    if verb == "workspace" {
+        let parts = arg.split("|")
+        let ws_s = if parts.len() >= 1u64 { parts[0u64].trim() } else { "1" }
+        let target = if parts.len() >= 2u64 { parts[1u64].trim() } else { "" }
+        if !target.is_empty() {
+            let tree = c.build_semantic_tree()
+            if tree.resolve_target(target) is .Some(rt) {
+                c.focus_window_id(mut srv, mut ipc, rt.numeric_id)
+            }
+            let _ = c.run_dispatcher(mut srv, mut ipc, "movetoworkspace", ws_s)
+        } else {
+            let _ = c.run_dispatcher(mut srv, mut ipc, "workspace", ws_s)
+        }
+        return "{\"ok\":true,\"action\":\"workspace\",\"active_workspace\":${c.active_workspace}}"
+    }
+
+    if verb == "set_prop" {
+        let parts = arg.split("|")
+        let target = if parts.len() >= 1u64 { parts[0u64].trim() } else { "" }
+        let prop = if parts.len() >= 2u64 { parts[1u64].trim() } else { "" }
+        let val = if parts.len() >= 3u64 { parts[2u64].trim() } else { "" }
+        if prop == "takeover_pause" {
+            c.takeover.pause()
+            return "{\"ok\":true,\"action\":\"set_prop\",\"prop\":\"takeover_pause\",\"takeover_gate\":${c.takeover.to_json()}}"
+        }
+        if prop == "theme" {
+            let _ = c.run_dispatcher(mut srv, mut ipc, "theme", val)
+            return "{\"ok\":true,\"action\":\"set_prop\",\"prop\":\"theme\",\"value\":\"${json_esc(val)}\"}"
+        }
+        if prop == "gaps_in" || prop == "gaps_out" || prop == "border_size" {
+            let _ = osmund_wm_core.hypr_config.apply_keyword(mut c.config, "general:$prop", val)
+            c.apply_layout_to_clients(mut srv)
+            return "{\"ok\":true,\"action\":\"set_prop\",\"prop\":\"$prop\",\"value\":\"${json_esc(val)}\"}"
+        }
+        if prop == "rounding" {
+            let _ = osmund_wm_core.hypr_config.apply_keyword(mut c.config, "decoration:rounding", val)
+            c.bg_dirty = true; c.damage_dirty = true
+            return "{\"ok\":true,\"action\":\"set_prop\",\"prop\":\"rounding\",\"value\":\"${json_esc(val)}\"}"
+        }
+        let wid = c.focused_win
+        if !target.is_empty() {
+            let tree = c.build_semantic_tree()
+            if tree.resolve_target(target) is .Some(rt) { wid = rt.numeric_id }
+        }
+        if wid != 0u32 {
+            if c.find_window_meta(wid) is .Some(mi) {
+                if prop == "floating" {
+                    let want = val == "true" || val == "1"
+                    if c.windows[mi].floating != want {
+                        c.focus_window_id(mut srv, mut ipc, wid)
+                        let _ = c.run_dispatcher(mut srv, mut ipc, "togglefloating", "")
+                    }
+                } else if prop == "fullscreen" {
+                    c.windows[mi].fullscreen = val == "true" || val == "1"
+                    c.apply_layout_to_clients(mut srv)
+                } else if prop == "pin" {
+                    c.windows[mi].pinned = val == "true" || val == "1"
+                    c.bg_dirty = true; c.damage_dirty = true
+                } else if prop == "opacity" {
+                    let f = std.num.parse_f64(val) ?? 1.0
+                    c.windows[mi].opacity = std.num.clamp((f * 255.0 + 0.5).to_i64(), 0i64, 255i64).to_u8()
+                    c.bg_dirty = true; c.damage_dirty = true
+                }
+                return "{\"ok\":true,\"action\":\"set_prop\",\"win_id\":$wid,\"prop\":\"${json_esc(prop)}\",\"value\":\"${json_esc(val)}\"}"
+            }
+        }
+        return "{\"ok\":true,\"action\":\"set_prop\",\"prop\":\"${json_esc(prop)}\",\"value\":\"${json_esc(val)}\"}"
+    }
+
+    if verb == "set_layout" {
+        let a = arg.trim()
+        if a == "dwindle" || a == "master" || a == "freedom" {
+            c.config.layout_name = a.clone()
+            c.apply_layout_to_clients(mut srv)
+        } else {
+            let _ = c.run_dispatcher(mut srv, mut ipc, "layoutpreset", a)
+        }
+        return "{\"ok\":true,\"action\":\"set_layout\",\"preset\":\"${c.config.layout_preset_id}\",\"wm_mode\":\"${c.config.layout_name}\"}"
+    }
+
+    if verb == "ipc_call" {
+        return c.handle_ipc_command(mut srv, mut ipc, arg)
+    }
+
+    "{\"ok\":false,\"error\":\"unknown_ai_action\",\"verb\":\"${json_esc(verb)}\"}"
+}
+
 test "Compositor handles layer exclusive zones, Master+Dwindle layouts, and named special workspaces" {
     let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
     let comp = Compositor.new(
@@ -2062,6 +2463,11 @@ test "Compositor handles layer exclusive zones, Master+Dwindle layouts, and name
     comp.recompute_layers()
     let wa = comp.work_area()
     assert wa.y == 24i32 && wa.h == 1128i32
+
+    // Live Semantic Tree includes monitors, workspaces, and layer surfaces with TakeoverGate status!
+    let tree = comp.build_semantic_tree()
+    let sj = tree.to_json(comp.takeover)
+    assert sj.contains("\"role\":\"monitor\"") && sj.contains("\"role\":\"workspace\"") && sj.contains("\"id\":\"layer:100\"") && sj.contains("\"allowed\":true")
 
     // Named special workspace slots
     let s1 = comp.special_slot_for("dropdown")

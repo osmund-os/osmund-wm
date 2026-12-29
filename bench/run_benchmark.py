@@ -245,28 +245,85 @@ def bench_clients(num_clients: int, extra_args: list[str], dump_ppm: str | None 
                     "telemetry_snapshot": tel_j,
                 }
 
-                # Exercise first-party Bloodlang MCP server (15 tools + 5 resources)
-                if MCP_BIN.exists():
+                # Exercise native `osmund-wm mcp` (36 tools: 15 canonical 1:1 + 21 wm_*, 9 resources, <1ms RTT, TakeoverGate)
+                if WM_BIN.exists():
                     menv = env.copy()
                     menv["OSMUND_WM_IPC"] = ipc_sock
-                    reqs = "\n".join([
-                        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "bench", "version": "1.0"}}}),
-                        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-                        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-                        json.dumps({"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}}),
-                        json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "wm_list_windows", "arguments": {}}}),
-                        json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "wm_active_workspace", "arguments": {}}}),
-                        json.dumps({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "wm_batch_dispatch", "arguments": {"commands": "dispatch workspace 2 ; dispatch workspace 1"}}}),
-                    ]) + "\n"
-                    mp = subprocess.run([str(MCP_BIN)], input=reqs, env=menv, capture_output=True, text=True, timeout=5)
-                    replies = [json.loads(l) for l in mp.stdout.splitlines() if l.strip()]
+                    proc = subprocess.Popen(
+                        [str(WM_BIN), "mcp"],
+                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        env=menv, text=True, bufsize=1,
+                    )
+                    def rpc_call(msg: dict) -> dict:
+                        proc.stdin.write(json.dumps(msg) + "\n")
+                        proc.stdin.flush()
+                        line = proc.stdout.readline()
+                        return json.loads(line) if line.strip() else {}
+
+                    r_init = rpc_call({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "bench", "version": "1.3"}}})
+                    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+                    proc.stdin.flush()
+                    r_tools = rpc_call({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+                    r_res = rpc_call({"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}})
+                    tool_names = [t["name"] for t in r_tools.get("result", {}).get("tools", [])]
+                    required_1to1 = [
+                        "observe", "find", "focus", "click", "right_click", "hover",
+                        "type", "key", "scroll", "move", "resize", "workspace",
+                        "set_prop", "ipc_call", "set_layout",
+                    ]
+                    has_all_1to1 = all(tn in tool_names for tn in required_1to1)
+
+                    # Measure 50 live `observe` JSON-RPC round-trips over persistent stdio + AF_UNIX IPC (<1ms target!)
+                    rtt_us = []
+                    obs_body = ""
+                    for k in range(50):
+                        t0 = time.perf_counter_ns()
+                        ro = rpc_call({"jsonrpc": "2.0", "id": 100 + k, "method": "tools/call", "params": {"name": "observe", "arguments": {}}})
+                        rtt_us.append((time.perf_counter_ns() - t0) / 1000.0)
+                        if k == 0:
+                            obs_body = ro.get("result", {}).get("content", [{}])[0].get("text", "")
+                    rtt_us.sort()
+                    obs_j = json.loads(obs_body) if obs_body.startswith("{") else {}
+
+                    r_find = rpc_call({"jsonrpc": "2.0", "id": 200, "method": "tools/call", "params": {"name": "find", "arguments": {"role": "window"}}})
+                    r_click = rpc_call({"jsonrpc": "2.0", "id": 201, "method": "tools/call", "params": {"name": "click", "arguments": {"target": "win:1"}}})
+                    r_type = rpc_call({"jsonrpc": "2.0", "id": 202, "method": "tools/call", "params": {"name": "type", "arguments": {"text": "hi", "submit": True}}})
+                    r_scroll = rpc_call({"jsonrpc": "2.0", "id": 203, "method": "tools/call", "params": {"name": "scroll", "arguments": {"dy": 15, "target": "win:1"}}})
+                    # Verify TakeoverGate pause blocks mutations and resume restores control!
+                    r_pause = rpc_call({"jsonrpc": "2.0", "id": 204, "method": "tools/call", "params": {"name": "set_prop", "arguments": {"prop": "takeover_pause", "value": "1"}}})
+                    r_blocked = rpc_call({"jsonrpc": "2.0", "id": 205, "method": "tools/call", "params": {"name": "set_layout", "arguments": {"layout": "macos"}}})
+                    r_resume = rpc_call({"jsonrpc": "2.0", "id": 206, "method": "tools/call", "params": {"name": "set_prop", "arguments": {"prop": "takeover_resume", "value": "1"}}})
+                    r_layout = rpc_call({"jsonrpc": "2.0", "id": 207, "method": "tools/call", "params": {"name": "set_layout", "arguments": {"layout": "osmund"}}})
+                    r_batch = rpc_call({"jsonrpc": "2.0", "id": 208, "method": "tools/call", "params": {"name": "wm_batch_dispatch", "arguments": {"commands": "dispatch workspace 2 ; dispatch workspace 1"}}})
+
+                    proc.stdin.close()
+                    proc.wait(timeout=5)
+                    def tool_text(r: dict) -> str:
+                        return r.get("result", {}).get("content", [{}])[0].get("text", "")
+                    def tool_ok(r: dict) -> bool:
+                        return bool(r.get("result")) and not r.get("result", {}).get("isError", False)
+                    blk_txt = tool_text(r_blocked)
+                    lay_txt = tool_text(r_layout)
                     mcp_res = {
-                        "rc": mp.returncode,
-                        "tool_count": len(replies[1]["result"]["tools"]) if len(replies) > 1 else 0,
-                        "resource_count": len(replies[2]["result"]["resources"]) if len(replies) > 2 else 0,
-                        "windows_ok": len(replies) > 3 and not replies[3]["result"].get("isError", False),
-                        "active_ws_ok": len(replies) > 4 and not replies[4]["result"].get("isError", False),
-                        "batch_ok": len(replies) > 5 and not replies[5]["result"].get("isError", False),
+                        "rc": proc.returncode,
+                        "native_subcommand": "osmund-wm mcp",
+                        "tool_count": len(tool_names),
+                        "resource_count": len(r_res.get("result", {}).get("resources", [])),
+                        "has_all_1to1_tools": has_all_1to1,
+                        "observe_schema": obs_j.get("schema"),
+                        "observe_nodes": obs_j.get("node_count", 0),
+                        "observe_rtt_p50_us": round(rtt_us[len(rtt_us) // 2], 1),
+                        "observe_rtt_p95_us": round(rtt_us[int(len(rtt_us) * 0.95)], 1),
+                        "observe_sub_ms": rtt_us[len(rtt_us) // 2] < 1000.0,
+                        "find_ok": tool_ok(r_find) and "\"matches\"" in tool_text(r_find),
+                        "click_ok": tool_ok(r_click) and "\"ok\":true" in tool_text(r_click),
+                        "type_ok": tool_ok(r_type) and "\"ok\":true" in tool_text(r_type),
+                        "scroll_ok": tool_ok(r_scroll) and "\"ok\":true" in tool_text(r_scroll),
+                        "takeover_blocked_ok": "\"blocked\":true" in blk_txt,
+                        "takeover_resumed_ok": "\"ok\":true" in lay_txt,
+                        "windows_ok": obs_j.get("node_count", 0) >= 3,
+                        "active_ws_ok": obs_j.get("active_workspace") == 1,
+                        "batch_ok": tool_ok(r_batch) and "ok" in tool_text(r_batch),
                     }
         finally:
             comp.send_signal(signal.SIGTERM)
