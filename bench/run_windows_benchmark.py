@@ -148,7 +148,7 @@ def bench_live_dry_run_and_mcp() -> dict:
                 json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
                 json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
                 json.dumps({"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}}),
-                json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "observe", "arguments": {}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "ui_observe", "arguments": {}}}),
                 json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "wm_list_windows", "arguments": {}}}),
                 json.dumps({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "wm_batch_dispatch", "arguments": {"commands": "dispatch workspace 3 ; dispatch workspace 1"}}}),
             ]) + "\n"
@@ -159,7 +159,7 @@ def bench_live_dry_run_and_mcp() -> dict:
                 "rc": mr.returncode,
                 "tool_count": len(by_id.get(2, {}).get("result", {}).get("tools", [])),
                 "resource_count": len(by_id.get(3, {}).get("result", {}).get("resources", [])),
-                "monitors_ok": not by_id.get(4, {}).get("result", {}).get("isError", False) and "osmund.semantic.v1" in json.dumps(by_id.get(4, {})),
+                "monitors_ok": not by_id.get(4, {}).get("result", {}).get("isError", False) and "osmund-ui" in json.dumps(by_id.get(4, {})),
                 "windows_ok": not by_id.get(5, {}).get("result", {}).get("isError", False) and "[" in json.dumps(by_id.get(5, {})),
                 "batch_ok": not by_id.get(6, {}).get("result", {}).get("isError", False) and "ok" in json.dumps(by_id.get(6, {})),
             }

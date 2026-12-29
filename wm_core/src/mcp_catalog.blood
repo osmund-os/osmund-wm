@@ -1,84 +1,92 @@
-/// Shared Zero-Unsafe MCP Catalog & Deterministic Command Mapper for `osmund-wm`
+/// Shared Zero-Unsafe MCP Catalog (`servers.osmund-ui` 1:1) & Command Mapper for `osmund-wm`
 ///
-/// Used identically by:
-///  - `osmund-wm mcp` (native Linux Wayland/DRM binary)
-///  - `osmund-wm-win.exe mcp` (native Windows 10/11 Win32/DWM binary)
-///  - `osmund-wm-mcp` / `osmund-wm-mcp.exe` (standalone MCP server binary)
-///
-/// Exposes 15 canonical `osmund-shell mcp` 1:1 deterministic AI control tools + 21
-/// backward-compatible Hyprland `wm_*` tools (36 tools total) and 9 JSON resources.
+/// Aligned 1:1 with `osmund-os/osmund` `core/mcp-spec/osmund-mcp-contract.json` (`schema_version: 1.0.0`,
+/// `servers.osmund-ui`):
+///  - Exact 13 canonical `ui_*` tools:
+///      `ui_observe`, `ui_find`, `ui_click`, `ui_right_click`, `ui_hover`, `ui_type`,
+///      `ui_key`, `ui_scroll`, `ui_focus`, `ui_set_prop`, `ui_ipc_call`, `ui_set_layout`, `ui_stop`
+///  - Plus 21 Hyprland-compatible `wm_*` tools (34 tools total) and 9 live JSON resources.
+///  - Used identically by `osmund-wm mcp`, `osmund-wm-win.exe mcp`, and `osmund-wm-mcp`.
 namespace osmund_wm_core.mcp_catalog
 
+@derive(Copy, std.Json)
+priv struct UiObserveArgs {
+    max_depth: i32 = -1i32
+    include_hidden: bool = false
+}
+
 @derive(std.Json)
-priv struct FindArgs {
+priv struct UiFindArgs {
+    id: str = ""
     role: str = ""
+    name: str = ""
+    name_contains: str = ""
+    text: str = ""
+    text_contains: str = ""
     query: str = ""
-    visible_only: bool = false
+    only_visible: bool = true
     focused_only: bool = false
 }
 
 @derive(std.Json)
-priv struct TargetArgs {
+priv struct UiTargetArgs {
+    id: str = ""
+    target_id: str = ""
     target: str = ""
     x: i32 = -1i32
     y: i32 = -1i32
 }
 
 @derive(std.Json)
-priv struct TypeArgs {
+priv struct UiTypeArgs {
+    id: str = ""
+    target_id: str = ""
     text: str
     submit: bool = false
 }
 
 @derive(std.Json)
-priv struct KeyArgs {
-    key: str
+priv struct UiKeyArgs {
+    key: str = ""
+    combo: str = ""
+    id: str = ""
+    target_id: str = ""
 }
 
 @derive(std.Json)
-priv struct ScrollArgs {
-    dx: i32 = 0i32
-    dy: i32 = 0i32
+priv struct UiScrollArgs {
+    id: str = ""
+    target_id: str = ""
     target: str = ""
+    delta_x: i32 = 0i32
+    delta_y: i32 = -120i32
     x: i32 = -1i32
     y: i32 = -1i32
 }
 
 @derive(std.Json)
-priv struct MoveArgs {
+priv struct UiSetPropArgs {
+    id: str = ""
+    target_id: str = ""
     target: str = ""
-    x: i32
-    y: i32
-}
-
-@derive(std.Json)
-priv struct ResizeArgs {
-    target: str = ""
-    w: i32
-    h: i32
-}
-
-@derive(std.Json)
-priv struct WorkspaceArgs {
-    workspace: str
-    target: str = ""
-}
-
-@derive(std.Json)
-priv struct SetPropArgs {
-    target: str = ""
-    prop: str
+    property: str = ""
+    prop: str = ""
     value: str
 }
 
 @derive(std.Json)
-priv struct IpcCallArgs {
-    command: str
+priv struct UiIpcCallArgs {
+    target: str = ""
+    method: str = ""
+    payload: str = ""
+    command: str = ""
 }
 
 @derive(std.Json)
-priv struct SetLayoutArgs {
-    layout: str
+priv struct UiSetLayoutArgs {
+    layout_id: str = ""
+    id: str = ""
+    layout: str = ""
 }
 
 @derive(std.Json)
@@ -135,7 +143,9 @@ pub fn resolve_ipc_endpoint() -> str needs { std.sys.Env } {
     ""
 }
 
-priv fn target_spec(target: str, x: i32, y: i32) -> str {
+priv fn pick_target(id: str, target_id: str, target: str, x: i32, y: i32) -> str {
+    if !id.is_empty() { return id.clone() }
+    if !target_id.is_empty() { return target_id.clone() }
     if !target.is_empty() { return target.clone() }
     if x >= 0i32 && y >= 0i32 { return "$x,$y" }
     ""
@@ -143,17 +153,15 @@ priv fn target_spec(target: str, x: i32, y: i32) -> str {
 
 pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     let empty_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{}}")?
-    let find_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\",\"enum\":[\"\",\"monitor\",\"workspace\",\"window\",\"layer_surface\"]},\"query\":{\"type\":\"string\"},\"visible_only\":{\"type\":\"boolean\"},\"focused_only\":{\"type\":\"boolean\"}}}")?
-    let target_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"}}}")?
-    let type_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"submit\":{\"type\":\"boolean\"}},\"required\":[\"text\"]}")?
-    let key_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"]}")?
-    let scroll_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"dx\":{\"type\":\"integer\"},\"dy\":{\"type\":\"integer\"},\"target\":{\"type\":\"string\"},\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"}}}")?
-    let move_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"}},\"required\":[\"x\",\"y\"]}")?
-    let resize_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"w\":{\"type\":\"integer\"},\"h\":{\"type\":\"integer\"}},\"required\":[\"w\",\"h\"]}")?
-    let ws_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"workspace\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"}},\"required\":[\"workspace\"]}")?
-    let prop_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"prop\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}},\"required\":[\"prop\",\"value\"]}")?
-    let ipc_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}")?
-    let set_layout_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"enum\":[\"osmund\",\"windows-11\",\"omarchy\",\"ubuntu\",\"macos\",\"dwindle\",\"master\",\"freedom\"]}},\"required\":[\"layout\"]}")?
+    let observe_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"max_depth\":{\"type\":\"integer\"},\"include_hidden\":{\"type\":\"boolean\"}}}")?
+    let find_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"name_contains\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"text_contains\":{\"type\":\"string\"},\"query\":{\"type\":\"string\"},\"only_visible\":{\"type\":\"boolean\"},\"focused_only\":{\"type\":\"boolean\"}}}")?
+    let target_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"target_id\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"}}}")?
+    let type_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"target_id\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"submit\":{\"type\":\"boolean\"}},\"required\":[\"text\"]}")?
+    let key_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"combo\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"target_id\":{\"type\":\"string\"}}}")?
+    let scroll_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"target_id\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"delta_x\":{\"type\":\"integer\"},\"delta_y\":{\"type\":\"integer\"},\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"}}}")?
+    let prop_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"target_id\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},\"property\":{\"type\":\"string\"},\"prop\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}},\"required\":[\"value\"]}")?
+    let ipc_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"command\":{\"type\":\"string\"}}}")?
+    let set_layout_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"layout_id\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"layout\":{\"type\":\"string\"}}}")?
     let dispatch_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"arg\":{\"type\":\"string\"}},\"required\":[\"command\"]}")?
     let batch_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"commands\":{\"type\":\"string\"}},\"required\":[\"commands\"]}")?
     let theme_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"theme\":{\"type\":\"string\",\"enum\":[\"admiralty\",\"dover\",\"toggle\"]}},\"required\":[\"theme\"]}")?
@@ -164,23 +172,21 @@ pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     let exec_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}")?
 
     let tools: Vec<mcp.Tool> = [
-        // Canonical 1:1 `osmund-shell mcp` deterministic semantic tools (0 vision tokens, <1ms RTT)
-        mcp.Tool.new("observe", "Return live Semantic Window & Surface Tree (monitors, workspaces, windows, layer_surfaces, rects, states, actions, IPC targets, TakeoverGate)", empty_schema.clone()),
-        mcp.Tool.new("find", "Deterministically find semantic nodes by role, text query (id/name/title/app_id), visibility, or focus", find_schema),
-        mcp.Tool.new("focus", "Focus a monitor, workspace, window, or layer surface by semantic id or query (honors TakeoverGate)", target_schema.clone()),
-        mcp.Tool.new("click", "Left-click a semantic target center or (x, y) coordinate (honors TakeoverGate)", target_schema.clone()),
-        mcp.Tool.new("right_click", "Right-click a semantic target center or (x, y) coordinate (honors TakeoverGate)", target_schema.clone()),
-        mcp.Tool.new("hover", "Move pointer over a semantic target center or (x, y) coordinate (honors TakeoverGate)", target_schema),
-        mcp.Tool.new("type", "Type ASCII text into the focused surface with optional submit=true Return key (honors TakeoverGate)", type_schema),
-        mcp.Tool.new("key", "Send a deterministic key or chord (e.g. Return, Escape, CTRL+C, SUPER+Q) (honors TakeoverGate)", key_schema),
-        mcp.Tool.new("scroll", "Send deterministic pointer scroll (dx, dy) at a target or cursor (honors TakeoverGate)", scroll_schema),
-        mcp.Tool.new("move", "Move a window deterministically to exact (x, y) coordinates (honors TakeoverGate)", move_schema),
-        mcp.Tool.new("resize", "Resize a window deterministically to exact (w, h) dimensions (honors TakeoverGate)", resize_schema),
-        mcp.Tool.new("workspace", "Switch active workspace or move a target window to a workspace (honors TakeoverGate)", ws_schema),
-        mcp.Tool.new("set_prop", "Set a window or compositor property (floating, fullscreen, pin, opacity, rounding, gaps_in, gaps_out, border_size, theme, takeover_pause, takeover_resume)", prop_schema),
-        mcp.Tool.new("ipc_call", "Execute a raw Hyprland/OSmund IPC command or [[BATCH]] (mutating commands honor TakeoverGate)", ipc_schema),
-        mcp.Tool.new("set_layout", "Switch declarative layout preset (osmund, windows-11, omarchy, ubuntu, macos) or tiling mode (dwindle, master, freedom) (honors TakeoverGate)", set_layout_schema.clone()),
-        // Backward-compatible Hyprland `wm_*` tools
+        // --- Canonical 13 `servers.osmund-ui` tools (`core/mcp-spec/osmund-mcp-contract.json` 1:1) ---
+        mcp.Tool.new("ui_observe", "Return live canonical Semantic UI Tree (monitors, workspaces, windows, layer surfaces, rects, states, actions, ipc_target, children, TakeoverGate) with 0 vision tokens", observe_schema),
+        mcp.Tool.new("ui_find", "Deterministically find semantic nodes by id, role, name, text, or visibility", find_schema),
+        mcp.Tool.new("ui_click", "Left-click a semantic node center by id/target_id or (x, y) coordinate (honors TakeoverGate)", target_schema.clone()),
+        mcp.Tool.new("ui_right_click", "Right-click a semantic node center by id/target_id or (x, y) coordinate (honors TakeoverGate)", target_schema.clone()),
+        mcp.Tool.new("ui_hover", "Move pointer over a semantic node center by id/target_id or (x, y) coordinate (honors TakeoverGate)", target_schema.clone()),
+        mcp.Tool.new("ui_type", "Type ASCII text into a target/focused surface with optional submit=true Return key (honors TakeoverGate)", type_schema),
+        mcp.Tool.new("ui_key", "Send a deterministic key or chord (combo/key, e.g. Return, CTRL+C, SUPER+Q) (honors TakeoverGate)", key_schema),
+        mcp.Tool.new("ui_scroll", "Send deterministic pointer scroll (delta_x, delta_y) at target id or cursor (honors TakeoverGate)", scroll_schema),
+        mcp.Tool.new("ui_focus", "Focus a monitor, workspace, window, or layer surface by semantic id (honors TakeoverGate)", target_schema),
+        mcp.Tool.new("ui_set_prop", "Set a semantic node or compositor property (floating, fullscreen, pin, opacity, rounding, gaps_in, gaps_out, border_size, theme, move, resize, workspace, takeover_resume)", prop_schema),
+        mcp.Tool.new("ui_ipc_call", "Execute a typed or raw Hyprland/OSmund IPC call (mutating commands honor TakeoverGate)", ipc_schema),
+        mcp.Tool.new("ui_set_layout", "Switch declarative layout preset (osmund, windows-11, omarchy, ubuntu, macos) or tiling mode (dwindle, master, freedom) (honors TakeoverGate)", set_layout_schema.clone()),
+        mcp.Tool.new("ui_stop", "Immediately halt AI control via TakeoverGate (hud_stop_clicked)", empty_schema.clone()),
+        // --- Backward-compatible Hyprland `wm_*` tools ---
         mcp.Tool.new("wm_list_windows", "List all tiled, floating, grouped, and fullscreen windows with PID & focusHistoryID", empty_schema.clone()),
         mcp.Tool.new("wm_active_window", "Get the currently focused window metadata", empty_schema.clone()),
         mcp.Tool.new("wm_list_workspaces", "List active workspaces (1..10 + named special workspaces)", empty_schema.clone()),
@@ -195,7 +201,7 @@ pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
         mcp.Tool.new("wm_reload_config", "Reload Hyprland/OSmund configuration files live", empty_schema),
         mcp.Tool.new("wm_get_option", "Read a live Hyprland configuration option (e.g. general:layout, general:gaps_in)", opt_schema),
         mcp.Tool.new("wm_set_layout", "Switch active layout engine or declarative preset live", set_layout_schema),
-        mcp.Tool.new("wm_group_action", "Control tabbed window groups (togglegroup, changegroupactive, moveintogroup, moveoutofgroup, lockactivegroup)", group_schema),
+        mcp.Tool.new("wm_group_action", "Control tabbed window groups", group_schema),
         mcp.Tool.new("wm_exec", "Spawn an application inside the compositor session", exec_schema),
         mcp.Tool.new("wm_dispatch", "Run any Hyprland-compatible dispatcher", dispatch_schema),
         mcp.Tool.new("wm_batch_dispatch", "Run semicolon-separated Hyprland IPC batch commands atomically", batch_schema),
@@ -205,8 +211,8 @@ pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     ]
 
     let resources: Vec<mcp.Resource> = [
-        mcp.Resource { uri: "wm://state/semantic_tree", name: "semantic_tree", description: .Some("Live zero-vision Semantic Window & Surface Tree JSON"), mime_type: .Some("application/json") },
-        mcp.Resource { uri: "wm://state/takeover", name: "takeover", description: .Some("Live TakeoverGate (Escx2 / lock-screen) safety state JSON"), mime_type: .Some("application/json") },
+        mcp.Resource { uri: "wm://state/semantic_tree", name: "semantic_tree", description: .Some("Live canonical servers.osmund-ui Semantic UI Tree JSON"), mime_type: .Some("application/json") },
+        mcp.Resource { uri: "wm://state/takeover", name: "takeover", description: .Some("Live TakeoverGate (Escx2 / ui_stop / lock-screen) safety state JSON"), mime_type: .Some("application/json") },
         mcp.Resource { uri: "wm://state/clients", name: "clients", description: .Some("Live window tree JSON"), mime_type: .Some("application/json") },
         mcp.Resource { uri: "wm://state/monitors", name: "monitors", description: .Some("Active monitors & work areas JSON"), mime_type: .Some("application/json") },
         mcp.Resource { uri: "wm://state/workspaces", name: "workspaces", description: .Some("Active workspaces JSON"), mime_type: .Some("application/json") },
@@ -219,62 +225,79 @@ pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     mcp.Catalog.new(tools: tools, resources: .Static { items: resources })?
 }
 
-/// Decodes an MCP tool call into `(ok, ipc_command_or_error)`.
+/// Decodes a canonical `servers.osmund-ui` or `wm_*` MCP tool call into `(ok, ipc_command_or_error)`.
 pub fn tool_call_to_ipc(call: mcp.Tool.Call) -> (bool, str) {
     let name = call.name
-    if name == "observe" { return (true, "j/semantic_tree") }
-    if name == "find" {
-        let args: FindArgs = try { call.decode<FindArgs>()? } catch { e => { return (false, "invalid args: $e") } }
-        let vis = if args.visible_only { "1" } else { "0" }
+    if name == "ui_observe" {
+        let _args: UiObserveArgs = try { call.decode<UiObserveArgs>()? } catch { _ => UiObserveArgs {} }
+        return (true, "j/semantic_tree")
+    }
+    if name == "ui_stop" {
+        return (true, "ai/stop")
+    }
+    if name == "ui_find" {
+        let args: UiFindArgs = try { call.decode<UiFindArgs>()? } catch { e => { return (false, "invalid args: $e") } }
+        let q = if !args.id.is_empty() { args.id }
+            else if !args.name.is_empty() { args.name }
+            else if !args.name_contains.is_empty() { args.name_contains }
+            else if !args.text.is_empty() { args.text }
+            else if !args.text_contains.is_empty() { args.text_contains }
+            else { args.query }
+        let vis = if args.only_visible { "1" } else { "0" }
         let foc = if args.focused_only { "1" } else { "0" }
-        return (true, "j/semantic_find ${args.role}|${args.query}|$vis|$foc")
+        return (true, "j/semantic_find ${args.role}|$q|$vis|$foc")
     }
-    if name == "focus" {
-        let args: TargetArgs = try { call.decode<TargetArgs>()? } catch { e => { return (false, "invalid args: $e") } }
-        return (true, "ai/focus ${args.target}")
+    if name == "ui_focus" {
+        let args: UiTargetArgs = try { call.decode<UiTargetArgs>()? } catch { e => { return (false, "invalid args: $e") } }
+        let t = pick_target(args.id, args.target_id, args.target, args.x, args.y)
+        return (true, "ai/focus $t")
     }
-    if name == "click" || name == "right_click" || name == "hover" {
-        let args: TargetArgs = try { call.decode<TargetArgs>()? } catch { e => { return (false, "invalid args: $e") } }
-        let spec = target_spec(args.target, args.x, args.y)
-        return (true, "ai/$name $spec")
+    if name == "ui_click" || name == "ui_right_click" || name == "ui_hover" {
+        let args: UiTargetArgs = try { call.decode<UiTargetArgs>()? } catch { e => { return (false, "invalid args: $e") } }
+        let t = pick_target(args.id, args.target_id, args.target, args.x, args.y)
+        let verb = if name == "ui_click" { "click" } else if name == "ui_right_click" { "right_click" } else { "hover" }
+        return (true, "ai/$verb $t")
     }
-    if name == "type" {
-        let args: TypeArgs = try { call.decode<TypeArgs>()? } catch { e => { return (false, "invalid args: $e") } }
+    if name == "ui_type" {
+        let args: UiTypeArgs = try { call.decode<UiTypeArgs>()? } catch { e => { return (false, "invalid args: $e") } }
         let sub = if args.submit { "1" } else { "0" }
-        return (true, "ai/type $sub|${args.text}")
+        let t = if !args.id.is_empty() { args.id } else { args.target_id }
+        return (true, "ai/type $sub|$t|${args.text}")
     }
-    if name == "key" {
-        let args: KeyArgs = try { call.decode<KeyArgs>()? } catch { e => { return (false, "invalid args: $e") } }
-        return (true, "ai/key ${args.key}")
+    if name == "ui_key" {
+        let args: UiKeyArgs = try { call.decode<UiKeyArgs>()? } catch { e => { return (false, "invalid args: $e") } }
+        let k = if !args.combo.is_empty() { args.combo } else { args.key }
+        if k.is_empty() { return (false, "ui_key: missing required 'key' or 'combo'") }
+        return (true, "ai/key $k")
     }
-    if name == "scroll" {
-        let args: ScrollArgs = try { call.decode<ScrollArgs>()? } catch { e => { return (false, "invalid args: $e") } }
-        let spec = target_spec(args.target, args.x, args.y)
-        return (true, "ai/scroll ${args.dx}|${args.dy}|$spec")
+    if name == "ui_scroll" {
+        let args: UiScrollArgs = try { call.decode<UiScrollArgs>()? } catch { e => { return (false, "invalid args: $e") } }
+        let t = pick_target(args.id, args.target_id, args.target, args.x, args.y)
+        return (true, "ai/scroll ${args.delta_x}|${args.delta_y}|$t")
     }
-    if name == "move" {
-        let args: MoveArgs = try { call.decode<MoveArgs>()? } catch { e => { return (false, "invalid args: $e") } }
-        return (true, "ai/move ${args.target}|${args.x}|${args.y}")
+    if name == "ui_set_prop" {
+        let args: UiSetPropArgs = try { call.decode<UiSetPropArgs>()? } catch { e => { return (false, "invalid args: $e") } }
+        let t = pick_target(args.id, args.target_id, args.target, -1i32, -1i32)
+        let p = if !args.property.is_empty() { args.property } else { args.prop }
+        if p.is_empty() { return (false, "ui_set_prop: missing required 'property'") }
+        return (true, "ai/set_prop $t|$p|${args.value}")
     }
-    if name == "resize" {
-        let args: ResizeArgs = try { call.decode<ResizeArgs>()? } catch { e => { return (false, "invalid args: $e") } }
-        return (true, "ai/resize ${args.target}|${args.w}|${args.h}")
+    if name == "ui_ipc_call" {
+        let args: UiIpcCallArgs = try { call.decode<UiIpcCallArgs>()? } catch { e => { return (false, "invalid args: $e") } }
+        let cmd = if !args.command.is_empty() {
+            args.command
+        } else if !args.method.is_empty() {
+            if args.payload.is_empty() || args.payload == "{}" { args.method } else { "${args.method} ${args.payload}" }
+        } else {
+            args.target
+        }
+        return (true, "ai/ipc_call $cmd")
     }
-    if name == "workspace" {
-        let args: WorkspaceArgs = try { call.decode<WorkspaceArgs>()? } catch { e => { return (false, "invalid args: $e") } }
-        return (true, "ai/workspace ${args.workspace}|${args.target}")
-    }
-    if name == "set_prop" {
-        let args: SetPropArgs = try { call.decode<SetPropArgs>()? } catch { e => { return (false, "invalid args: $e") } }
-        return (true, "ai/set_prop ${args.target}|${args.prop}|${args.value}")
-    }
-    if name == "ipc_call" {
-        let args: IpcCallArgs = try { call.decode<IpcCallArgs>()? } catch { e => { return (false, "invalid args: $e") } }
-        return (true, "ai/ipc_call ${args.command}")
-    }
-    if name == "set_layout" || name == "wm_set_layout" {
-        let args: SetLayoutArgs = try { call.decode<SetLayoutArgs>()? } catch { e => { return (false, "invalid args: $e") } }
-        return (true, "ai/set_layout ${args.layout}")
+    if name == "ui_set_layout" || name == "wm_set_layout" {
+        let args: UiSetLayoutArgs = try { call.decode<UiSetLayoutArgs>()? } catch { e => { return (false, "invalid args: $e") } }
+        let lid = if !args.layout_id.is_empty() { args.layout_id } else if !args.id.is_empty() { args.id } else { args.layout }
+        if lid.is_empty() { return (false, "ui_set_layout: missing required 'layout_id'") }
+        return (true, "ai/set_layout $lid")
     }
     if name == "wm_list_windows" { return (true, "j/clients") }
     if name == "wm_active_window" { return (true, "j/activewindow") }
@@ -338,9 +361,9 @@ pub fn resource_uri_to_ipc(uri: str) -> Option<str> {
     .None
 }
 
-test "Shared MCP catalog validates all 36 osmund-wm tools (15 canonical 1:1 + 21 wm_*) and 9 resources" {
+test "Shared MCP catalog aligns 1:1 with canonical servers.osmund-ui (13 ui_* tools + 21 wm_* tools = 34 tools, 9 resources)" {
     let cat = build_catalog()?
-    let cfg = mcp.Session.Config.new("osmund-wm", "1.3.0")
+    let cfg = mcp.Session.Config.new("osmund-ui", "1.0.0")
     let _s = mcp.Session.new(move cfg, move cat)?
     assert resource_uri_to_ipc("wm://state/semantic_tree") is .Some(s) && s == "j/semantic_tree"
     assert resource_uri_to_ipc("wm://state/takeover") is .Some(t) && t == "j/takeover"

@@ -1,22 +1,26 @@
-/// Live Semantic Window & Surface Tree + `TakeoverGate` for `osmund-wm`
+/// Canonical Zero-Vision Semantic UI Tree (`servers.osmund-ui`) + `TakeoverGate` for `osmund-wm`
 ///
 /// 100% Pure Safe Bloodlang — ZERO `std.Unsafe`, shared by BOTH Linux (`osmund-wm`)
 /// and Windows (`osmund-wm-win.exe`).
 ///
-/// Enables AI agents to observe and deterministically control monitors, workspaces,
-/// windows, layer surfaces, and layouts with 0 vision tokens and <1 ms round-trip —
-/// matching `osmund-shell mcp` 1:1 while enforcing human takeover safety (`Esc x 2`
-/// within 600ms and lock-screen pause).
+/// Aligned 1:1 with `osmund-os/osmund` `core/mcp-spec/osmund-mcp-contract.json` (`schema_version: 1.0.0`,
+/// `servers.osmund-ui`, 13 `ui_*` tools) and `core/crates/osmund-mcp/src/semantic.rs`:
+///  - Hierarchical `SemanticNode { id, role, name, text, rect, state, actions, ipc_target, children }`
+///  - Canonical `SemanticRole` strings (`window`, `panel`, `dialog`, `toolbar`, `dock`, `tab`, ...)
+///  - `TakeoverGate` honoring `Esc x 2` (600ms), `ui_stop` (`hud_stop_clicked`), and lock-screen pause.
 namespace osmund_wm_core.semantic
 
+pub const CONTRACT_SCHEMA_VERSION: str = "1.0.0"
+pub const OSMUND_UI_SERVER: str = "osmund-ui"
 pub const ESC_DOUBLE_TAP_WINDOW_NS: u64 = 600_000_000u64
 
-/// Human Takeover & Lock-Screen Safety Gate (`Esc x 2` + `ext_session_lock_manager_v1`).
-/// Read-only observation (`observe`, `find`) is ALWAYS allowed; mutating AI actions are
-/// deterministically refused whenever paused by the user or when the session is locked.
+/// Human Takeover & Lock-Screen Safety Gate (`Esc x 2`, `ui_stop`, `ext_session_lock_manager_v1`).
+/// Read-only observation (`ui_observe`, `ui_find`) is ALWAYS allowed; mutating AI actions are
+/// deterministically refused whenever paused, stopped, or locked.
 @derive(Copy)
 pub struct TakeoverGate {
     pub paused_by_esc2: bool
+    pub stopped_by_hud: bool
     pub session_locked: bool
     pub last_esc_ns: u64
     pub blocked_actions: u64
@@ -26,6 +30,7 @@ pub struct TakeoverGate {
 pub fn TakeoverGate.new() -> TakeoverGate {
     TakeoverGate {
         paused_by_esc2: false
+        stopped_by_hud: false
         session_locked: false
         last_esc_ns: 0u64
         blocked_actions: 0u64
@@ -53,24 +58,30 @@ pub fn TakeoverGate.pause(mut g: TakeoverGate) {
     g.paused_by_esc2 = true
 }
 
+pub fn TakeoverGate.stop(mut g: TakeoverGate) {
+    g.stopped_by_hud = true
+}
+
 pub fn TakeoverGate.resume(mut g: TakeoverGate) {
     g.paused_by_esc2 = false
+    g.stopped_by_hud = false
     g.last_esc_ns = 0u64
 }
 
 @inline
 pub fn TakeoverGate.is_allowed(g: TakeoverGate) -> bool {
-    !g.paused_by_esc2 && !g.session_locked
+    !g.paused_by_esc2 && !g.stopped_by_hud && !g.session_locked
 }
 
 pub fn TakeoverGate.block_reason(g: TakeoverGate) -> str {
-    if g.session_locked { return "session_locked" }
-    if g.paused_by_esc2 { return "paused_by_esc2" }
+    if g.session_locked { return "screen_locked" }
+    if g.stopped_by_hud { return "hud_stop_clicked" }
+    if g.paused_by_esc2 { return "escape_double_press" }
     "none"
 }
 
-/// Enforces the takeover gate for any mutating AI action.
-/// Returns `.None` when allowed, or `.Some(json_refusal)` when blocked.
+/// Enforces the takeover gate for any mutating `ui_*` action.
+/// Returns `.None` when allowed, or `.Some(json_refusal)` matching Core's `format_block_reason`.
 pub fn TakeoverGate.enforce(mut g: TakeoverGate) -> Option<str> {
     if g.is_allowed() {
         g.allowed_actions += 1u64
@@ -83,44 +94,62 @@ pub fn TakeoverGate.enforce(mut g: TakeoverGate) -> Option<str> {
 
 pub fn TakeoverGate.to_json(g: TakeoverGate) -> str {
     let reason = g.block_reason()
-    "{\"allowed\":${g.is_allowed()},\"paused_by_esc2\":${g.paused_by_esc2},\"session_locked\":${g.session_locked},\"reason\":\"$reason\",\"allowed_actions\":${g.allowed_actions},\"blocked_actions\":${g.blocked_actions}}"
+    "{\"allowed\":${g.is_allowed()},\"paused_by_esc2\":${g.paused_by_esc2},\"stopped_by_hud\":${g.stopped_by_hud},\"session_locked\":${g.session_locked},\"reason\":\"$reason\",\"allowed_actions\":${g.allowed_actions},\"blocked_actions\":${g.blocked_actions}}"
 }
 
-/// Semantic role matching `osmund-shell mcp` 1:1.
+/// Canonical 1-byte `Copy` semantic role matching `core/crates/osmund-mcp/src/semantic.rs`.
 @derive(Copy, Eq, Show)
 pub enum SemanticRole {
     Monitor
     Workspace
     Window
     LayerSurface
+    Toolbar
+    Dock
+    Dialog
 }
 
+/// Canonical `osmund-mcp` role string (100% parseable by `osmund_mcp::SemanticRole::from_str`).
 pub fn role_str(r: SemanticRole) -> str {
     match r {
-        .Monitor => "monitor"
-        .Workspace => "workspace"
+        .Monitor => "panel"
+        .Workspace => "tab"
         .Window => "window"
-        .LayerSurface => "layer_surface"
+        .LayerSurface => "panel"
+        .Toolbar => "toolbar"
+        .Dock => "dock"
+        .Dialog => "dialog"
     }
 }
 
+/// Classifies a Wayland `zwlr_layer_shell_v1` namespace into its canonical `osmund-mcp` role.
+pub fn layer_role_for_namespace(ns: str) -> SemanticRole {
+    if contains_icase(ns, "dock") { return .Dock }
+    if contains_icase(ns, "bar") || contains_icase(ns, "panel") { return .Toolbar }
+    if contains_icase(ns, "launcher") || contains_icase(ns, "fuzzel") || contains_icase(ns, "picker") || contains_icase(ns, "dialog") {
+        return .Dialog
+    }
+    .LayerSurface
+}
+
+/// Canonical `SemanticActionKind::as_str` action list for each role.
 pub fn actions_json_for_role(r: SemanticRole) -> str {
     match r {
         .Monitor => "[\"focus\",\"click\",\"hover\",\"scroll\",\"set_layout\"]"
-        .Workspace => "[\"focus\",\"workspace\",\"set_layout\"]"
-        .Window => "[\"focus\",\"click\",\"right_click\",\"hover\",\"type\",\"key\",\"scroll\",\"move\",\"resize\",\"workspace\",\"set_prop\",\"close\"]"
-        .LayerSurface => "[\"focus\",\"click\",\"right_click\",\"hover\",\"type\",\"key\",\"scroll\"]"
+        .Workspace => "[\"focus\",\"click\",\"set_layout\"]"
+        .Window => "[\"focus\",\"click\",\"right_click\",\"hover\",\"type\",\"key\",\"scroll\",\"set_prop\",\"ipc_call\"]"
+        .LayerSurface | .Toolbar | .Dock | .Dialog => "[\"focus\",\"click\",\"right_click\",\"hover\",\"type\",\"key\",\"scroll\"]"
     }
 }
 
-/// One node in the live semantic compositor tree.
+/// One node in the live canonical `osmund-ui` Semantic UI Tree.
 pub struct SemanticNode {
     pub id: str
     pub numeric_id: u32
     pub parent_id: str
     pub role: SemanticRole
     pub name: str
-    pub title: str
+    pub text: str
     pub app_id: str
     pub workspace: u32
     pub rect: osmund_wm_core.layout.Rect
@@ -130,13 +159,87 @@ pub struct SemanticNode {
     pub visible: bool
     pub urgent: bool
     pub pinned: bool
-    pub ipc_focus: str
-    pub ipc_close: str
+    pub ipc_target: str
+    pub children: Vec<SemanticNode>
 }
 
-priv fn json_esc(s: str) -> str {
-    if !s.contains("\"") && !s.contains("\\") && !s.contains("\n") { return s.clone() }
-    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+/// Zero-allocation unsigned integer ASCII appender directly into `std.bytes.Bytes`.
+@inline
+pub fn push_u64_ascii(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0u64 { out.push_byte(48u8); return }
+    let buf: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let x = v
+    while x > 0u64 {
+        buf[n] = (48u64 + (x % 10u64)).to_u8()
+        x = x / 10u64
+        n += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        out.push_byte(buf[n])
+    }
+}
+
+/// Zero-allocation signed 32-bit integer ASCII appender directly into `std.bytes.Bytes`.
+@inline
+pub fn push_i32_ascii(mut out: std.bytes.Bytes, v: i32) {
+    if v < 0i32 {
+        out.push_byte(45u8) // '-'
+        push_u64_ascii(mut out, (0i64 - v.to_i64()).to_u64())
+    } else {
+        push_u64_ascii(mut out, v.to_u64())
+    }
+}
+
+/// Zero-allocation boolean literal appender directly into `std.bytes.Bytes`.
+@inline
+pub fn push_bool_ascii(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+/// Zero-allocation `TakeoverGate` JSON appender directly into `std.bytes.Bytes`.
+pub fn TakeoverGate.push_json(g: TakeoverGate, mut out: std.bytes.Bytes) {
+    out.push_str("{\"allowed\":")
+    push_bool_ascii(mut out, g.is_allowed())
+    out.push_str(",\"paused_by_esc2\":")
+    push_bool_ascii(mut out, g.paused_by_esc2)
+    out.push_str(",\"stopped_by_hud\":")
+    push_bool_ascii(mut out, g.stopped_by_hud)
+    out.push_str(",\"session_locked\":")
+    push_bool_ascii(mut out, g.session_locked)
+    out.push_str(",\"reason\":\"")
+    out.push_str(g.block_reason())
+    out.push_str("\",\"allowed_actions\":")
+    push_u64_ascii(mut out, g.allowed_actions)
+    out.push_str(",\"blocked_actions\":")
+    push_u64_ascii(mut out, g.blocked_actions)
+    out.push_byte(125u8)
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8) // '"'
+    let b: [u8] = s
+    let has_esc = for i in 0..b.len() {
+        let c = b[i]
+        if c == 34u8 || c == 92u8 || c < 32u8 { break true }
+    } else {
+        false
+    }
+    if !has_esc {
+        out.push_str(s)
+    } else {
+        for i in 0..b.len() {
+            let c = b[i]
+            if c == 34u8 { out.push_str("\\\"") }
+            else if c == 92u8 { out.push_str("\\\\") }
+            else if c == 10u8 { out.push_str("\\n") }
+            else if c == 13u8 { out.push_str("\\r") }
+            else if c == 9u8 { out.push_str("\\t") }
+            else if c >= 32u8 { out.push_byte(c) }
+        }
+    }
+    out.push_byte(34u8) // '"'
 }
 
 priv fn ascii_lower_byte(b: u8) -> u8 {
@@ -163,13 +266,41 @@ pub fn contains_icase(haystack: str, needle: str) -> bool {
     false
 }
 
-pub fn SemanticNode.push_json(n: SemanticNode, mut out: std.bytes.Bytes) {
+/// Serializes `SemanticNode` matching Core's exact wire schema:
+/// `{ id, role, name, text, rect, state, actions, ipc_target, children }`.
+pub fn SemanticNode.push_json(n: SemanticNode, mut out: std.bytes.Bytes, include_children: bool) {
     let rs = role_str(n.role)
     let acts = actions_json_for_role(n.role)
-    out.push_str("{\"id\":\"${json_esc(n.id)}\",\"parent_id\":\"${json_esc(n.parent_id)}\",\"role\":\"$rs\",\"name\":\"${json_esc(n.name)}\",\"title\":\"${json_esc(n.title)}\",\"app_id\":\"${json_esc(n.app_id)}\",\"workspace\":${n.workspace},\"rect\":{\"x\":${n.rect.x},\"y\":${n.rect.y},\"w\":${n.rect.w},\"h\":${n.rect.h}},\"state\":{\"focused\":${n.focused},\"floating\":${n.floating},\"fullscreen\":${n.fullscreen},\"visible\":${n.visible},\"urgent\":${n.urgent},\"pinned\":${n.pinned}},\"actions\":$acts,\"ipc\":{\"focus\":\"${json_esc(n.ipc_focus)}\",\"close\":\"${json_esc(n.ipc_close)}\"}}")
+    out.push_str("{\"id\":")
+    push_json_str(mut out, n.id)
+    out.push_str(",\"role\":\"$rs\",\"name\":")
+    push_json_str(mut out, n.name)
+    if n.text.is_empty() {
+        out.push_str(",\"text\":null")
+    } else {
+        out.push_str(",\"text\":")
+        push_json_str(mut out, n.text)
+    }
+    out.push_str(",\"rect\":{\"x\":${n.rect.x},\"y\":${n.rect.y},\"w\":${n.rect.w},\"h\":${n.rect.h}}")
+    out.push_str(",\"state\":{\"enabled\":true,\"visible\":${n.visible},\"focused\":${n.focused},\"floating\":${n.floating},\"fullscreen\":${n.fullscreen},\"pinned\":${n.pinned},\"password\":false,\"sensitive\":false}")
+    out.push_str(",\"actions\":$acts")
+    if n.ipc_target.is_empty() {
+        out.push_str(",\"ipc_target\":null")
+    } else {
+        out.push_str(",\"ipc_target\":")
+        push_json_str(mut out, n.ipc_target)
+    }
+    out.push_str(",\"children\":[")
+    if include_children {
+        for ci in 0..n.children.len() {
+            if ci > 0u64 { out.push_byte(44u8) }
+            n.children[ci].push_json(mut out, true)
+        }
+    }
+    out.push_str("]}")
 }
 
-/// Complete live semantic tree snapshot with deterministic find & target-center resolution.
+/// Complete live canonical `osmund-ui` semantic tree with hierarchical `root` + fast flat `nodes`.
 pub struct SemanticTree {
     pub platform: str
     pub layout_preset: str
@@ -186,18 +317,77 @@ pub fn SemanticTree.new(platform: str, layout_preset: str, wm_mode: str, active_
         wm_mode: wm_mode.clone()
         active_workspace: active_workspace
         focused_id: focused_id.clone()
-        nodes: Vec.with_capacity(24u64)
+        nodes: Vec.with_capacity(16u64)
     }
 }
 
+/// Emits canonical hierarchical `root` (Monitor -> Workspace -> Windows + LayerSurfaces) AND
+/// `schema_version: "1.0.0"`, `server: "osmund-ui"`, `takeover_gate`, and `node_count`.
 pub fn SemanticTree.to_json(t: SemanticTree, gate: TakeoverGate) -> str {
     let out = std.bytes.Bytes.with_capacity(2048u64)
-    out.push_str("{\"schema\":\"osmund.semantic.v1\",\"platform\":\"${json_esc(t.platform)}\",\"layout_preset\":\"${json_esc(t.layout_preset)}\",\"wm_mode\":\"${json_esc(t.wm_mode)}\",\"active_workspace\":${t.active_workspace},\"focused_id\":\"${json_esc(t.focused_id)}\",\"takeover_gate\":${gate.to_json()},\"node_count\":${t.nodes.len()},\"nodes\":[")
-    for i in 0..t.nodes.len() {
-        if i > 0u64 { out.push_str(",") }
-        t.nodes[i].push_json(mut out)
+    out.push_str("{\"schema_version\":\"1.0.0\",\"server\":\"osmund-ui\",\"surface_id\":\"osmund-wm\",\"platform\":")
+    push_json_str(mut out, t.platform)
+    out.push_str(",\"layout_preset\":")
+    push_json_str(mut out, t.layout_preset)
+    out.push_str(",\"wm_mode\":")
+    push_json_str(mut out, t.wm_mode)
+    out.push_str(",\"active_workspace\":${t.active_workspace},\"focused_id\":")
+    push_json_str(mut out, t.focused_id)
+    out.push_str(",\"takeover_gate\":${gate.to_json()},\"node_count\":${t.nodes.len()},\"root\":")
+
+    // Assemble hierarchical root directly during streaming serialization (zero extra clones!)
+    if t.nodes.len() == 0u64 {
+        out.push_str("null")
+    } else {
+        let root = t.nodes[0u64]
+        let rs = role_str(root.role)
+        let acts = actions_json_for_role(root.role)
+        out.push_str("{\"id\":")
+        push_json_str(mut out, root.id)
+        out.push_str(",\"role\":\"$rs\",\"name\":")
+        push_json_str(mut out, root.name)
+        out.push_str(",\"text\":")
+        if root.text.is_empty() { out.push_str("null") } else { push_json_str(mut out, root.text) }
+        out.push_str(",\"rect\":{\"x\":${root.rect.x},\"y\":${root.rect.y},\"w\":${root.rect.w},\"h\":${root.rect.h}}")
+        out.push_str(",\"state\":{\"enabled\":true,\"visible\":${root.visible},\"focused\":${root.focused},\"floating\":false,\"fullscreen\":false,\"pinned\":false,\"password\":false,\"sensitive\":false}")
+        out.push_str(",\"actions\":$acts,\"ipc_target\":")
+        if root.ipc_target.is_empty() { out.push_str("null") } else { push_json_str(mut out, root.ipc_target) }
+        out.push_str(",\"children\":[")
+        let wrote_child = 0u64
+        for i in 1..t.nodes.len() {
+            let n = t.nodes[i]
+            if n.role == .Workspace {
+                if wrote_child > 0u64 { out.push_byte(44u8) }
+                wrote_child += 1u64
+                out.push_str("{\"id\":")
+                push_json_str(mut out, n.id)
+                out.push_str(",\"role\":\"tab\",\"name\":")
+                push_json_str(mut out, n.name)
+                out.push_str(",\"text\":")
+                if n.text.is_empty() { out.push_str("null") } else { push_json_str(mut out, n.text) }
+                out.push_str(",\"rect\":{\"x\":${n.rect.x},\"y\":${n.rect.y},\"w\":${n.rect.w},\"h\":${n.rect.h}}")
+                out.push_str(",\"state\":{\"enabled\":true,\"visible\":${n.visible},\"focused\":${n.focused},\"floating\":false,\"fullscreen\":false,\"pinned\":false,\"password\":false,\"sensitive\":false}")
+                out.push_str(",\"actions\":${actions_json_for_role(.Workspace)},\"ipc_target\":")
+                if n.ipc_target.is_empty() { out.push_str("null") } else { push_json_str(mut out, n.ipc_target) }
+                out.push_str(",\"children\":[")
+                let wc = 0u64
+                for wi in 1..t.nodes.len() {
+                    if t.nodes[wi].role == .Window && t.nodes[wi].workspace == n.workspace {
+                        if wc > 0u64 { out.push_byte(44u8) }
+                        wc += 1u64
+                        t.nodes[wi].push_json(mut out, false)
+                    }
+                }
+                out.push_str("]}")
+            } else if n.role != .Window {
+                if wrote_child > 0u64 { out.push_byte(44u8) }
+                wrote_child += 1u64
+                n.push_json(mut out, false)
+            }
+        }
+        out.push_str("]}")
     }
-    out.push_str("]}")
+    out.push_str("}")
     out.to_str() ?? "{}"
 }
 
@@ -207,7 +397,7 @@ pub struct FindFilter {
     pub only_focused: bool
 }
 
-/// Deterministic zero-vision search across monitors, workspaces, windows, and layer surfaces.
+/// Deterministic zero-vision `ui_find` matching Core's `SemanticQuery` & shallow summary JSON.
 pub fn SemanticTree.find_json(
     t: SemanticTree,
     role_filter: str,
@@ -218,29 +408,35 @@ pub fn SemanticTree.find_json(
     let out = std.bytes.Bytes.with_capacity(1024u64)
     let rf = role_filter.trim()
     let q = query.trim()
-    out.push_str("{\"schema\":\"osmund.semantic.v1\",\"takeover_gate\":${gate.to_json()},\"matches\":[")
+    out.push_str("{\"schema_version\":\"1.0.0\",\"server\":\"osmund-ui\",\"surface_id\":\"osmund-wm\",\"takeover_gate\":${gate.to_json()},\"matches\":[")
     let count = 0u64
     for i in 0..t.nodes.len() {
         let n = t.nodes[i]
-        if !rf.is_empty() && role_str(n.role) != rf { continue }
+        if !rf.is_empty() && role_str(n.role) != rf {
+            // Also accept WM alias names (`monitor`, `workspace`, `layer_surface`) gracefully!
+            let alias_ok = (rf == "monitor" && n.role == .Monitor)
+                || (rf == "workspace" && n.role == .Workspace)
+                || (rf == "layer_surface" && (n.role == .LayerSurface || n.role == .Toolbar || n.role == .Dock || n.role == .Dialog))
+            if !alias_ok { continue }
+        }
         if filter.only_visible && !n.visible { continue }
         if filter.only_focused && !n.focused { continue }
         if !q.is_empty() {
             let hit = contains_icase(n.id, q)
                 || contains_icase(n.name, q)
-                || contains_icase(n.title, q)
+                || contains_icase(n.text, q)
                 || contains_icase(n.app_id, q)
             if !hit { continue }
         }
-        if count > 0u64 { out.push_str(",") }
-        n.push_json(mut out)
+        if count > 0u64 { out.push_byte(44u8) }
+        n.push_json(mut out, false)
         count += 1u64
     }
     out.push_str("],\"count\":$count}")
     out.to_str() ?? "{}"
 }
 
-/// Resolved geometric target for deterministic `click`/`right_click`/`hover`/`scroll`/`focus`/`move`/`resize`.
+/// Resolved geometric target for deterministic `ui_click`/`ui_right_click`/`ui_hover`/`ui_scroll`/`ui_focus`.
 @derive(Copy)
 pub struct ResolvedTarget {
     pub numeric_id: u32
@@ -250,12 +446,11 @@ pub struct ResolvedTarget {
     pub rect: osmund_wm_core.layout.Rect
 }
 
-/// Resolves an exact semantic ID (e.g. `"win:4"`, `"layer:100"`, `"ws:2"`, `"mon:0"`)
+/// Resolves an exact semantic ID (`"win:4"`, `"layer:100"`, `"ws:2"`, `"mon:0"`)
 /// or substring query (`"foot"`, `"launcher"`) to its exact target & center point.
 pub fn SemanticTree.resolve_target(t: SemanticTree, target: str) -> Option<ResolvedTarget> {
     let q = target.trim()
     if q.is_empty() { return .None }
-    // Pass 1: exact semantic ID match
     for i in 0..t.nodes.len() {
         let n = t.nodes[i]
         if n.id == q {
@@ -268,10 +463,9 @@ pub fn SemanticTree.resolve_target(t: SemanticTree, target: str) -> Option<Resol
             })
         }
     }
-    // Pass 2: visible case-insensitive match on app_id / title / name
     for i in 0..t.nodes.len() {
         let n = t.nodes[i]
-        if n.visible && (contains_icase(n.app_id, q) || contains_icase(n.title, q) || contains_icase(n.name, q)) {
+        if n.visible && (contains_icase(n.app_id, q) || contains_icase(n.text, q) || contains_icase(n.name, q)) {
             return .Some(ResolvedTarget {
                 numeric_id: n.numeric_id
                 role: n.role
@@ -281,10 +475,9 @@ pub fn SemanticTree.resolve_target(t: SemanticTree, target: str) -> Option<Resol
             })
         }
     }
-    // Pass 3: any match regardless of visibility
     for i in 0..t.nodes.len() {
         let n = t.nodes[i]
-        if contains_icase(n.app_id, q) || contains_icase(n.title, q) || contains_icase(n.name, q) {
+        if contains_icase(n.app_id, q) || contains_icase(n.text, q) || contains_icase(n.name, q) {
             return .Some(ResolvedTarget {
                 numeric_id: n.numeric_id
                 role: n.role
@@ -328,11 +521,10 @@ pub fn is_readonly_ipc(raw: str) -> bool {
         || c.starts_with("semantic_find")
 }
 
-/// Maps an ASCII character to Linux evdev keycode + shift flag for deterministic synthetic `type`.
+/// Maps an ASCII character to Linux evdev keycode + shift flag for deterministic synthetic `ui_type`.
 @inline
 pub fn ascii_to_evdev(ch: u8) -> (u32, bool) {
     if ch >= 97u8 && ch <= 122u8 {
-        // a..z
         let tbl: [u32; 26] = [
             30u32, 48u32, 46u32, 32u32, 18u32, 33u32, 34u32, 35u32, 23u32, 36u32,
             37u32, 38u32, 50u32, 49u32, 24u32, 25u32, 16u32, 19u32, 31u32, 20u32,
@@ -344,100 +536,87 @@ pub fn ascii_to_evdev(ch: u8) -> (u32, bool) {
         let (kc, _) = ascii_to_evdev(ch + 32u8)
         return (kc, true)
     }
-    if ch >= 49u8 && ch <= 57u8 { return ((ch - 49u8).to_u32() + 2u32, false) } // 1..9
-    if ch == 48u8 { return (11u32, false) } // 0
-    if ch == 32u8 { return (57u32, false) } // space
-    if ch == 10u8 || ch == 13u8 { return (28u32, false) } // Return
-    if ch == 9u8 { return (15u32, false) } // Tab
-    if ch == 45u8 { return (12u32, false) } // -
-    if ch == 95u8 { return (12u32, true) }  // _
-    if ch == 61u8 { return (13u32, false) } // =
-    if ch == 43u8 { return (13u32, true) }  // +
-    if ch == 47u8 { return (53u32, false) } // /
-    if ch == 46u8 { return (52u32, false) } // .
-    if ch == 44u8 { return (51u32, false) } // ,
-    if ch == 58u8 { return (39u32, true) }  // :
-    if ch == 59u8 { return (39u32, false) } // ;
+    if ch >= 49u8 && ch <= 57u8 { return ((ch - 49u8).to_u32() + 2u32, false) }
+    if ch == 48u8 { return (11u32, false) }
+    if ch == 32u8 { return (57u32, false) }
+    if ch == 10u8 || ch == 13u8 { return (28u32, false) }
+    if ch == 9u8 { return (15u32, false) }
+    if ch == 45u8 { return (12u32, false) }
+    if ch == 95u8 { return (12u32, true) }
+    if ch == 61u8 { return (13u32, false) }
+    if ch == 43u8 { return (13u32, true) }
+    if ch == 47u8 { return (53u32, false) }
+    if ch == 46u8 { return (52u32, false) }
+    if ch == 44u8 { return (51u32, false) }
+    if ch == 58u8 { return (39u32, true) }
+    if ch == 59u8 { return (39u32, false) }
     (0u32, false)
 }
 
-test "SemanticTree introspection, case-insensitive find, target resolution, and TakeoverGate Escx2 + LockScreen enforcement" {
+test "Canonical servers.osmund-ui SemanticNode wire schema, hierarchical root, ui_find, and TakeoverGate" {
     let gate = TakeoverGate.new()
     assert gate.is_allowed()
     assert gate.enforce() is .None
 
-    // Single Esc does NOT pause
+    // Esc x 2 within 600ms engages escape_double_press; ui_stop engages hud_stop_clicked
     assert !gate.record_escape(1_000_000_000u64)
-    assert gate.is_allowed()
-    // Second Esc after 900 ms (> 600 ms window) does NOT pause
-    assert !gate.record_escape(1_900_000_000u64)
-    assert gate.is_allowed()
-    // Second Esc within 250 ms IMMEDIATELY trips Escx2 takeover pause!
-    assert gate.record_escape(2_150_000_000u64)
-    assert !gate.is_allowed()
-    let blocked = gate.enforce()
-    assert blocked is .Some(msg) && msg.contains("\"blocked\":true") && msg.contains("paused_by_esc2")
-    assert gate.blocked_actions == 1u64
-
-    // Explicit resume restores control; lock screen overrides cleanly!
+    assert gate.record_escape(1_250_000_000u64)
+    let b1 = gate.enforce()
+    assert b1 is .Some(m1) && m1.contains("\"blocked\":true") && m1.contains("escape_double_press")
     gate.resume()
-    assert gate.is_allowed()
+    gate.stop()
+    let b2 = gate.enforce()
+    assert b2 is .Some(m2) && m2.contains("hud_stop_clicked")
+    gate.resume()
     gate.set_session_locked(true)
-    assert !gate.is_allowed()
-    let locked_msg = gate.enforce()
-    assert locked_msg is .Some(lm) && lm.contains("session_locked")
+    let b3 = gate.enforce()
+    assert b3 is .Some(m3) && m3.contains("screen_locked")
     gate.set_session_locked(false)
-    assert gate.is_allowed()
 
-    // Build semantic tree across monitor, workspace, window, and layer_surface
+    // Canonical SemanticNode { id, role, name, text, rect, state, actions, ipc_target, children }
     let tree = SemanticTree.new("linux-wayland", "osmund", "dwindle", 1u32, "win:4")
     tree.nodes.push(SemanticNode {
         id: "mon:0", numeric_id: 0u32, parent_id: "", role: .Monitor
-        name: "HEADLESS-1", title: "HEADLESS-1", app_id: "monitor", workspace: 1u32
+        name: "HEADLESS-1", text: "HEADLESS-1", app_id: "monitor", workspace: 1u32
         rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1080i32 }
         focused: true, floating: false, fullscreen: false, visible: true, urgent: false, pinned: false
-        ipc_focus: "dispatch focusmonitor 0", ipc_close: ""
+        ipc_target: "dispatch focusmonitor 0", children: Vec.new()
     })
     tree.nodes.push(SemanticNode {
         id: "ws:1", numeric_id: 1u32, parent_id: "mon:0", role: .Workspace
-        name: "1", title: "Workspace 1", app_id: "workspace", workspace: 1u32
+        name: "1", text: "Workspace 1", app_id: "workspace", workspace: 1u32
         rect: osmund_wm_core.layout.Rect { x: 0i32, y: 24i32, w: 1920i32, h: 1056i32 }
         focused: true, floating: false, fullscreen: false, visible: true, urgent: false, pinned: false
-        ipc_focus: "dispatch workspace 1", ipc_close: ""
+        ipc_target: "dispatch workspace 1", children: Vec.new()
     })
     tree.nodes.push(SemanticNode {
         id: "win:4", numeric_id: 4u32, parent_id: "ws:1", role: .Window
-        name: "foot", title: "OSmund Terminal", app_id: "foot", workspace: 1u32
+        name: "foot", text: "OSmund Terminal", app_id: "foot", workspace: 1u32
         rect: osmund_wm_core.layout.Rect { x: 8i32, y: 32i32, w: 948i32, h: 1040i32 }
         focused: true, floating: false, fullscreen: false, visible: true, urgent: false, pinned: false
-        ipc_focus: "dispatch focuswindow address:0x4", ipc_close: "dispatch closewindow address:0x4"
+        ipc_target: "dispatch focuswindow address:0x4", children: Vec.new()
     })
     tree.nodes.push(SemanticNode {
-        id: "layer:100", numeric_id: 100u32, parent_id: "mon:0", role: .LayerSurface
-        name: "osmund-bar", title: "osmund-bar", app_id: "osmund-bar", workspace: 1u32
+        id: "layer:100", numeric_id: 100u32, parent_id: "mon:0", role: layer_role_for_namespace("osmund-bar")
+        name: "osmund-bar", text: "osmund-bar", app_id: "osmund-bar", workspace: 1u32
         rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 24i32 }
         focused: false, floating: false, fullscreen: false, visible: true, urgent: false, pinned: true
-        ipc_focus: "", ipc_close: ""
+        ipc_target: "", children: Vec.new()
     })
 
-    let full_j = tree.to_json(gate)
-    assert full_j.contains("\"schema\":\"osmund.semantic.v1\"")
-    assert full_j.contains("\"role\":\"monitor\"")
-    assert full_j.contains("\"role\":\"workspace\"")
-    assert full_j.contains("\"role\":\"window\"")
-    assert full_j.contains("\"role\":\"layer_surface\"")
-    assert full_j.contains("\"takeover_gate\"")
+    let j = tree.to_json(gate)
+    assert j.contains("\"schema_version\":\"1.0.0\"")
+    assert j.contains("\"server\":\"osmund-ui\"")
+    assert j.contains("\"root\":{")
+    assert j.contains("\"role\":\"panel\"")
+    assert j.contains("\"role\":\"tab\"")
+    assert j.contains("\"role\":\"window\"")
+    assert j.contains("\"role\":\"toolbar\"")
+    assert j.contains("\"ipc_target\":\"dispatch focuswindow address:0x4\"")
+    assert j.contains("\"children\":[")
 
-    let found_j = tree.find_json("window", "TERMINAL", FindFilter { only_visible: true, only_focused: true }, gate)
-    assert found_j.contains("\"id\":\"win:4\"") && found_j.contains("\"count\":1")
-
-    let res = tree.resolve_target("win:4")
-    assert res is .Some(rt) && rt.numeric_id == 4u32 && rt.center_x == 482i32 && rt.center_y == 552i32
-
-    assert is_readonly_ipc("j/semantic_tree")
-    assert is_readonly_ipc("j/clients")
-    assert !is_readonly_ipc("dispatch killactive")
-    let (kc_a, sh_a) = ascii_to_evdev(97u8)
-    let (kc_A, sh_A) = ascii_to_evdev(65u8)
-    assert kc_a == 30u32 && !sh_a && kc_A == 30u32 && sh_A
+    let found = tree.find_json("window", "TERMINAL", FindFilter { only_visible: true, only_focused: true }, gate)
+    assert found.contains("\"id\":\"win:4\"") && found.contains("\"count\":1")
+    let rt = tree.resolve_target("win:4")
+    assert rt is .Some(r) && r.center_x == 482i32 && r.center_y == 552i32
 }

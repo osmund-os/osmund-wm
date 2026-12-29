@@ -267,33 +267,33 @@ def bench_clients(num_clients: int, extra_args: list[str], dump_ppm: str | None 
                     r_res = rpc_call({"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}})
                     tool_names = [t["name"] for t in r_tools.get("result", {}).get("tools", [])]
                     required_1to1 = [
-                        "observe", "find", "focus", "click", "right_click", "hover",
-                        "type", "key", "scroll", "move", "resize", "workspace",
-                        "set_prop", "ipc_call", "set_layout",
+                        "ui_observe", "ui_find", "ui_click", "ui_right_click", "ui_hover",
+                        "ui_type", "ui_key", "ui_scroll", "ui_focus", "ui_set_prop",
+                        "ui_ipc_call", "ui_set_layout", "ui_stop",
                     ]
                     has_all_1to1 = all(tn in tool_names for tn in required_1to1)
 
-                    # Measure 50 live `observe` JSON-RPC round-trips over persistent stdio + AF_UNIX IPC (<1ms target!)
+                    # Measure 50 live `ui_observe` JSON-RPC round-trips over persistent stdio + AF_UNIX IPC (<1ms target!)
                     rtt_us = []
                     obs_body = ""
                     for k in range(50):
                         t0 = time.perf_counter_ns()
-                        ro = rpc_call({"jsonrpc": "2.0", "id": 100 + k, "method": "tools/call", "params": {"name": "observe", "arguments": {}}})
+                        ro = rpc_call({"jsonrpc": "2.0", "id": 100 + k, "method": "tools/call", "params": {"name": "ui_observe", "arguments": {}}})
                         rtt_us.append((time.perf_counter_ns() - t0) / 1000.0)
                         if k == 0:
                             obs_body = ro.get("result", {}).get("content", [{}])[0].get("text", "")
                     rtt_us.sort()
                     obs_j = json.loads(obs_body) if obs_body.startswith("{") else {}
 
-                    r_find = rpc_call({"jsonrpc": "2.0", "id": 200, "method": "tools/call", "params": {"name": "find", "arguments": {"role": "window"}}})
-                    r_click = rpc_call({"jsonrpc": "2.0", "id": 201, "method": "tools/call", "params": {"name": "click", "arguments": {"target": "win:1"}}})
-                    r_type = rpc_call({"jsonrpc": "2.0", "id": 202, "method": "tools/call", "params": {"name": "type", "arguments": {"text": "hi", "submit": True}}})
-                    r_scroll = rpc_call({"jsonrpc": "2.0", "id": 203, "method": "tools/call", "params": {"name": "scroll", "arguments": {"dy": 15, "target": "win:1"}}})
-                    # Verify TakeoverGate pause blocks mutations and resume restores control!
-                    r_pause = rpc_call({"jsonrpc": "2.0", "id": 204, "method": "tools/call", "params": {"name": "set_prop", "arguments": {"prop": "takeover_pause", "value": "1"}}})
-                    r_blocked = rpc_call({"jsonrpc": "2.0", "id": 205, "method": "tools/call", "params": {"name": "set_layout", "arguments": {"layout": "macos"}}})
-                    r_resume = rpc_call({"jsonrpc": "2.0", "id": 206, "method": "tools/call", "params": {"name": "set_prop", "arguments": {"prop": "takeover_resume", "value": "1"}}})
-                    r_layout = rpc_call({"jsonrpc": "2.0", "id": 207, "method": "tools/call", "params": {"name": "set_layout", "arguments": {"layout": "osmund"}}})
+                    r_find = rpc_call({"jsonrpc": "2.0", "id": 200, "method": "tools/call", "params": {"name": "ui_find", "arguments": {"role": "window"}}})
+                    r_click = rpc_call({"jsonrpc": "2.0", "id": 201, "method": "tools/call", "params": {"name": "ui_click", "arguments": {"id": "win:1"}}})
+                    r_type = rpc_call({"jsonrpc": "2.0", "id": 202, "method": "tools/call", "params": {"name": "ui_type", "arguments": {"id": "win:1", "text": "hi", "submit": True}}})
+                    r_scroll = rpc_call({"jsonrpc": "2.0", "id": 203, "method": "tools/call", "params": {"name": "ui_scroll", "arguments": {"id": "win:1", "delta_y": 15}}})
+                    # Verify canonical `ui_stop` halts mutations via TakeoverGate (`hud_stop_clicked`) and `ui_set_prop` resumes!
+                    r_stop = rpc_call({"jsonrpc": "2.0", "id": 204, "method": "tools/call", "params": {"name": "ui_stop", "arguments": {}}})
+                    r_blocked = rpc_call({"jsonrpc": "2.0", "id": 205, "method": "tools/call", "params": {"name": "ui_set_layout", "arguments": {"layout_id": "macos"}}})
+                    r_resume = rpc_call({"jsonrpc": "2.0", "id": 206, "method": "tools/call", "params": {"name": "ui_set_prop", "arguments": {"property": "takeover_resume", "value": "1"}}})
+                    r_layout = rpc_call({"jsonrpc": "2.0", "id": 207, "method": "tools/call", "params": {"name": "ui_set_layout", "arguments": {"layout_id": "osmund"}}})
                     r_batch = rpc_call({"jsonrpc": "2.0", "id": 208, "method": "tools/call", "params": {"name": "wm_batch_dispatch", "arguments": {"commands": "dispatch workspace 2 ; dispatch workspace 1"}}})
 
                     proc.stdin.close()
@@ -307,10 +307,12 @@ def bench_clients(num_clients: int, extra_args: list[str], dump_ppm: str | None 
                     mcp_res = {
                         "rc": proc.returncode,
                         "native_subcommand": "osmund-wm mcp",
+                        "server": obs_j.get("server"),
+                        "schema_version": obs_j.get("schema_version"),
                         "tool_count": len(tool_names),
                         "resource_count": len(r_res.get("result", {}).get("resources", [])),
                         "has_all_1to1_tools": has_all_1to1,
-                        "observe_schema": obs_j.get("schema"),
+                        "has_hierarchical_root": isinstance(obs_j.get("root"), dict) and isinstance(obs_j.get("root", {}).get("children"), list),
                         "observe_nodes": obs_j.get("node_count", 0),
                         "observe_rtt_p50_us": round(rtt_us[len(rtt_us) // 2], 1),
                         "observe_rtt_p95_us": round(rtt_us[int(len(rtt_us) * 0.95)], 1),
@@ -319,7 +321,8 @@ def bench_clients(num_clients: int, extra_args: list[str], dump_ppm: str | None 
                         "click_ok": tool_ok(r_click) and "\"ok\":true" in tool_text(r_click),
                         "type_ok": tool_ok(r_type) and "\"ok\":true" in tool_text(r_type),
                         "scroll_ok": tool_ok(r_scroll) and "\"ok\":true" in tool_text(r_scroll),
-                        "takeover_blocked_ok": "\"blocked\":true" in blk_txt,
+                        "ui_stop_ok": "\"stopped\":true" in tool_text(r_stop),
+                        "takeover_blocked_ok": "\"blocked\":true" in blk_txt and "hud_stop_clicked" in blk_txt,
                         "takeover_resumed_ok": "\"ok\":true" in lay_txt,
                         "windows_ok": obs_j.get("node_count", 0) >= 3,
                         "active_ws_ok": obs_j.get("active_workspace") == 1,
@@ -638,6 +641,7 @@ def main():
     data["simd_microbench"] = json.loads(subprocess.run([str(WM_BIN), "--bench-simd", "500"], capture_output=True, text=True, check=True).stdout)
     data["damage_microbench"] = json.loads(subprocess.run([str(WM_BIN), "--bench-damage", "1000"], capture_output=True, text=True, check=True).stdout)
     data["blur_microbench"] = json.loads(subprocess.run([str(WM_BIN), "--bench-blur", "100"], capture_output=True, text=True, check=True).stdout)
+    data["mcp_microbench"] = json.loads(subprocess.run([str(WM_BIN), "--bench-mcp", "2000"], capture_output=True, text=True, check=True).stdout)
 
     print("[5/9] 5 & 10 real Wayland SHM clients + Hyprland parity IPC + Bloodlang MCP E2E...")
     ppm_path = str(ROOT / "build" / "verify-5clients-simd.ppm")
