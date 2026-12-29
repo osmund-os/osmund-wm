@@ -1,0 +1,496 @@
+/// Display Safe Area & Broken Screen Dead-Zone Masking for `osmund-wm`
+///
+/// 100% Pure Safe Bloodlang — ZERO `std.Unsafe`, ZERO overhead when unconfigured,
+/// shared by BOTH Linux (`osmund-wm`) and Windows (`osmund-wm-win.exe`).
+///
+/// Reads `~/.config/osmund/display-safe-areas.json` (shared cross-OS contract with `Core`):
+///  - Per-monitor `EdgeInsets { top, bottom, left, right }` + optional `DeadZoneRect`s
+///  - Shrinks tiled/maximized/floating work area and layer-shell anchor bounds cleanly
+///  - Optional cursor clamping (`clamp_cursor`) so the pointer never vanishes into dead edges
+///  - Optional pure-black AVX2 dead-zone masking (`mask_black`) over cracked/flickering areas
+///  - Live `<1 ms` IPC & MCP reload (`reload_safe_areas`, `j/safeareas`, `dispatch safearea ...`)
+namespace osmund_wm_core.safe_area
+
+/// Excluded edge insets (in pixels) along the four borders of a display.
+@derive(Copy, Eq)
+pub struct EdgeInsets {
+    pub top: i32
+    pub bottom: i32
+    pub left: i32
+    pub right: i32
+}
+
+pub fn EdgeInsets.zero() -> EdgeInsets {
+    EdgeInsets { top: 0i32, bottom: 0i32, left: 0i32, right: 0i32 }
+}
+
+@inline
+pub fn EdgeInsets.is_zero(e: EdgeInsets) -> bool {
+    e.top <= 0i32 && e.bottom <= 0i32 && e.left <= 0i32 && e.right <= 0i32
+}
+
+/// Optional explicit broken/dead rectangular region inside a display (`0xFF000000` maskable).
+@derive(Copy, Eq)
+pub struct DeadZoneRect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+/// Per-monitor safe area & dead-zone policy.
+pub struct MonitorSafeArea {
+    pub monitor: str
+    pub insets: EdgeInsets
+    pub dead_zones: Vec<DeadZoneRect>
+    pub clamp_cursor: bool
+    pub mask_black: bool
+}
+
+pub fn MonitorSafeArea.empty(monitor: str) -> MonitorSafeArea {
+    MonitorSafeArea {
+        monitor: monitor.clone()
+        insets: EdgeInsets.zero()
+        dead_zones: Vec.new()
+        clamp_cursor: false
+        mask_black: false
+    }
+}
+
+pub fn MonitorSafeArea.is_active(sa: MonitorSafeArea) -> bool {
+    !sa.insets.is_zero() || sa.dead_zones.len() > 0u64
+}
+
+/// Computes the usable safe rectangle inside a monitor of size `(mon_w, mon_h)` (local coords).
+@budget(max_heap_allocs: 0)
+pub fn safe_rect_for(mon_w: i32, mon_h: i32, insets: EdgeInsets) -> osmund_wm_core.layout.Rect {
+    let l = std.num.clamp(insets.left, 0i32, std.num.max(mon_w - 64i32, 0i32))
+    let t = std.num.clamp(insets.top, 0i32, std.num.max(mon_h - 64i32, 0i32))
+    let r = std.num.clamp(insets.right, 0i32, std.num.max(mon_w - l - 64i32, 0i32))
+    let b = std.num.clamp(insets.bottom, 0i32, std.num.max(mon_h - t - 64i32, 0i32))
+    osmund_wm_core.layout.Rect {
+        x: l
+        y: t
+        w: std.num.max(mon_w - l - r, 64i32)
+        h: std.num.max(mon_h - t - b, 64i32)
+    }
+}
+
+/// Clamps cursor coordinate `(cx, cy)` inside the monitor's safe rectangle when `clamp_cursor` is enabled.
+@inline @budget(max_heap_allocs: 0)
+pub fn clamp_cursor_to_safe(
+    cx: i32,
+    cy: i32,
+    mon_w: i32,
+    mon_h: i32,
+    insets: EdgeInsets,
+    clamp_enabled: bool,
+) -> (i32, i32) {
+    if !clamp_enabled || insets.is_zero() {
+        return (std.num.clamp(cx, 0i32, std.num.max(mon_w - 1i32, 0i32)), std.num.clamp(cy, 0i32, std.num.max(mon_h - 1i32, 0i32)))
+    }
+    let sr = safe_rect_for(mon_w, mon_h, insets)
+    let x = std.num.clamp(cx, sr.x, std.num.max(sr.x + sr.w - 1i32, sr.x))
+    let y = std.num.clamp(cy, sr.y, std.num.max(sr.y + sr.h - 1i32, sr.y))
+    (x, y)
+}
+
+/// Paints pure-black (`0xFF000000`) AVX2 masks over excluded edge strips and every `DeadZoneRect`.
+/// Does ZERO work when `mask_black == false` or when no insets/dead-zones are configured!
+pub fn paint_dead_zone_masks(
+    mut fb: [u32],
+    fb_w: i32,
+    fb_h: i32,
+    sa: MonitorSafeArea,
+) {
+    if !sa.mask_black || !sa.is_active() || fb_w <= 0i32 || fb_h <= 0i32 { return }
+    let black = 0xFF00_0000u32
+    let ins = sa.insets
+    if ins.top > 0i32 {
+        osmund_wm_core.render.fill_rect(mut fb, fb_w, fb_h, 0i32, 0i32, fb_w, ins.top, black)
+    }
+    if ins.bottom > 0i32 {
+        let by = std.num.max(fb_h - ins.bottom, 0i32)
+        osmund_wm_core.render.fill_rect(mut fb, fb_w, fb_h, 0i32, by, fb_w, fb_h - by, black)
+    }
+    if ins.left > 0i32 {
+        osmund_wm_core.render.fill_rect(mut fb, fb_w, fb_h, 0i32, 0i32, ins.left, fb_h, black)
+    }
+    if ins.right > 0i32 {
+        let rx = std.num.max(fb_w - ins.right, 0i32)
+        osmund_wm_core.render.fill_rect(mut fb, fb_w, fb_h, rx, 0i32, fb_w - rx, fb_h, black)
+    }
+    for i in 0..sa.dead_zones.len() {
+        let dz = sa.dead_zones[i]
+        if dz.w > 0i32 && dz.h > 0i32 {
+            osmund_wm_core.render.fill_rect(mut fb, fb_w, fb_h, dz.x, dz.y, dz.w, dz.h, black)
+        }
+    }
+}
+
+/// Complete multi-monitor safe-area configuration loaded from `~/.config/osmund/display-safe-areas.json`.
+pub struct SafeAreaConfig {
+    pub monitors: Vec<MonitorSafeArea>
+    pub loaded_from_file: bool
+}
+
+pub fn SafeAreaConfig.empty() -> SafeAreaConfig {
+    SafeAreaConfig { monitors: Vec.new(), loaded_from_file: false }
+}
+
+pub fn SafeAreaConfig.find_idx(cfg: SafeAreaConfig, mon_name: str) -> Option<u64> {
+    // Exact monitor name first, then `"*"` wildcard fallback
+    for i in 0..cfg.monitors.len() {
+        if cfg.monitors[i].monitor == mon_name { return .Some(i) }
+    }
+    for i in 0..cfg.monitors.len() {
+        if cfg.monitors[i].monitor == "*" || cfg.monitors[i].monitor == "all" { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SafeAreaConfig.insets_for(cfg: SafeAreaConfig, mon_name: str) -> EdgeInsets {
+    if cfg.find_idx(mon_name) is .Some(i) { return cfg.monitors[i].insets }
+    EdgeInsets.zero()
+}
+
+pub fn SafeAreaConfig.clamp_cursor_for(cfg: SafeAreaConfig, mon_name: str) -> bool {
+    if cfg.find_idx(mon_name) is .Some(i) { return cfg.monitors[i].clamp_cursor }
+    false
+}
+
+pub fn SafeAreaConfig.set_insets(mut cfg: SafeAreaConfig, mon_name: str, insets: EdgeInsets) {
+    for i in 0..cfg.monitors.len() {
+        if cfg.monitors[i].monitor == mon_name {
+            cfg.monitors[i].insets = insets
+            return
+        }
+    }
+    let sa = MonitorSafeArea.empty(mon_name)
+    sa.insets = insets
+    sa.clamp_cursor = true
+    sa.mask_black = true
+    cfg.monitors.push(move sa)
+}
+
+pub fn SafeAreaConfig.add_dead_zone(mut cfg: SafeAreaConfig, mon_name: str, dz: DeadZoneRect) {
+    for i in 0..cfg.monitors.len() {
+        if cfg.monitors[i].monitor == mon_name {
+            cfg.monitors[i].dead_zones.push(dz)
+            return
+        }
+    }
+    let sa = MonitorSafeArea.empty(mon_name)
+    sa.dead_zones.push(dz)
+    sa.mask_black = true
+    cfg.monitors.push(move sa)
+}
+
+pub fn SafeAreaConfig.set_mask_black(mut cfg: SafeAreaConfig, mon_name: str, enabled: bool) {
+    for i in 0..cfg.monitors.len() {
+        if cfg.monitors[i].monitor == mon_name {
+            cfg.monitors[i].mask_black = enabled
+            return
+        }
+    }
+    let sa = MonitorSafeArea.empty(mon_name)
+    sa.mask_black = enabled
+    cfg.monitors.push(move sa)
+}
+
+pub fn SafeAreaConfig.set_clamp_cursor(mut cfg: SafeAreaConfig, mon_name: str, enabled: bool) {
+    for i in 0..cfg.monitors.len() {
+        if cfg.monitors[i].monitor == mon_name {
+            cfg.monitors[i].clamp_cursor = enabled
+            return
+        }
+    }
+    let sa = MonitorSafeArea.empty(mon_name)
+    sa.clamp_cursor = enabled
+    cfg.monitors.push(move sa)
+}
+
+pub fn SafeAreaConfig.clear_monitor(mut cfg: SafeAreaConfig, mon_name: str) {
+    if mon_name == "*" || mon_name == "all" || mon_name.is_empty() {
+        cfg.monitors.clear()
+        return
+    }
+    for i in 0..cfg.monitors.len() {
+        if cfg.monitors[i].monitor == mon_name {
+            let _ = try { let _ = cfg.monitors.remove(i)?; true } catch { _ => false }
+            return
+        }
+    }
+}
+
+/// Extracts a scalar field value for `"key":` inside a JSON object slice.
+priv fn json_val(obj: str, key: str) -> Option<str> {
+    let needle = "\"${key}\""
+    let pos = obj.find(needle) ?? obj.len()
+    if pos >= obj.len() { return .None }
+    let rest = obj[pos + needle.len()..obj.len()]
+    let col = rest.find(":") ?? rest.len()
+    if col >= rest.len() { return .None }
+    let after = rest[col + 1u64..rest.len()].trim()
+    if after.is_empty() { return .None }
+    if after.starts_with("\"") {
+        let inner = after[1u64..after.len()]
+        let end_q = inner.find("\"") ?? inner.len()
+        return .Some(inner[0u64..end_q].trim())
+    }
+    let b: [u8] = after
+    let end = 0u64
+    while end < b.len() {
+        let c = b[end]
+        if c == 44u8 || c == 125u8 || c == 93u8 || c == 10u8 || c == 13u8 || c == 32u8 || c == 9u8 { break }
+        end += 1u64
+    }
+    if end == 0u64 { return .None }
+    .Some(after[0u64..end].trim())
+}
+
+priv fn json_i32(obj: str, key: str, fallback: i32) -> i32 {
+    if json_val(obj, key) is .Some(v) {
+        return (std.num.parse_i64(v) ?? fallback.to_i64()).to_i32()
+    }
+    fallback
+}
+
+priv fn json_bool(obj: str, key: str, fallback: bool) -> bool {
+    if json_val(obj, key) is .Some(v) {
+        if v == "true" || v == "1" { return true }
+        if v == "false" || v == "0" { return false }
+    }
+    fallback
+}
+
+/// Extracts balanced `{...}` object substrings from a JSON `[...]` array body.
+priv fn split_json_objects(arr_body: str, mut out: Vec<str>) {
+    let b: [u8] = arr_body
+    let depth = 0i32
+    let in_str = false
+    let esc = false
+    let start: u64 = 0u64
+    for i in 0..b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+            continue
+        }
+        if c == 34u8 { in_str = true; continue }
+        if c == 123u8 {
+            if depth == 0i32 { start = i }
+            depth += 1i32
+        } else if c == 125u8 {
+            depth -= 1i32
+            if depth == 0i32 && i >= start {
+                out.push(arr_body[start..i + 1u64].clone())
+            }
+        }
+    }
+}
+
+/// Extracts the `[...]` array body following `"key":`.
+priv fn extract_array_body(text: str, key: str) -> Option<str> {
+    let needle = "\"${key}\""
+    let pos = text.find(needle) ?? text.len()
+    if pos >= text.len() { return .None }
+    let rest = text[pos + needle.len()..text.len()]
+    let lb = rest.find("[") ?? rest.len()
+    if lb >= rest.len() { return .None }
+    let sub = rest[lb + 1u64..rest.len()]
+    let b: [u8] = sub
+    let depth = 1i32
+    let in_str = false
+    let esc = false
+    for i in 0..b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+            continue
+        }
+        if c == 34u8 { in_str = true; continue }
+        if c == 91u8 { depth += 1i32 }
+        else if c == 93u8 {
+            depth -= 1i32
+            if depth == 0i32 { return .Some(sub[0u64..i].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn parse_one_monitor(obj: str) -> MonitorSafeArea {
+    let mon = json_val(obj, "monitor") ?? (json_val(obj, "output") ?? (json_val(obj, "name") ?? "*"))
+    let ins = EdgeInsets {
+        top: std.num.max(json_i32(obj, "top", 0i32), 0i32)
+        bottom: std.num.max(json_i32(obj, "bottom", 0i32), 0i32)
+        left: std.num.max(json_i32(obj, "left", 0i32), 0i32)
+        right: std.num.max(json_i32(obj, "right", 0i32), 0i32)
+    }
+    let dzs: Vec<DeadZoneRect> = Vec.new()
+    if extract_array_body(obj, "dead_zones") is .Some(dbody) {
+        let dobjs: Vec<str> = Vec.new()
+        split_json_objects(dbody, mut dobjs)
+        for i in 0..dobjs.len() {
+            let d = dobjs[i]
+            let w = json_i32(d, "w", json_i32(d, "width", 0i32))
+            let h = json_i32(d, "h", json_i32(d, "height", 0i32))
+            if w > 0i32 && h > 0i32 {
+                dzs.push(DeadZoneRect {
+                    x: json_i32(d, "x", 0i32)
+                    y: json_i32(d, "y", 0i32)
+                    w: w
+                    h: h
+                })
+            }
+        }
+    }
+    MonitorSafeArea {
+        monitor: mon
+        insets: ins
+        dead_zones: dzs
+        clamp_cursor: json_bool(obj, "clamp_cursor", true)
+        mask_black: json_bool(obj, "mask_black", true)
+    }
+}
+
+/// Parses `~/.config/osmund/display-safe-areas.json` cleanly with zero external JSON libraries.
+pub fn parse_safe_areas_json(text: str) -> SafeAreaConfig {
+    let cfg = SafeAreaConfig.empty()
+    cfg.loaded_from_file = true
+    if extract_array_body(text, "monitors") is .Some(mbody) {
+        let mobjs: Vec<str> = Vec.new()
+        split_json_objects(mbody, mut mobjs)
+        for i in 0..mobjs.len() {
+            cfg.monitors.push(parse_one_monitor(mobjs[i]))
+        }
+        return cfg
+    }
+    if extract_array_body(text, "outputs") is .Some(obody) {
+        let oobjs: Vec<str> = Vec.new()
+        split_json_objects(obody, mut oobjs)
+        for i in 0..oobjs.len() {
+            cfg.monitors.push(parse_one_monitor(oobjs[i]))
+        }
+        return cfg
+    }
+    // Single-monitor shorthand object
+    if text.contains("\"top\"") || text.contains("\"bottom\"") || text.contains("\"left\"") || text.contains("\"right\"") || text.contains("\"dead_zones\"") {
+        cfg.monitors.push(parse_one_monitor(text))
+    }
+    cfg
+}
+
+/// Loads `~/.config/osmund/display-safe-areas.json` (or `/usr/share/osmund/display-safe-areas.json`) if present.
+pub fn load_safe_areas(home: str) -> SafeAreaConfig needs { std.sys.Fs } {
+    let candidates: [str; 2] = [
+        if !home.is_empty() { "${home}/.config/osmund/display-safe-areas.json" } else { "" },
+        "/usr/share/osmund/display-safe-areas.json",
+    ]
+    for i in 0..candidates.len() {
+        let p = candidates[i]
+        if p.is_empty() { continue }
+        let exists = try { std.sys.Fs.exists(p)? } catch { _ => false }
+        if !exists { continue }
+        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch { _ => .None }
+        if text_opt is .Some(text) {
+            return parse_safe_areas_json(text)
+        }
+    }
+    SafeAreaConfig.empty()
+}
+
+pub fn SafeAreaConfig.to_json(cfg: SafeAreaConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"schema_version\":\"1.0.0\",\"loaded_from_file\":")
+    osmund_wm_core.semantic.push_bool_ascii(mut out, cfg.loaded_from_file)
+    out.push_str(",\"monitors\":[")
+    for i in 0..cfg.monitors.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let m = cfg.monitors[i]
+        out.push_str("{\"monitor\":")
+        osmund_wm_core.semantic.push_json_str(mut out, m.monitor)
+        out.push_str(",\"insets\":{\"top\":")
+        osmund_wm_core.semantic.push_i32_ascii(mut out, m.insets.top)
+        out.push_str(",\"bottom\":")
+        osmund_wm_core.semantic.push_i32_ascii(mut out, m.insets.bottom)
+        out.push_str(",\"left\":")
+        osmund_wm_core.semantic.push_i32_ascii(mut out, m.insets.left)
+        out.push_str(",\"right\":")
+        osmund_wm_core.semantic.push_i32_ascii(mut out, m.insets.right)
+        out.push_str("},\"clamp_cursor\":")
+        osmund_wm_core.semantic.push_bool_ascii(mut out, m.clamp_cursor)
+        out.push_str(",\"mask_black\":")
+        osmund_wm_core.semantic.push_bool_ascii(mut out, m.mask_black)
+        out.push_str(",\"dead_zones\":[")
+        for di in 0..m.dead_zones.len() {
+            if di > 0u64 { out.push_byte(44u8) }
+            let dz = m.dead_zones[di]
+            out.push_str("{\"x\":")
+            osmund_wm_core.semantic.push_i32_ascii(mut out, dz.x)
+            out.push_str(",\"y\":")
+            osmund_wm_core.semantic.push_i32_ascii(mut out, dz.y)
+            out.push_str(",\"w\":")
+            osmund_wm_core.semantic.push_i32_ascii(mut out, dz.w)
+            out.push_str(",\"h\":")
+            osmund_wm_core.semantic.push_i32_ascii(mut out, dz.h)
+            out.push_byte(125u8)
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+test "Display Safe Area parses display-safe-areas.json, shrinks work area, clamps cursor, and masks dead zones pure black" {
+    let raw = "{\"monitors\":[{\"monitor\":\"eDP-1\",\"insets\":{\"top\":10,\"bottom\":60,\"left\":20,\"right\":120},\"dead_zones\":[{\"x\":100,\"y\":100,\"w\":40,\"h\":30}],\"clamp_cursor\":true,\"mask_black\":true}]}"
+    let cfg = parse_safe_areas_json(raw)
+    assert cfg.monitors.len() == 1u64
+    let ins = cfg.insets_for("eDP-1")
+    assert ins.top == 10i32 && ins.bottom == 60i32 && ins.left == 20i32 && ins.right == 120i32
+    assert cfg.insets_for("HDMI-1").is_zero()
+
+    let sr = safe_rect_for(1920i32, 1080i32, ins)
+    assert sr.x == 20i32 && sr.y == 10i32 && sr.w == 1780i32 && sr.h == 1010i32
+
+    // Cursor clamping keeps pointer strictly inside unbroken safe area
+    let (cx0, cy0) = clamp_cursor_to_safe(0i32, 1075i32, 1920i32, 1080i32, ins, true)
+    assert cx0 == 20i32 && cy0 == 1019i32
+    let (cx1, cy1) = clamp_cursor_to_safe(1915i32, 5i32, 1920i32, 1080i32, ins, true)
+    assert cx1 == 1799i32 && cy1 == 10i32
+
+    // Pure-black dead-zone masking paints edge strips & DeadZoneRect pure black (0xFF000000), leaves safe interior intact!
+    let fb: Vec<u32> = Vec.filled(256u64 * 160u64, 0xFF112233u32)
+    let sa = MonitorSafeArea {
+        monitor: "eDP-1"
+        insets: EdgeInsets { top: 8i32, bottom: 16i32, left: 10i32, right: 20i32 }
+        dead_zones: [DeadZoneRect { x: 80i32, y: 50i32, w: 20i32, h: 15i32 }]
+        clamp_cursor: true
+        mask_black: true
+    }
+    paint_dead_zone_masks(mut fb, 256i32, 160i32, sa)
+    assert fb[2u64 * 256u64 + 100u64] == 0xFF00_0000u32   // top dead strip
+    assert fb[150u64 * 256u64 + 100u64] == 0xFF00_0000u32 // bottom dead strip
+    assert fb[55u64 * 256u64 + 85u64] == 0xFF00_0000u32   // explicit DeadZoneRect
+    assert fb[40u64 * 256u64 + 40u64] == 0xFF112233u32    // safe interior untouched!
+
+    // Canonical ~/.config/osmund/display-safe-areas.json file loading via MemFs
+    provide { std.sys.MemFs } {
+        let jb: Vec<u8> = Vec.with_capacity(raw.len())
+        let rb: [u8] = raw
+        for i in 0..rb.len() { jb.push(rb[i]) }
+        let ok = try {
+            std.sys.Fs.make_dir_all("/home/test/.config/osmund")?
+            std.sys.Fs.write("/home/test/.config/osmund/display-safe-areas.json", jb)?
+            true
+        } catch { _ => false }
+        assert ok
+        let loaded = load_safe_areas("/home/test")
+        assert loaded.loaded_from_file && loaded.insets_for("eDP-1").right == 120i32
+        assert loaded.to_json().contains("\"right\":120")
+    }
+}

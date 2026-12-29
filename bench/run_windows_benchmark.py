@@ -141,6 +141,8 @@ def bench_live_dry_run_and_mcp() -> dict:
 
         mcp_res = {}
         if MCP_BIN.exists():
+            default_off_ok = "ai_mcp_disabled" in tcp_ipc(port, "j/semantic_tree")
+            tcp_ipc(port, "dispatch ai_mcp on")
             env = os.environ.copy()
             env["OSMUND_WM_IPC"] = endpoint
             reqs = "\n".join([
@@ -151,17 +153,21 @@ def bench_live_dry_run_and_mcp() -> dict:
                 json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "ui_observe", "arguments": {}}}),
                 json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "wm_list_windows", "arguments": {}}}),
                 json.dumps({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "wm_batch_dispatch", "arguments": {"commands": "dispatch workspace 3 ; dispatch workspace 1"}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "wm_ai_diagnostics", "arguments": {}}}),
             ]) + "\n"
             mr = subprocess.run([str(WM_BIN), "mcp"], input=reqs, env=env, capture_output=True, text=True, timeout=10)
+            tcp_ipc(port, "dispatch ai_mcp off")
             replies = [json.loads(line) for line in mr.stdout.splitlines() if line.strip().startswith("{")]
             by_id = {r["id"]: r for r in replies if "id" in r}
             mcp_res = {
                 "rc": mr.returncode,
+                "default_off_ok": default_off_ok,
                 "tool_count": len(by_id.get(2, {}).get("result", {}).get("tools", [])),
                 "resource_count": len(by_id.get(3, {}).get("result", {}).get("resources", [])),
                 "monitors_ok": not by_id.get(4, {}).get("result", {}).get("isError", False) and "osmund-ui" in json.dumps(by_id.get(4, {})),
                 "windows_ok": not by_id.get(5, {}).get("result", {}).get("isError", False) and "[" in json.dumps(by_id.get(5, {})),
                 "batch_ok": not by_id.get(6, {}).get("result", {}).get("isError", False) and "ok" in json.dumps(by_id.get(6, {})),
+                "ai_diagnostics_ok": not by_id.get(7, {}).get("result", {}).get("isError", False) and "schema_version" in json.dumps(by_id.get(7, {})),
             }
 
         tcp_ipc(port, "dispatch exit")

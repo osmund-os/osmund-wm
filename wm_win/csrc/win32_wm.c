@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
 #define DWMWA_WINDOW_CORNER_PREFERENCE 33
@@ -396,48 +397,42 @@ void osw_win_wait_ipc(int64_t listen_sock, uint32_t timeout_ms) {
     select(0, &rfds, NULL, NULL, &tv);
 }
 
-int64_t osw_win_ipc_query(const uint8_t *endpoint, size_t ep_len,
-                          const uint8_t *cmd, size_t cmd_len,
-                          uint8_t *out_buf, size_t out_cap) {
-    if (!endpoint || ep_len == 0 || !cmd || cmd_len == 0 || !out_buf || out_cap == 0) return -1;
-    const char *prefix = "tcp://127.0.0.1:";
-    size_t plen = strlen(prefix);
-    if (ep_len <= plen || memcmp(endpoint, prefix, plen) != 0) return -1;
-    char pbuf[16];
-    size_t rem = ep_len - plen;
-    if (rem >= sizeof(pbuf)) return -1;
-    memcpy(pbuf, endpoint + plen, rem);
-    pbuf[rem] = '\0';
-    int p = atoi(pbuf);
-    if (p <= 0 || p > 65535) return -1;
-    if (!g_wsa_ready) {
-        WSADATA wsa;
-        if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) g_wsa_ready = 1;
+/* Zero-bloat handoff for `osmund-wm-win.exe mcp`: launches sibling `osmund-wm-mcp.exe` inheriting stdio! */
+int32_t osw_win_exec_mcp(void) {
+    wchar_t path[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH);
+    wchar_t cmd[MAX_PATH + 32];
+    const wchar_t *exe = L"osmund-wm-mcp.exe";
+    size_t exe_len = wcslen(exe);
+    if (n > 0 && n < MAX_PATH) {
+        wchar_t *slash = wcsrchr(path, L'\\');
+        if (slash) {
+            size_t dir_len = (size_t)(slash - path) + 1;
+            cmd[0] = L'"';
+            memcpy(cmd + 1, path, dir_len * sizeof(wchar_t));
+            memcpy(cmd + 1 + dir_len, exe, exe_len * sizeof(wchar_t));
+            cmd[1 + dir_len + exe_len] = L'"';
+            cmd[2 + dir_len + exe_len] = L'\0';
+        } else {
+            memcpy(cmd, exe, (exe_len + 1) * sizeof(wchar_t));
+        }
+    } else {
+        memcpy(cmd, exe, (exe_len + 1) * sizeof(wchar_t));
     }
-    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET) return -1;
-    DWORD tv = 2000;
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons((uint16_t)p);
-    if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) { closesocket(s); return -1; }
-    size_t sent = 0;
-    while (sent < cmd_len) {
-        int n = send(s, (const char *)(cmd + sent), (int)(cmd_len - sent), 0);
-        if (n <= 0) { closesocket(s); return -1; }
-        sent += (size_t)n;
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+        return 127;
     }
-    size_t total = 0;
-    while (total < out_cap) {
-        int n = recv(s, (char *)(out_buf + total), (int)(out_cap - total), 0);
-        if (n <= 0) break;
-        total += (size_t)n;
-    }
-    closesocket(s);
-    return (int64_t)total;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 0;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return (int32_t)exit_code;
 }
 
 #endif /* _WIN32 */

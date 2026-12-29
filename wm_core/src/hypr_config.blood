@@ -197,6 +197,7 @@ pub struct HyprConfig {
     pub vrr: i32
     pub focus_on_activate: bool
     pub cursor_no_warps: bool
+    pub ai_mcp_enabled: bool
     // Collections
     pub vars: Map<str, str>
     priv sorted_var_keys: Vec<str>
@@ -265,6 +266,7 @@ pub fn HyprConfig.default_osmund(kind: osmund_wm_core.theme.ThemeKind) -> HyprCo
         vrr: 1i32
         focus_on_activate: true
         cursor_no_warps: true
+        ai_mcp_enabled: false
         vars: Map.new()
         sorted_var_keys: Vec.with_capacity(24u64)
         vars_dirty: true
@@ -856,6 +858,8 @@ priv fn apply_scoped_setting(mut cfg: HyprConfig, full_key: str, val: str) {
         cfg.vrr = (std.num.parse_i64(val) ?? cfg.vrr.to_i64()).to_i32()
     } else if full_key == "misc:focus_on_activate" {
         cfg.focus_on_activate = parse_bool(val)
+    } else if full_key == "misc:ai_mcp_enabled" {
+        cfg.ai_mcp_enabled = parse_bool(val)
     } else if full_key == "cursor:no_warps" {
         cfg.cursor_no_warps = parse_bool(val)
     }

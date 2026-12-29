@@ -273,6 +273,14 @@ def bench_clients(num_clients: int, extra_args: list[str], dump_ppm: str | None 
                     ]
                     has_all_1to1 = all(tn in tool_names for tn in required_1to1)
 
+                    # Verify strictly opt-in default-OFF gate BEFORE turning AI MCP on!
+                    default_off_txt = ipc_send(ipc_sock, "j/semantic_tree")
+                    default_off_ok = "ai_mcp_disabled" in default_off_txt
+                    diag_dormant_txt = ipc_send(ipc_sock, "j/ai_diagnostics")
+                    diag_dormant_ok = "\"schema_version\":\"1.0.0\"" in diag_dormant_txt
+                    # Now explicitly opt in (`dispatch ai_mcp on`) and verify live `osmund-wm mcp`!
+                    ipc_send(ipc_sock, "dispatch ai_mcp on")
+
                     # Measure 50 live `ui_observe` JSON-RPC round-trips over persistent stdio + AF_UNIX IPC (<1ms target!)
                     rtt_us = []
                     obs_body = ""
@@ -289,12 +297,16 @@ def bench_clients(num_clients: int, extra_args: list[str], dump_ppm: str | None 
                     r_click = rpc_call({"jsonrpc": "2.0", "id": 201, "method": "tools/call", "params": {"name": "ui_click", "arguments": {"id": "win:1"}}})
                     r_type = rpc_call({"jsonrpc": "2.0", "id": 202, "method": "tools/call", "params": {"name": "ui_type", "arguments": {"id": "win:1", "text": "hi", "submit": True}}})
                     r_scroll = rpc_call({"jsonrpc": "2.0", "id": 203, "method": "tools/call", "params": {"name": "ui_scroll", "arguments": {"id": "win:1", "delta_y": 15}}})
+                    r_diag = rpc_call({"jsonrpc": "2.0", "id": 2031, "method": "tools/call", "params": {"name": "wm_ai_diagnostics", "arguments": {}}})
                     # Verify canonical `ui_stop` halts mutations via TakeoverGate (`hud_stop_clicked`) and `ui_set_prop` resumes!
                     r_stop = rpc_call({"jsonrpc": "2.0", "id": 204, "method": "tools/call", "params": {"name": "ui_stop", "arguments": {}}})
                     r_blocked = rpc_call({"jsonrpc": "2.0", "id": 205, "method": "tools/call", "params": {"name": "ui_set_layout", "arguments": {"layout_id": "macos"}}})
                     r_resume = rpc_call({"jsonrpc": "2.0", "id": 206, "method": "tools/call", "params": {"name": "ui_set_prop", "arguments": {"property": "takeover_resume", "value": "1"}}})
                     r_layout = rpc_call({"jsonrpc": "2.0", "id": 207, "method": "tools/call", "params": {"name": "ui_set_layout", "arguments": {"layout_id": "osmund"}}})
                     r_batch = rpc_call({"jsonrpc": "2.0", "id": 208, "method": "tools/call", "params": {"name": "wm_batch_dispatch", "arguments": {"commands": "dispatch workspace 2 ; dispatch workspace 1"}}})
+                    # Turn AI MCP cleanly back OFF when done!
+                    ipc_send(ipc_sock, "dispatch ai_mcp off")
+                    turned_off_ok = "ai_mcp_disabled" in ipc_send(ipc_sock, "j/semantic_tree")
 
                     proc.stdin.close()
                     proc.wait(timeout=5)
@@ -307,6 +319,9 @@ def bench_clients(num_clients: int, extra_args: list[str], dump_ppm: str | None 
                     mcp_res = {
                         "rc": proc.returncode,
                         "native_subcommand": "osmund-wm mcp",
+                        "default_off_ok": default_off_ok,
+                        "turned_off_ok": turned_off_ok,
+                        "ai_diagnostics_ok": diag_dormant_ok and tool_ok(r_diag) and "\"schema_version\":\"1.0.0\"" in tool_text(r_diag),
                         "server": obs_j.get("server"),
                         "schema_version": obs_j.get("schema_version"),
                         "tool_count": len(tool_names),
@@ -568,6 +583,12 @@ def bench_real_hyprland_ecosystem() -> dict:
                 lp_mac = json.loads(ipc_send(ipc_sock_eco, "j/layoutpreset"))
                 ipc_send(ipc_sock_eco, "dispatch layoutpreset osmund")
                 lp_osm = json.loads(ipc_send(ipc_sock_eco, "j/layoutpreset"))
+                # Test live <1ms Display Safe Area / Broken Screen Dead-Zone Masking reload!
+                t_sa0 = time.perf_counter_ns()
+                ipc_send(ipc_sock_eco, "dispatch safearea HEADLESS-1 20 60 10 80")
+                sa_j = json.loads(ipc_send(ipc_sock_eco, "j/safeareas"))
+                ipc_send(ipc_sock_eco, "dispatch safearea_clear HEADLESS-1")
+                sa_rtt_us = (time.perf_counter_ns() - t_sa0) / 1000.0
                 out["headless_snapshot_and_presets"] = {
                     "ok": (
                         snap_j.get("frame_hash", 0) != 0
@@ -579,11 +600,14 @@ def bench_real_hyprland_ecosystem() -> dict:
                         and lp_mac.get("titlebar_buttons_side") == "left"
                         and lp_mac.get("rounding") == 12
                         and lp_osm.get("wm_mode") == "dwindle"
+                        and len(sa_j.get("monitors", [])) == 1
+                        and sa_j["monitors"][0]["insets"]["right"] == 80
                     ),
                     "frame_hash": snap_j.get("frame_hash"),
                     "blur_allocated_bytes": snap_j.get("blur_allocated_bytes"),
                     "win11_mode": lp_win.get("wm_mode"),
                     "macos_buttons": lp_mac.get("titlebar_buttons_side"),
+                    "safe_area_ipc_us": round(sa_rtt_us, 1),
                 }
 
             # 6. Socket2 event stream check

@@ -24,10 +24,10 @@ priv fn ipc_query(endpoint: str, cmd: str) -> str needs { McpIpcTransport } {
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
-    let endpoint = osmund_wm_core.mcp_catalog.resolve_ipc_endpoint()
+    let endpoint = osmund_wm_mcp.catalog.resolve_ipc_endpoint()
     provide { McpIpcTransport } {
         let session_opt: Option<mcp.Session> = try {
-            let cat = osmund_wm_core.mcp_catalog.build_catalog()?
+            let cat = osmund_wm_mcp.catalog.build_catalog()?
             let cfg = mcp.Session.Config.new("osmund-ui", "1.0.0")
             .Some(mcp.Session.new(move cfg, move cat)?)
         } catch {
@@ -50,7 +50,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
             match ev {
                 .CallTool { call } => {
                     let cid = call.id
-                    let (ok, cmd_or_err) = osmund_wm_core.mcp_catalog.tool_call_to_ipc(call)
+                    let (ok, cmd_or_err) = osmund_wm_mcp.catalog.tool_call_to_ipc(call)
                     let res = if ok {
                         mcp.Tool.Result.text(ipc_query(endpoint, cmd_or_err))
                     } else {
@@ -60,7 +60,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
                 }
                 .ReadResource { request } => {
                     let uri = request.uri
-                    let body = if osmund_wm_core.mcp_catalog.resource_uri_to_ipc(uri) is .Some(icmd) {
+                    let body = if osmund_wm_mcp.catalog.resource_uri_to_ipc(uri) is .Some(icmd) {
                         ipc_query(endpoint, icmd)
                     } else {
                         "{\"error\":\"unknown resource\"}"

@@ -29,6 +29,7 @@ priv struct CliConfig {
     bench_blur_iters: u64
     bench_mcp_iters: u64
     virtual_outputs: u32
+    enable_mcp: bool
     render_fb: bool
     enable_ipc: bool
     run_exec_once: bool
@@ -51,6 +52,7 @@ priv fn default_cli() -> CliConfig {
         bench_blur_iters: 0u64
         bench_mcp_iters: 0u64
         virtual_outputs: 1u32
+        enable_mcp: false
         render_fb: true
         enable_ipc: true
         run_exec_once: false
@@ -106,6 +108,8 @@ priv fn parse_args(args: [str]) -> CliConfig {
         } else if a == "--virtual-outputs" && i + 1u64 < args.len() {
             i += 1u64
             cfg.virtual_outputs = (std.num.parse_u64(args[i]) ?? 1u64).to_u32()
+        } else if a == "--enable-mcp" {
+            cfg.enable_mcp = true
         } else if a == "--no-fb" {
             cfg.render_fb = false
         } else if a == "--no-ipc" {
@@ -327,75 +331,15 @@ priv fn open_selected_backend(cli: CliConfig, runtime_dir: str) -> osmund_wm.bac
     osmund_wm.backend.DisplayBackend.headless(cli.width, cli.height)
 }
 
-priv fn query_wm_ipc(endpoint: str, cmd: str) -> str needs { osmund_wm.os_unix.PosixScm } {
-    if endpoint.is_empty() {
-        return "{\"error\":\"OSmund WM IPC endpoint not configured (set OSMUND_WM_IPC or HYPRLAND_INSTANCE_SIGNATURE)\"}"
-    }
-    let ep_b: [u8] = endpoint
-    let cmd_b: [u8] = cmd
-    let out_buf: Vec<u8> = Vec.filled(65536u64, 0u8)
-    let n = osmund_wm.os_unix.PosixScm.ipc_query(ep_b, cmd_b, mut out_buf)
-    if n < 0i64 { return "{\"error\":\"failed to reach osmund-wm IPC endpoint at $endpoint\"}" }
-    let slice = out_buf[0u64..n.to_u64()]
-    try { std.text.from_utf8_slice(slice)? } catch { _ => "" }
-}
-
-priv fn run_native_mcp_stdio() -> u8 needs { std.sys.Stdio, std.sys.Env, osmund_wm.os_unix.PosixScm } {
-    let endpoint = osmund_wm_core.mcp_catalog.resolve_ipc_endpoint()
-    let session_opt: Option<mcp.Session> = try {
-        let cat = osmund_wm_core.mcp_catalog.build_catalog()?
-        let cfg = mcp.Session.Config.new("osmund-ui", "1.0.0")
-        .Some(mcp.Session.new(move cfg, move cat)?)
-    } catch {
-        e => {
-            std.sys.Stdio.eprintln("osmund-wm mcp: init error: $e")
-            .None
-        }
-    }
-    let .Some(session) = session_opt else { return 1u8 }
-    let runner = mcp.stdio.Runner.new()
-    loop () {
-        let ev_opt: Option<mcp.Event> = try { runner.next(mut session)? } catch { _ => { break } }
-        let .Some(ev) = ev_opt else { break }
-        match ev {
-            .CallTool { call } => {
-                let cid = call.id
-                let (ok, cmd_or_err) = osmund_wm_core.mcp_catalog.tool_call_to_ipc(call)
-                let res = if ok {
-                    mcp.Tool.Result.text(query_wm_ipc(endpoint, cmd_or_err))
-                } else {
-                    mcp.Tool.Result.error(cmd_or_err)
-                }
-                let _ = session.reply_tool(cid, move res)
-            }
-            .ReadResource { request } => {
-                let uri = request.uri
-                let body = if osmund_wm_core.mcp_catalog.resource_uri_to_ipc(uri) is .Some(icmd) {
-                    query_wm_ipc(endpoint, icmd)
-                } else {
-                    "{\"error\":\"unknown resource\"}"
-                }
-                let contents: Vec<mcp.Resource.Contents> = [
-                    .Text { uri: uri, mime_type: .Some("application/json"), text: body }
-                ]
-                let _ = session.reply_resource_contents(request.id, move contents)
-            }
-            _ => {}
-        }
-        try { let _ = runner.flush(mut session)? } catch { _ => { break } }
-    }
-    0u8
-}
-
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll } {
     let start_ns = std.perf.now_ns()
     let args = std.os.args()
     if args.len() >= 1u64 && (args[0u64] == "mcp" || args[0u64] == "--mcp") {
-        let rc: u8 = 0u8
+        let rc: i32 = 0i32
         provide { osmund_wm.os_unix.PosixScm } {
-            rc = run_native_mcp_stdio()
+            rc = osmund_wm.os_unix.PosixScm.exec_mcp()
         }
-        return rc
+        return rc.to_u8()
     }
     let cli = parse_args(args)
 
@@ -431,6 +375,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
     let hypr_cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(cli.theme)
     if !cli.hypr_config_path.is_empty() {
         osmund_wm_core.hypr_config.load_hyprland_config(mut hypr_cfg, cli.hypr_config_path, home_dir)
+    }
+    if cli.enable_mcp || (std.sys.Env.var("OSMUND_AI_MCP") ?? "") == "1" {
+        hypr_cfg.ai_mcp_enabled = true
     }
 
     // Apply monitor scale from hyprland.conf / monitors.conf if present
@@ -525,6 +472,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 move hypr_cfg,
             )
             if cli.virtual_outputs > 1u32 { comp.add_virtual_outputs(cli.virtual_outputs) }
+            if comp.config_path == "auto" {
+                comp.safe_areas = osmund_wm_core.safe_area.load_safe_areas(comp.home_dir)
+                if comp.safe_areas.monitors.len() > 0u64 { comp.recompute_layers() }
+            }
             if cli.run_exec_once { comp.run_exec_once_list() }
 
             let startup_us = (std.perf.now_ns() - start_ns) / 1000u64

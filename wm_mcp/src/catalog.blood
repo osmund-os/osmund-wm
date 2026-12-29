@@ -7,7 +7,7 @@
 ///      `ui_key`, `ui_scroll`, `ui_focus`, `ui_set_prop`, `ui_ipc_call`, `ui_set_layout`, `ui_stop`
 ///  - Plus 21 Hyprland-compatible `wm_*` tools (34 tools total) and 9 live JSON resources.
 ///  - Used identically by `osmund-wm mcp`, `osmund-wm-win.exe mcp`, and `osmund-wm-mcp`.
-namespace osmund_wm_core.mcp_catalog
+namespace osmund_wm_mcp.catalog
 
 @derive(Copy, std.Json)
 priv struct UiObserveArgs {
@@ -198,6 +198,9 @@ pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
         mcp.Tool.new("wm_list_animations", "List configured Hyprland cubic-bezier animations", empty_schema.clone()),
         mcp.Tool.new("wm_list_mods", "List active Hyprland/Bloodlang compositor mods and hit counters", empty_schema.clone()),
         mcp.Tool.new("wm_telemetry", "Get live nanosecond layout & compositor telemetry", empty_schema.clone()),
+        mcp.Tool.new("wm_ai_diagnostics", "Run model-aware on-demand compositor health & anomaly diagnostics (dormant when no AI model is available)", empty_schema.clone()),
+        mcp.Tool.new("wm_list_safe_areas", "List active per-monitor Display Safe Area insets & broken-screen dead zones", empty_schema.clone()),
+        mcp.Tool.new("wm_reload_safe_areas", "Hot-reload ~/.config/osmund/display-safe-areas.json live (<1 ms)", empty_schema.clone()),
         mcp.Tool.new("wm_reload_config", "Reload Hyprland/OSmund configuration files live", empty_schema),
         mcp.Tool.new("wm_get_option", "Read a live Hyprland configuration option (e.g. general:layout, general:gaps_in)", opt_schema),
         mcp.Tool.new("wm_set_layout", "Switch active layout engine or declarative preset live", set_layout_schema),
@@ -213,6 +216,8 @@ pub fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     let resources: Vec<mcp.Resource> = [
         mcp.Resource { uri: "wm://state/semantic_tree", name: "semantic_tree", description: .Some("Live canonical servers.osmund-ui Semantic UI Tree JSON"), mime_type: .Some("application/json") },
         mcp.Resource { uri: "wm://state/takeover", name: "takeover", description: .Some("Live TakeoverGate (Escx2 / ui_stop / lock-screen) safety state JSON"), mime_type: .Some("application/json") },
+        mcp.Resource { uri: "wm://state/ai_diagnostics", name: "ai_diagnostics", description: .Some("Model-aware on-demand compositor health & anomaly diagnostics JSON"), mime_type: .Some("application/json") },
+        mcp.Resource { uri: "wm://state/safe_areas", name: "safe_areas", description: .Some("Active per-monitor Display Safe Area insets & broken-screen dead zones JSON"), mime_type: .Some("application/json") },
         mcp.Resource { uri: "wm://state/clients", name: "clients", description: .Some("Live window tree JSON"), mime_type: .Some("application/json") },
         mcp.Resource { uri: "wm://state/monitors", name: "monitors", description: .Some("Active monitors & work areas JSON"), mime_type: .Some("application/json") },
         mcp.Resource { uri: "wm://state/workspaces", name: "workspaces", description: .Some("Active workspaces JSON"), mime_type: .Some("application/json") },
@@ -310,6 +315,9 @@ pub fn tool_call_to_ipc(call: mcp.Tool.Call) -> (bool, str) {
     if name == "wm_list_animations" { return (true, "j/animations") }
     if name == "wm_list_mods" { return (true, "j/mods") }
     if name == "wm_telemetry" { return (true, "j/telemetry") }
+    if name == "wm_ai_diagnostics" { return (true, "j/ai_diagnostics") }
+    if name == "wm_list_safe_areas" { return (true, "j/safeareas") }
+    if name == "wm_reload_safe_areas" { return (true, "reload_safe_areas") }
     if name == "wm_reload_config" { return (true, "reload") }
     if name == "wm_get_option" {
         let args: OptionArgs = try { call.decode<OptionArgs>()? } catch { e => { return (false, "invalid args: $e") } }
@@ -351,6 +359,8 @@ pub fn tool_call_to_ipc(call: mcp.Tool.Call) -> (bool, str) {
 pub fn resource_uri_to_ipc(uri: str) -> Option<str> {
     if uri == "wm://state/semantic_tree" { return .Some("j/semantic_tree") }
     if uri == "wm://state/takeover" { return .Some("j/takeover") }
+    if uri == "wm://state/ai_diagnostics" { return .Some("j/ai_diagnostics") }
+    if uri == "wm://state/safe_areas" { return .Some("j/safeareas") }
     if uri == "wm://state/clients" { return .Some("j/clients") }
     if uri == "wm://state/monitors" { return .Some("j/monitors") }
     if uri == "wm://state/workspaces" { return .Some("j/workspaces") }

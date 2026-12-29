@@ -1,0 +1,253 @@
+/// Model-Aware On-Demand AI Diagnostics Engine for `osmund-wm`
+///
+/// 100% Pure Safe Bloodlang — ZERO `std.Unsafe`, ZERO background threads, ZERO idle cost.
+/// Stays completely dormant (`status: "dormant"`) when no AI model is configured or
+/// installed; activates on demand whenever an AI model is available to run diagnostics
+/// against live compositor telemetry, frame pacing, blur memory, output retries, and
+/// `TakeoverGate` state.
+namespace osmund_wm_core.ai_diagnostics
+
+pub struct AiModelInfo {
+    pub available: bool
+    pub model_name: str
+    pub source: str      // "none" | "env" | "local_gguf" | "endpoint"
+    pub endpoint: str
+}
+
+pub fn AiModelInfo.none() -> AiModelInfo {
+    AiModelInfo { available: false, model_name: "", source: "none", endpoint: "" }
+}
+
+/// Checks on-demand whether an AI model is configured or locally installed (0 startup/idle cost).
+pub fn detect_ai_model(home: str) -> AiModelInfo needs { std.sys.Env, std.sys.Fs } {
+    let ep = std.sys.Env.var("OSMUND_AI_ENDPOINT") ?? (std.sys.Env.var("OLLAMA_HOST") ?? "")
+
+    if std.sys.Env.var("OSMUND_AI_MODEL") is .Some(m) {
+        if !m.trim().is_empty() {
+            return AiModelInfo { available: true, model_name: m.trim(), source: "env", endpoint: ep }
+        }
+    }
+    if std.sys.Env.var("OLLAMA_MODEL") is .Some(m) {
+        if !m.trim().is_empty() {
+            return AiModelInfo { available: true, model_name: m.trim(), source: "env", endpoint: ep }
+        }
+    }
+    if std.sys.Env.var("LLAMA_MODEL") is .Some(m) {
+        if !m.trim().is_empty() {
+            return AiModelInfo { available: true, model_name: m.trim(), source: "env", endpoint: ep }
+        }
+    }
+
+    // Check canonical OSmund local model directories for any `.gguf` model file
+    let dirs: [str; 3] = [
+        if !home.is_empty() { "${home}/.local/share/osmund/models" } else { "" },
+        if !home.is_empty() { "${home}/.cache/osmund/models" } else { "" },
+        "/usr/share/osmund/models",
+    ]
+    for di in 0..dirs.len() {
+        let dir = dirs[di]
+        if dir.is_empty() { continue }
+        let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { _ => .None }
+        if entries_opt is .Some(entries) {
+            for ei in 0..entries.len() {
+                let nm = entries[ei].name
+                if nm.ends_with(".gguf") || nm.ends_with(".GGUF") {
+                    return AiModelInfo {
+                        available: true
+                        model_name: nm.clone()
+                        source: "local_gguf"
+                        endpoint: "${dir}/${nm}"
+                    }
+                }
+            }
+        }
+    }
+
+    if !ep.trim().is_empty() {
+        return AiModelInfo { available: true, model_name: "remote-endpoint", source: "endpoint", endpoint: ep.trim() }
+    }
+
+    AiModelInfo.none()
+}
+
+/// Live compositor metrics snapshot evaluated by AI diagnostics.
+pub struct DiagMetrics {
+    pub ai_mcp_enabled: bool
+    pub frames_rendered: u64
+    pub full_frames: u64
+    pub partial_frames: u64
+    pub layout_avg_ns: u64
+    pub layout_max_ns: u64
+    pub frame_avg_ns: u64
+    pub frame_max_ns: u64
+    pub idle_skips: u64
+    pub output_retries: u64
+    pub output_lost: u64
+    pub blur_allocated_bytes: u64
+    pub blur_passes_run: u64
+    pub blur_passes_skipped: u64
+    pub windows: u64
+    pub layers: u64
+    pub monitors: u64
+    pub active_workspace: u32
+}
+
+/// Builds a compact, zero-vision JSON diagnostic report.
+/// Stays strictly `dormant` when `model.available == false`!
+pub fn build_diagnostics_json(
+    model: AiModelInfo,
+    platform: str,
+    layout_preset: str,
+    wm_mode: str,
+    m: DiagMetrics,
+    gate: osmund_wm_core.semantic.TakeoverGate,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    if !model.available {
+        out.push_str("{\"schema_version\":\"1.0.0\",\"status\":\"dormant\",\"model_available\":false,\"ai_mcp_enabled\":")
+        osmund_wm_core.semantic.push_bool_ascii(mut out, m.ai_mcp_enabled)
+        out.push_str(",\"reason\":\"no_ai_model_detected\",\"hint\":\"Set OSMUND_AI_MODEL / OLLAMA_MODEL or place a .gguf model in ~/.local/share/osmund/models\"}")
+        return out.to_str() ?? "{}"
+    }
+
+    let anomalies: Vec<str> = Vec.new()
+    let actions: Vec<str> = Vec.new()
+
+    if m.frame_avg_ns > 16_000_000u64 {
+        anomalies.push("high_frame_time_ms")
+        actions.push("ui_set_prop property=blur_enabled value=false")
+    }
+    if m.layout_avg_ns > 500_000u64 {
+        anomalies.push("high_layout_latency_us")
+        actions.push("ui_ipc_call command=j/telemetry")
+    }
+    if m.output_retries > 0u64 {
+        anomalies.push("output_present_retries")
+        actions.push("ui_ipc_call command=j/monitors")
+    }
+    if m.output_lost > 0u64 {
+        anomalies.push("output_lost_events")
+        actions.push("ui_ipc_call command=reload")
+    }
+    if m.blur_allocated_bytes > 0u64 && m.layers == 0u64 {
+        anomalies.push("blur_pool_held_without_layers")
+    }
+    if !gate.is_allowed() {
+        anomalies.push("takeover_gate_paused")
+    }
+
+    let status = if anomalies.len() == 0u64 { "healthy" } else { "attention_needed" }
+    let partial_pct = if m.frames_rendered > 0u64 { (m.partial_frames * 100u64) / m.frames_rendered } else { 0u64 }
+
+    out.push_str("{\"schema_version\":\"1.0.0\",\"status\":\"$status\",\"model_available\":true,\"model\":{\"name\":")
+    osmund_wm_core.semantic.push_json_str(mut out, model.model_name)
+    out.push_str(",\"source\":")
+    osmund_wm_core.semantic.push_json_str(mut out, model.source)
+    out.push_str(",\"endpoint\":")
+    osmund_wm_core.semantic.push_json_str(mut out, model.endpoint)
+    out.push_str("},\"platform\":")
+    osmund_wm_core.semantic.push_json_str(mut out, platform)
+    out.push_str(",\"ai_mcp_enabled\":")
+    osmund_wm_core.semantic.push_bool_ascii(mut out, m.ai_mcp_enabled)
+    out.push_str(",\"layout_preset\":")
+    osmund_wm_core.semantic.push_json_str(mut out, layout_preset)
+    out.push_str(",\"wm_mode\":")
+    osmund_wm_core.semantic.push_json_str(mut out, wm_mode)
+    out.push_str(",\"takeover_gate\":")
+    gate.push_json(mut out)
+    out.push_str(",\"health\":{\"frames\":")
+    osmund_wm_core.semantic.push_u64_ascii(mut out, m.frames_rendered)
+    out.push_str(",\"full_frames\":")
+    osmund_wm_core.semantic.push_u64_ascii(mut out, m.full_frames)
+    out.push_str(",\"partial_frames\":")
+    osmund_wm_core.semantic.push_u64_ascii(mut out, m.partial_frames)
+    out.push_str(",\"partial_ratio_pct\":")
+    osmund_wm_core.semantic.push_u64_ascii(mut out, partial_pct)
+    out.push_str(",\"layout_avg_ns\":")
+    osmund_wm_core.semantic.push_u64_ascii(mut out, m.layout_avg_ns)
+    out.push_str(",\"frame_avg_ns\":")
+    osmund_wm_core.semantic.push_u64_ascii(mut out, m.frame_avg_ns)
+    out.push_str(",\"idle_skips\":")
+    osmund_wm_core.semantic.push_u64_ascii(mut out, m.idle_skips)
+    out.push_str(",\"output_retries\":")
+    osmund_wm_core.semantic.push_u64_ascii(mut out, m.output_retries)
+    out.push_str(",\"output_lost\":")
+    osmund_wm_core.semantic.push_u64_ascii(mut out, m.output_lost)
+    out.push_str(",\"blur_allocated_bytes\":")
+    osmund_wm_core.semantic.push_u64_ascii(mut out, m.blur_allocated_bytes)
+    out.push_str(",\"blur_passes_run\":")
+    osmund_wm_core.semantic.push_u64_ascii(mut out, m.blur_passes_run)
+    out.push_str(",\"blur_passes_skipped\":")
+    osmund_wm_core.semantic.push_u64_ascii(mut out, m.blur_passes_skipped)
+    out.push_str(",\"windows\":")
+    osmund_wm_core.semantic.push_u64_ascii(mut out, m.windows)
+    out.push_str(",\"layers\":")
+    osmund_wm_core.semantic.push_u64_ascii(mut out, m.layers)
+    out.push_str(",\"monitors\":")
+    osmund_wm_core.semantic.push_u64_ascii(mut out, m.monitors)
+    out.push_str(",\"active_workspace\":")
+    osmund_wm_core.semantic.push_u64_ascii(mut out, m.active_workspace.to_u64())
+    out.push_str("},\"anomalies\":[")
+    for i in 0..anomalies.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        osmund_wm_core.semantic.push_json_str(mut out, anomalies[i])
+    }
+    out.push_str("],\"recommended_actions\":[")
+    for i in 0..actions.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        osmund_wm_core.semantic.push_json_str(mut out, actions[i])
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+test "AI Diagnostics stays dormant without a model and produces structured anomaly analysis when a model is available" {
+    let gate = osmund_wm_core.semantic.TakeoverGate.new()
+    let m_ok = DiagMetrics {
+        ai_mcp_enabled: false
+        frames_rendered: 100u64, full_frames: 5u64, partial_frames: 95u64
+        layout_avg_ns: 95u64, layout_max_ns: 240u64
+        frame_avg_ns: 980_000u64, frame_max_ns: 1_400_000u64
+        idle_skips: 40u64, output_retries: 0u64, output_lost: 0u64
+        blur_allocated_bytes: 0u64, blur_passes_run: 0u64, blur_passes_skipped: 12u64
+        windows: 4u64, layers: 2u64, monitors: 1u64, active_workspace: 1u32
+    }
+    // 1. No AI model -> strictly dormant!
+    let dormant = build_diagnostics_json(AiModelInfo.none(), "linux-wayland", "osmund", "dwindle", m_ok, gate)
+    assert dormant.contains("\"status\":\"dormant\"") && dormant.contains("\"model_available\":false")
+
+    // 2. Local GGUF model detected via MemFs -> healthy diagnostic snapshot!
+    let model = AiModelInfo { available: true, model_name: "qwen3-4b-q4_k_m.gguf", source: "local_gguf", endpoint: "/home/test/.local/share/osmund/models/qwen3-4b-q4_k_m.gguf" }
+    let healthy = build_diagnostics_json(model, "linux-wayland", "osmund", "dwindle", m_ok, gate)
+    assert healthy.contains("\"status\":\"healthy\"") && healthy.contains("\"model_available\":true") && healthy.contains("\"anomalies\":[]")
+
+    // 3. Degraded frame time + output retries -> flagged as attention_needed with deterministic actions!
+    let m_bad = DiagMetrics {
+        ai_mcp_enabled: false
+        frames_rendered: 100u64, full_frames: 5u64, partial_frames: 95u64
+        layout_avg_ns: 95u64, layout_max_ns: 240u64
+        frame_avg_ns: 25_000_000u64, frame_max_ns: 30_000_000u64
+        idle_skips: 40u64, output_retries: 3u64, output_lost: 0u64
+        blur_allocated_bytes: 0u64, blur_passes_run: 0u64, blur_passes_skipped: 12u64
+        windows: 4u64, layers: 2u64, monitors: 1u64, active_workspace: 1u32
+    }
+    let degraded = build_diagnostics_json(model, "linux-wayland", "osmund", "dwindle", m_bad, gate)
+    assert degraded.contains("\"status\":\"attention_needed\"")
+    assert degraded.contains("high_frame_time_ms")
+    assert degraded.contains("output_present_retries")
+
+    // 4. Local GGUF discovery in ~/.local/share/osmund/models via MemFs + MemEnv
+    provide { std.sys.MemFs } {
+        provide { std.sys.SystemEnv } {
+            let b: Vec<u8> = [71u8, 71u8, 85u8, 70u8]
+            let ok = try {
+                std.sys.Fs.make_dir_all("/home/test/.local/share/osmund/models")?
+                std.sys.Fs.write("/home/test/.local/share/osmund/models/osmund-local.gguf", b)?
+                true
+            } catch { _ => false }
+            assert ok
+            let det = detect_ai_model("/home/test")
+            assert det.available && det.source == "local_gguf" && det.model_name == "osmund-local.gguf"
+        }
+    }
+}

@@ -156,6 +156,7 @@ pub struct Compositor {
     pub pipelines: osmund_wm_core.pipeline.SharedPipelineCache
     pub retry: osmund_wm_core.pipeline.OutputRetryState
     pub takeover: osmund_wm_core.semantic.TakeoverGate
+    pub safe_areas: osmund_wm_core.safe_area.SafeAreaConfig
     pub telemetry: FrameTelemetry
 }
 
@@ -258,6 +259,7 @@ pub fn Compositor.new(
         pipelines: osmund_wm_core.pipeline.SharedPipelineCache.new()
         retry: osmund_wm_core.pipeline.OutputRetryState.new()
         takeover: osmund_wm_core.semantic.TakeoverGate.new()
+        safe_areas: osmund_wm_core.safe_area.SafeAreaConfig.empty()
         telemetry: FrameTelemetry.new()
     }
 }
@@ -308,13 +310,15 @@ priv fn Compositor.special_slot_for(mut c: Compositor, name: str) -> u32 {
     slot
 }
 
-/// Work area after subtracting exclusive zones of mapped `zwlr_layer_shell_v1` bars & docks!
+/// Work area after subtracting per-monitor display safe-area insets AND exclusive zones of mapped layer-shell surfaces!
 pub fn Compositor.work_area(c: Compositor) -> osmund_wm_core.layout.Rect {
     let m = c.monitors[c.focused_monitor]
-    let x = m.reserved_l
-    let y = m.reserved_t
-    let w = std.num.max(m.width - m.reserved_l - m.reserved_r, 64i32)
-    let h = std.num.max(m.height - m.reserved_t - m.reserved_b, 64i32)
+    let ins = c.safe_areas.insets_for(m.name)
+    let sr = osmund_wm_core.safe_area.safe_rect_for(m.width, m.height, ins)
+    let x = sr.x + m.reserved_l
+    let y = sr.y + m.reserved_t
+    let w = std.num.max(sr.w - m.reserved_l - m.reserved_r, 64i32)
+    let h = std.num.max(sr.h - m.reserved_t - m.reserved_b, 64i32)
     osmund_wm_core.layout.Rect { x: x, y: y, w: w, h: h }
 }
 
@@ -369,14 +373,17 @@ priv fn Compositor.ensure_fb(mut c: Compositor) {
     }
 }
 
-/// Recomputes monitor `reserved` insets and positions every mapped `zwlr_layer_shell_v1` surface.
-priv fn Compositor.recompute_layers(mut c: Compositor) {
+/// Recomputes monitor `reserved` insets and positions every mapped `zwlr_layer_shell_v1` surface inside the monitor's safe area.
+pub fn Compositor.recompute_layers(mut c: Compositor) {
     let rl = 0i32
     let rt = 0i32
     let rr = 0i32
     let rb = 0i32
-    let mw = c.width
-    let mh = c.height
+    let mon = c.monitors[c.focused_monitor]
+    let ins = c.safe_areas.insets_for(mon.name)
+    let sr = osmund_wm_core.safe_area.safe_rect_for(c.width, c.height, ins)
+    let mw = sr.w
+    let mh = sr.h
 
     for i in 0..c.layers.len() {
         let anc = c.layers[i].anchor
@@ -388,22 +395,22 @@ priv fn Compositor.recompute_layers(mut c: Compositor) {
         let m_bottom = c.layers[i].m_bottom
         let ez = c.layers[i].exclusive_zone
 
-        let lw = if l_w > 0u32 { l_w.to_i32() } else { mw - m_left - m_right }
-        let lh = if l_h > 0u32 { l_h.to_i32() } else { mh - m_top - m_bottom }
+        let lw = if l_w > 0u32 { std.num.min(l_w.to_i32(), mw) } else { std.num.max(mw - m_left - m_right, 1i32) }
+        let lh = if l_h > 0u32 { std.num.min(l_h.to_i32(), mh) } else { std.num.max(mh - m_top - m_bottom, 1i32) }
 
         let top = (anc & 1u32) != 0u32
         let bot = (anc & 2u32) != 0u32
         let left = (anc & 4u32) != 0u32
         let right = (anc & 8u32) != 0u32
 
-        let rx = if left && right { m_left }
+        let rx = sr.x + (if left && right { m_left }
             else if left { m_left }
             else if right { mw - lw - m_right }
-            else { (mw - lw) / 2i32 }
-        let ry = if top && bot { m_top }
+            else { (mw - lw) / 2i32 })
+        let ry = sr.y + (if top && bot { m_top }
             else if top { m_top }
             else if bot { mh - lh - m_bottom }
-            else { (mh - lh) / 2i32 }
+            else { (mh - lh) / 2i32 })
 
         c.layers[i].rect = osmund_wm_core.layout.Rect { x: rx, y: ry, w: lw, h: lh }
 
@@ -577,10 +584,10 @@ pub fn Compositor.handle_backend_event(
     match ev {
         .CloseRequested => { c.running = false }
         .Key { keycode, pressed } => {
-            if pressed && keycode == 1u32 {
-                // Hardware/Wayland KEY_ESC double-tap within 600ms immediately engages TakeoverGate!
+            if c.config.ai_mcp_enabled && pressed && keycode == 1u32 {
+                // Only active when AI MCP is turned on: KEY_ESC double-tap within 600ms engages TakeoverGate!
                 if c.takeover.record_escape(std.perf.now_ns()) {
-                    ipc.broadcast_event("takeover>>paused_by_esc2")
+                    ipc.broadcast_event("takeover>>escape_double_press")
                 }
             }
             if c.input.update_modifier(keycode, pressed) {
@@ -603,11 +610,18 @@ pub fn Compositor.handle_backend_event(
             }
         }
         .PointerMotionAbs { x, y } => {
-            c.handle_pointer_move(mut srv, mut ipc, std.num.clamp(x, 0i32, c.width - 1i32), std.num.clamp(y, 0i32, c.height - 1i32), now_ms)
+            let mname = c.monitors[c.focused_monitor].name
+            let (nx, ny) = osmund_wm_core.safe_area.clamp_cursor_to_safe(
+                x, y, c.width, c.height, c.safe_areas.insets_for(mname), c.safe_areas.clamp_cursor_for(mname),
+            )
+            c.handle_pointer_move(mut srv, mut ipc, nx, ny, now_ms)
         }
         .PointerMotionRel { dx, dy } => {
-            let nx = std.num.clamp(c.input.cursor_x + dx, 0i32, c.width - 1i32)
-            let ny = std.num.clamp(c.input.cursor_y + dy, 0i32, c.height - 1i32)
+            let mname = c.monitors[c.focused_monitor].name
+            let (nx, ny) = osmund_wm_core.safe_area.clamp_cursor_to_safe(
+                c.input.cursor_x + dx, c.input.cursor_y + dy, c.width, c.height,
+                c.safe_areas.insets_for(mname), c.safe_areas.clamp_cursor_for(mname),
+            )
             c.handle_pointer_move(mut srv, mut ipc, nx, ny, now_ms)
         }
         .PointerButton { button, pressed } => {
@@ -1162,6 +1176,12 @@ pub fn Compositor.composite_and_present(
             c.blur_pool.release_if_unused(had_blur)
             c.damage.clear()
 
+            // 4b. Optional Pure-Black Broken Screen Dead-Zone Masking (0 work when unconfigured!)
+            let mon_nm = c.monitors[c.focused_monitor].name
+            if c.safe_areas.find_idx(mon_nm) is .Some(sai) {
+                osmund_wm_core.safe_area.paint_dead_zone_masks(mut c.fb, c.width, c.height, c.safe_areas.monitors[sai])
+            }
+
             // 5. Software Cursor Sprite (for nested Wayland & bare-metal DRM/KMS)
             if c.draw_cursor_enabled {
                 osmund_wm_core.render.draw_cursor(mut c.fb, c.width, c.height, c.input.cursor_x, c.input.cursor_y)
@@ -1208,7 +1228,7 @@ pub fn Compositor.handle_ipc_command(
     mut srv: osmund_wm.wl_server.WlServer,
     mut ipc: osmund_wm.hypr_ipc.IpcServer,
     raw_cmd: str,
-) -> str needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Fs } {
+) -> str needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Fs, std.sys.Env } {
     let trimmed = raw_cmd.trim()
     if trimmed.starts_with("[[BATCH]]") {
         let rest = trimmed[9u64..trimmed.len()].trim()
@@ -1235,7 +1255,7 @@ priv fn Compositor.handle_single_ipc(
     mut srv: osmund_wm.wl_server.WlServer,
     mut ipc: osmund_wm.hypr_ipc.IpcServer,
     raw_cmd: str,
-) -> str needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Fs } {
+) -> str needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Fs, std.sys.Env } {
     c.telemetry.ipc_commands += 1u64
     // Support both `/j/cmd`, `j/cmd`, `/cmd`, and bare `cmd` (exact hyprctl wire format!)
     let cmd = raw_cmd.trim()
@@ -1484,11 +1504,58 @@ priv fn Compositor.handle_single_ipc(
         return c.takeover.to_json()
     }
 
+    if cmd == "safeareas" {
+        return c.safe_areas.to_json()
+    }
+
+    if cmd == "reload_safe_areas" {
+        c.safe_areas = osmund_wm_core.safe_area.load_safe_areas(c.home_dir)
+        c.recompute_layers()
+        c.apply_layout_to_clients(mut srv)
+        ipc.broadcast_event("safeareasreloaded>>")
+        return "ok"
+    }
+
+    if cmd == "ai_diagnostics" {
+        let model = osmund_wm_core.ai_diagnostics.detect_ai_model(c.home_dir)
+        let avg_l = if c.telemetry.layout_runs > 0u64 { c.telemetry.layout_total_ns / c.telemetry.layout_runs } else { 0u64 }
+        let avg_f = if c.telemetry.frames_rendered > 0u64 { c.telemetry.frame_total_ns / c.telemetry.frames_rendered } else { 0u64 }
+        let dm = osmund_wm_core.ai_diagnostics.DiagMetrics {
+            ai_mcp_enabled: c.config.ai_mcp_enabled
+            frames_rendered: c.telemetry.frames_rendered
+            full_frames: c.telemetry.full_frames
+            partial_frames: c.telemetry.partial_frames
+            layout_avg_ns: avg_l
+            layout_max_ns: c.telemetry.layout_max_ns
+            frame_avg_ns: avg_f
+            frame_max_ns: c.telemetry.frame_max_ns
+            idle_skips: c.present_gate.idle_skips
+            output_retries: c.retry.total_retries
+            output_lost: c.retry.total_lost
+            blur_allocated_bytes: c.blur_pool.allocated_bytes()
+            blur_passes_run: c.blur_pool.passes_run
+            blur_passes_skipped: c.blur_pool.passes_skipped
+            windows: c.windows.len()
+            layers: c.layers.len()
+            monitors: c.monitors.len()
+            active_workspace: c.active_workspace
+        }
+        return osmund_wm_core.ai_diagnostics.build_diagnostics_json(
+            model, "linux-wayland", c.config.layout_preset_id, c.config.layout_name, dm, c.takeover,
+        )
+    }
+
     if cmd == "semantic_tree" || cmd == "observe" {
+        if !c.config.ai_mcp_enabled {
+            return "{\"ok\":false,\"active\":false,\"reason\":\"ai_mcp_disabled\",\"hint\":\"Enable via --enable-mcp, misc:ai_mcp_enabled = true, OSMUND_AI_MCP=1, or dispatch ai_mcp on\"}"
+        }
         return c.semantic_tree_json()
     }
 
     if cmd.starts_with("semantic_find") {
+        if !c.config.ai_mcp_enabled {
+            return "{\"ok\":false,\"active\":false,\"reason\":\"ai_mcp_disabled\",\"hint\":\"Enable via --enable-mcp, misc:ai_mcp_enabled = true, OSMUND_AI_MCP=1, or dispatch ai_mcp on\"}"
+        }
         let rest = if cmd.len() > 13u64 { cmd[13u64..cmd.len()].trim() } else { "" }
         let parts = rest.split("|")
         let rf = if parts.len() >= 1u64 { parts[0u64].trim() } else { "" }
@@ -1504,6 +1571,9 @@ priv fn Compositor.handle_single_ipc(
     }
 
     if cmd.starts_with("ai/") {
+        if !c.config.ai_mcp_enabled {
+            return "{\"ok\":false,\"active\":false,\"reason\":\"ai_mcp_disabled\",\"hint\":\"Enable via --enable-mcp, misc:ai_mcp_enabled = true, OSMUND_AI_MCP=1, or dispatch ai_mcp on\"}"
+        }
         return c.handle_ai_action(mut srv, mut ipc, cmd[3u64..cmd.len()].trim())
     }
 
@@ -1515,8 +1585,10 @@ priv fn Compositor.handle_single_ipc(
         if osmund_wm_core.layout_preset.load_current_layout_json(c.home_dir) is .Some(dl) {
             osmund_wm_core.layout_preset.apply_to_hypr_config(dl, mut fresh)
         }
+        c.safe_areas = osmund_wm_core.safe_area.load_safe_areas(c.home_dir)
         c.config = move fresh
         c.anim.enabled = c.config.animations_enabled && c.mods.animations_mod_enabled
+        c.recompute_layers()
         c.apply_layout_to_clients(mut srv)
         ipc.broadcast_event("configreloaded>>")
         return "ok"
@@ -1822,6 +1894,61 @@ pub fn Compositor.run_dispatcher(
         } else if arg == "swapsplit" {
             if c.ws_trees[wi].swap_split(c.focused_win) { c.apply_layout_to_clients(mut srv) }
         }
+        return "ok"
+    }
+    if disp == "safearea" {
+        let parts = arg.split(" ")
+        if parts.len() >= 5u64 {
+            let mon = parts[0u64].trim()
+            let ins = osmund_wm_core.safe_area.EdgeInsets {
+                top: (std.num.parse_i64(parts[1u64].trim()) ?? 0i64).to_i32()
+                bottom: (std.num.parse_i64(parts[2u64].trim()) ?? 0i64).to_i32()
+                left: (std.num.parse_i64(parts[3u64].trim()) ?? 0i64).to_i32()
+                right: (std.num.parse_i64(parts[4u64].trim()) ?? 0i64).to_i32()
+            }
+            c.safe_areas.set_insets(mon, ins)
+            c.recompute_layers()
+            c.apply_layout_to_clients(mut srv)
+        }
+        return "ok"
+    }
+    if disp == "safearea_deadzone" {
+        let parts = arg.split(" ")
+        if parts.len() >= 5u64 {
+            let mon = parts[0u64].trim()
+            let dz = osmund_wm_core.safe_area.DeadZoneRect {
+                x: (std.num.parse_i64(parts[1u64].trim()) ?? 0i64).to_i32()
+                y: (std.num.parse_i64(parts[2u64].trim()) ?? 0i64).to_i32()
+                w: (std.num.parse_i64(parts[3u64].trim()) ?? 0i64).to_i32()
+                h: (std.num.parse_i64(parts[4u64].trim()) ?? 0i64).to_i32()
+            }
+            c.safe_areas.add_dead_zone(mon, dz)
+            c.bg_dirty = true; c.damage_dirty = true
+        }
+        return "ok"
+    }
+    if disp == "safearea_mask" || disp == "safearea_clamp" {
+        let parts = arg.split(" ")
+        if parts.len() >= 2u64 {
+            let mon = parts[0u64].trim()
+            let v = parts[1u64].trim() == "on" || parts[1u64].trim() == "true" || parts[1u64].trim() == "1"
+            if disp == "safearea_mask" { c.safe_areas.set_mask_black(mon, v) }
+            else { c.safe_areas.set_clamp_cursor(mon, v) }
+            c.bg_dirty = true; c.damage_dirty = true
+        }
+        return "ok"
+    }
+    if disp == "safearea_clear" {
+        c.safe_areas.clear_monitor(arg.trim())
+        c.recompute_layers()
+        c.apply_layout_to_clients(mut srv)
+        return "ok"
+    }
+    if disp == "ai_mcp" {
+        let a = arg.trim()
+        let enable = a == "on" || a == "true" || a == "1" || (a == "toggle" && !c.config.ai_mcp_enabled)
+        c.config.ai_mcp_enabled = enable
+        if !enable { c.takeover.stop() } else { c.takeover.resume() }
         return "ok"
     }
     if disp == "takeover_pause" {
@@ -2372,7 +2499,7 @@ priv fn Compositor.handle_ai_action(
     mut srv: osmund_wm.wl_server.WlServer,
     mut ipc: osmund_wm.hypr_ipc.IpcServer,
     raw: str,
-) -> str needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Fs } {
+) -> str needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Fs, std.sys.Env } {
     let sp = raw.find(" ") ?? raw.len()
     let verb = if sp < raw.len() { raw[0u64..sp].trim() } else { raw.trim() }
     let arg = if sp < raw.len() { raw[sp + 1u64..raw.len()].trim() } else { "" }

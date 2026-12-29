@@ -625,35 +625,24 @@ int32_t osw_sys_evdev_read(int32_t fd, uint16_t *type_out, uint16_t *code_out, i
     return 1;
 }
 
-/* Sub-ms local AF_UNIX IPC query used by native `osmund-wm mcp` subcommand. */
-int64_t osw_sys_ipc_query(const uint8_t *endpoint, size_t ep_len,
-                          const uint8_t *cmd, size_t cmd_len,
-                          uint8_t *out_buf, size_t out_cap) {
-    if (!endpoint || ep_len == 0 || !cmd || cmd_len == 0 || !out_buf || out_cap == 0) return -1;
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    if (ep_len >= sizeof(addr.sun_path)) return -1;
-    addr.sun_family = AF_UNIX;
-    memcpy(addr.sun_path, endpoint, ep_len);
-    addr.sun_path[ep_len] = '\0';
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        close(fd);
-        return -1;
+/* Zero-bloat handoff for `osmund-wm mcp`: execv sibling `osmund-wm-mcp` without linking MCP into the compositor binary! */
+int32_t osw_sys_exec_mcp(void) {
+    char exe[4096];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) {
+        exe[n] = '\0';
+        char *slash = strrchr(exe, '/');
+        if (slash) {
+            size_t dir_len = (size_t)(slash - exe) + 1;
+            const char *sib = "osmund-wm-mcp";
+            if (dir_len + strlen(sib) < sizeof(exe)) {
+                memcpy(exe + dir_len, sib, strlen(sib) + 1);
+                char *const argv[] = { exe, NULL };
+                execv(exe, argv);
+            }
+        }
     }
-    size_t sent = 0;
-    while (sent < cmd_len) {
-        ssize_t n = write(fd, cmd + sent, cmd_len - sent);
-        if (n <= 0) { close(fd); return -1; }
-        sent += (size_t)n;
-    }
-    size_t total = 0;
-    while (total < out_cap) {
-        ssize_t n = read(fd, out_buf + total, out_cap - total);
-        if (n <= 0) break;
-        total += (size_t)n;
-    }
-    close(fd);
-    return (int64_t)total;
+    char *const fallback[] = { "osmund-wm-mcp", NULL };
+    execvp("osmund-wm-mcp", fallback);
+    return 127;
 }

@@ -48,7 +48,7 @@ pub extern service Win32Platform {
     fn ipc_reply_close(client_sock: i64, data: [u8]) = "osw_win_ipc_reply_close"
     fn ipc_close(sock: i64) = "osw_win_ipc_close"
     fn wait_ipc(listen_sock: i64, timeout_ms: u32) = "osw_win_wait_ipc"
-    fn ipc_query(endpoint: [u8], cmd: [u8], mut out_buf: [u8]) -> i64 = "osw_win_ipc_query"
+    fn exec_mcp() -> i32 = "osw_win_exec_mcp"
 }
 
 priv const WS_COUNT: u64 = 16u64
@@ -104,6 +104,7 @@ priv struct WinCompositor {
     dry_run: bool
     running: bool
     takeover: osmund_wm_core.semantic.TakeoverGate
+    safe_areas: osmund_wm_core.safe_area.SafeAreaConfig
     layout_runs: u64
     layout_total_ns: u64
     ipc_commands: u64
@@ -151,6 +152,7 @@ priv fn WinCompositor.new(
         dry_run: dry_run
         running: true
         takeover: osmund_wm_core.semantic.TakeoverGate.new()
+        safe_areas: osmund_wm_core.safe_area.SafeAreaConfig.empty()
         layout_runs: 0u64
         layout_total_ns: 0u64
         ipc_commands: 0u64
@@ -166,11 +168,19 @@ priv fn WinCompositor.ws_idx(c: WinCompositor) -> u64 {
 }
 
 priv fn WinCompositor.primary_work_area(c: WinCompositor) -> osmund_wm_core.layout.Rect {
+    let base = osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1040i32 }
+    let mname = "DISPLAY-1"
     for i in 0..c.monitors.len() {
-        if c.monitors[i].primary { return c.monitors[i].work }
+        if c.monitors[i].primary { base = c.monitors[i].work; mname = c.monitors[i].name.clone(); break }
     }
-    if !c.monitors.is_empty() { return c.monitors[0u64].work }
-    osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1040i32 }
+    if c.monitors.len() > 0u64 && base.w == 1920i32 && !c.monitors[0u64].primary {
+        base = c.monitors[0u64].work
+        mname = c.monitors[0u64].name.clone()
+    }
+    let ins = c.safe_areas.insets_for(mname)
+    if ins.is_zero() { return base }
+    let sr = osmund_wm_core.safe_area.safe_rect_for(base.w, base.h, ins)
+    osmund_wm_core.layout.Rect { x: base.x + sr.x, y: base.y + sr.y, w: sr.w, h: sr.h }
 }
 
 priv fn WinCompositor.refresh_monitors(mut c: WinCompositor) needs { Win32Platform } {
@@ -379,7 +389,7 @@ priv fn parse_dir(arg: str) -> Option<osmund_wm_core.layout.Direction> {
     .None
 }
 
-priv fn WinCompositor.handle_ipc(mut c: WinCompositor, raw_cmd: str) -> str needs { Win32Platform, std.sys.Fs } {
+priv fn WinCompositor.handle_ipc(mut c: WinCompositor, raw_cmd: str) -> str needs { Win32Platform, std.sys.Fs, std.sys.Env } {
     let trimmed = raw_cmd.trim()
     if trimmed.starts_with("[[BATCH]]") {
         let rest = trimmed[9u64..trimmed.len()].trim()
@@ -396,7 +406,7 @@ priv fn WinCompositor.handle_ipc(mut c: WinCompositor, raw_cmd: str) -> str need
     c.handle_single_ipc(trimmed)
 }
 
-priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> str needs { Win32Platform, std.sys.Fs } {
+priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> str needs { Win32Platform, std.sys.Fs, std.sys.Env } {
     c.ipc_commands += 1u64
     let cmd = raw_cmd.trim()
     if cmd.starts_with("/j/") { cmd = cmd[3u64..cmd.len()].trim() }
@@ -505,11 +515,42 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
     if cmd == "takeover" {
         return c.takeover.to_json()
     }
+    if cmd == "safeareas" {
+        return c.safe_areas.to_json()
+    }
+    if cmd == "reload_safe_areas" {
+        c.safe_areas = osmund_wm_core.safe_area.load_safe_areas(c.home_dir)
+        c.recompute_and_apply()
+        return "ok"
+    }
+    if cmd == "ai_diagnostics" {
+        let model = osmund_wm_core.ai_diagnostics.detect_ai_model(c.home_dir)
+        let avg_l = if c.layout_runs > 0u64 { c.layout_total_ns / c.layout_runs } else { 0u64 }
+        let dm = osmund_wm_core.ai_diagnostics.DiagMetrics {
+            ai_mcp_enabled: c.config.ai_mcp_enabled
+            frames_rendered: c.layout_runs, full_frames: c.layout_runs, partial_frames: 0u64
+            layout_avg_ns: avg_l, layout_max_ns: avg_l
+            frame_avg_ns: avg_l, frame_max_ns: avg_l
+            idle_skips: 0u64, output_retries: 0u64, output_lost: 0u64
+            blur_allocated_bytes: 0u64, blur_passes_run: 0u64, blur_passes_skipped: 0u64
+            windows: c.windows.len(), layers: 0u64, monitors: c.monitors.len()
+            active_workspace: c.active_ws
+        }
+        return osmund_wm_core.ai_diagnostics.build_diagnostics_json(
+            model, "windows-win32", c.config.layout_preset_id, c.config.layout_name, dm, c.takeover,
+        )
+    }
     if cmd == "semantic_tree" || cmd == "observe" {
+        if !c.config.ai_mcp_enabled {
+            return "{\"ok\":false,\"active\":false,\"reason\":\"ai_mcp_disabled\",\"hint\":\"Enable via --enable-mcp, misc:ai_mcp_enabled = true, OSMUND_AI_MCP=1, or dispatch ai_mcp on\"}"
+        }
         let tree = c.build_semantic_tree()
         return tree.to_json(c.takeover)
     }
     if cmd.starts_with("semantic_find") {
+        if !c.config.ai_mcp_enabled {
+            return "{\"ok\":false,\"active\":false,\"reason\":\"ai_mcp_disabled\",\"hint\":\"Enable via --enable-mcp, misc:ai_mcp_enabled = true, OSMUND_AI_MCP=1, or dispatch ai_mcp on\"}"
+        }
         let rest = if cmd.len() > 13u64 { cmd[13u64..cmd.len()].trim() } else { "" }
         let parts = rest.split("|")
         let rf = if parts.len() >= 1u64 { parts[0u64].trim() } else { "" }
@@ -524,6 +565,9 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
         )
     }
     if cmd.starts_with("ai/") {
+        if !c.config.ai_mcp_enabled {
+            return "{\"ok\":false,\"active\":false,\"reason\":\"ai_mcp_disabled\",\"hint\":\"Enable via --enable-mcp, misc:ai_mcp_enabled = true, OSMUND_AI_MCP=1, or dispatch ai_mcp on\"}"
+        }
         return c.handle_ai_action(cmd[3u64..cmd.len()].trim())
     }
     if cmd == "reload" {
@@ -571,6 +615,33 @@ priv fn WinCompositor.run_dispatcher(mut c: WinCompositor, disp: str, arg: str) 
         if !c.dry_run {
             if c.find_by_id(c.focused_win) is .Some(mi) { Win32Platform.close_window(c.windows[mi].hwnd) }
         }
+        return "ok"
+    }
+    if disp == "safearea" {
+        let parts = arg.split(" ")
+        if parts.len() >= 5u64 {
+            let mon = parts[0u64].trim()
+            let ins = osmund_wm_core.safe_area.EdgeInsets {
+                top: (std.num.parse_i64(parts[1u64].trim()) ?? 0i64).to_i32()
+                bottom: (std.num.parse_i64(parts[2u64].trim()) ?? 0i64).to_i32()
+                left: (std.num.parse_i64(parts[3u64].trim()) ?? 0i64).to_i32()
+                right: (std.num.parse_i64(parts[4u64].trim()) ?? 0i64).to_i32()
+            }
+            c.safe_areas.set_insets(mon, ins)
+            c.recompute_and_apply()
+        }
+        return "ok"
+    }
+    if disp == "safearea_clear" {
+        c.safe_areas.clear_monitor(arg.trim())
+        c.recompute_and_apply()
+        return "ok"
+    }
+    if disp == "ai_mcp" {
+        let a = arg.trim()
+        let enable = a == "on" || a == "true" || a == "1" || (a == "toggle" && !c.config.ai_mcp_enabled)
+        c.config.ai_mcp_enabled = enable
+        if !enable { c.takeover.stop() } else { c.takeover.resume() }
         return "ok"
     }
     if disp == "takeover_pause" {
@@ -1015,60 +1086,15 @@ priv fn run_damage_bench(iters: u64) needs { std.sys.Stdio } fails { std.sys.IoE
     std.sys.Stdio.write_out("{\"bench\":\"simd_damage_blit\",\"platform\":\"windows\",\"iters\":$iters,\"line_946x24_p50_ns\":${ls[iters / 2u64]},\"line_946x24_p99_ns\":${ls[(iters * 99u64) / 100u64]},\"tile_946x1060_p50_ns\":${ts[iters / 2u64]},\"tile_946x1060_p99_ns\":${ts[(iters * 99u64) / 100u64]}}\n")?
 }
 
-priv fn win_query_ipc(endpoint: str, cmd: str) -> str needs { Win32Platform } {
-    if endpoint.is_empty() { return "{\"error\":\"OSMUND_WM_IPC not set\"}" }
-    let ep_b: [u8] = endpoint
-    let cmd_b: [u8] = cmd
-    let out_buf: Vec<u8> = Vec.filled(65536u64, 0u8)
-    let n = Win32Platform.ipc_query(ep_b, cmd_b, mut out_buf)
-    if n < 0i64 { return "{\"error\":\"failed to reach osmund-wm-win IPC endpoint\"}" }
-    let slice = out_buf[0u64..n.to_u64()]
-    try { std.text.from_utf8_slice(slice)? } catch { _ => "" }
-}
-
-priv fn run_win_mcp_stdio() -> u8 needs { std.sys.Stdio, std.sys.Env, Win32Platform } {
-    let endpoint = osmund_wm_core.mcp_catalog.resolve_ipc_endpoint()
-    let session_opt: Option<mcp.Session> = try {
-        let cat = osmund_wm_core.mcp_catalog.build_catalog()?
-        let cfg = mcp.Session.Config.new("osmund-ui", "1.0.0")
-        .Some(mcp.Session.new(move cfg, move cat)?)
-    } catch { _ => .None }
-    let .Some(session) = session_opt else { return 1u8 }
-    let runner = mcp.stdio.Runner.new()
-    loop () {
-        let ev_opt: Option<mcp.Event> = try { runner.next(mut session)? } catch { _ => { break } }
-        let .Some(ev) = ev_opt else { break }
-        match ev {
-            .CallTool { call } => {
-                let cid = call.id
-                let (ok, cmd_or_err) = osmund_wm_core.mcp_catalog.tool_call_to_ipc(call)
-                let res = if ok { mcp.Tool.Result.text(win_query_ipc(endpoint, cmd_or_err)) } else { mcp.Tool.Result.error(cmd_or_err) }
-                let _ = session.reply_tool(cid, move res)
-            }
-            .ReadResource { request } => {
-                let uri = request.uri
-                let body = if osmund_wm_core.mcp_catalog.resource_uri_to_ipc(uri) is .Some(icmd) {
-                    win_query_ipc(endpoint, icmd)
-                } else { "{\"error\":\"unknown resource\"}" }
-                let contents: Vec<mcp.Resource.Contents> = [.Text { uri: uri, mime_type: .Some("application/json"), text: body }]
-                let _ = session.reply_resource_contents(request.id, move contents)
-            }
-            _ => {}
-        }
-        try { let _ = runner.flush(mut session)? } catch { _ => { break } }
-    }
-    0u8
-}
-
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let start_ns = std.perf.now_ns()
     let args = std.os.args()
     if args.len() >= 1u64 && (args[0u64] == "mcp" || args[0u64] == "--mcp") {
-        let rc: u8 = 0u8
+        let rc: i32 = 0i32
         provide { Win32Platform } {
-            rc = run_win_mcp_stdio()
+            rc = Win32Platform.exec_mcp()
         }
-        return rc
+        return rc.to_u8()
     }
 
     let theme = osmund_wm_core.theme.ThemeKind.AdmiraltyDark
@@ -1076,6 +1102,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let port: u16 = 0u16
     let dry_run = false
     let oneshot = false
+    let enable_mcp = false
     let bench_layout: u64 = 0u64
     let bench_simd: u64 = 0u64
     let bench_damage: u64 = 0u64
@@ -1096,6 +1123,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
             dry_run = true
         } else if a == "--oneshot" {
             oneshot = true
+        } else if a == "--enable-mcp" {
+            enable_mcp = true
         } else if a == "--bench-layout" && i + 1u64 < args.len() {
             i += 1u64
             bench_layout = std.num.parse_u64(args[i]) ?? 10000u64
@@ -1123,6 +1152,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let hcfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(theme)
     if !cfg_path.is_empty() {
         osmund_wm_core.hypr_config.load_hyprland_config(mut hcfg, cfg_path, home)
+    }
+    if enable_mcp || (std.sys.Env.var("OSMUND_AI_MCP") ?? "") == "1" {
+        hcfg.ai_mcp_enabled = true
     }
 
     provide { Win32Platform } {
@@ -1221,7 +1253,7 @@ priv fn WinCompositor.build_semantic_tree(c: WinCompositor) -> osmund_wm_core.se
     tree
 }
 
-priv fn WinCompositor.handle_ai_action(mut c: WinCompositor, raw: str) -> str needs { Win32Platform, std.sys.Fs } {
+priv fn WinCompositor.handle_ai_action(mut c: WinCompositor, raw: str) -> str needs { Win32Platform, std.sys.Fs, std.sys.Env } {
     let sp = raw.find(" ") ?? raw.len()
     let verb = if sp < raw.len() { raw[0u64..sp].trim() } else { raw.trim() }
     let arg = if sp < raw.len() { raw[sp + 1u64..raw.len()].trim() } else { "" }
@@ -1311,7 +1343,8 @@ priv fn WinCompositor.handle_ai_action(mut c: WinCompositor, raw: str) -> str ne
 test "WinCompositor executes shared Dwindle/Master tiling, Hyprland batch IPC, and theme toggling" {
     let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
     provide { std.sys.MemFs } {
-        provide { Win32Platform } {
+        provide { std.sys.SystemEnv } {
+            provide { Win32Platform } {
             let comp = WinCompositor.new(move cfg, "", "", true)
             comp.refresh_monitors()
             assert comp.monitors.len() >= 1u64
@@ -1327,6 +1360,10 @@ test "WinCompositor executes shared Dwindle/Master tiling, Hyprland batch IPC, a
             assert comp.config.layout_preset_id == "macos" && comp.config.titlebar_buttons_side == "left" && comp.config.palette.rounding == 12i32
             let lp = comp.handle_ipc("j/layoutpreset")
             assert lp.contains("\"id\":\"macos\"") && lp.contains("\"wm_mode\":\"freedom\"")
+            // Strictly opt-in: off by default until turned on!
+            let off_resp = comp.handle_ipc("j/semantic_tree")
+            assert off_resp.contains("ai_mcp_disabled")
+            let _ = comp.handle_ipc("dispatch ai_mcp on")
             let sem = comp.handle_ipc("j/semantic_tree")
             assert sem.contains("\"schema_version\":\"1.0.0\"") && sem.contains("\"server\":\"osmund-ui\"") && sem.contains("\"role\":\"panel\"")
             let stp = comp.handle_ipc("ai/stop")
@@ -1336,6 +1373,11 @@ test "WinCompositor executes shared Dwindle/Master tiling, Hyprland batch IPC, a
             let _ = comp.handle_ipc("ai/set_prop |takeover_resume|1")
             let ok_l = comp.handle_ipc("ai/set_layout omarchy")
             assert ok_l.contains("\"ok\":true") && comp.config.layout_preset_id == "omarchy"
+            let diag = comp.handle_ipc("j/ai_diagnostics")
+            assert diag.contains("\"schema_version\":\"1.0.0\"")
+            let _ = comp.handle_ipc("dispatch ai_mcp off")
+            assert comp.handle_ipc("j/semantic_tree").contains("ai_mcp_disabled")
+            }
         }
     }
 }

@@ -52,7 +52,7 @@ pub extern service PosixScm {
     fn drm_close(handle: i32) = "osw_sys_drm_close"
     fn evdev_open_all(mut fds_out: [i32]) -> u64 = "osw_sys_evdev_open_all"
     fn evdev_read(fd: i32, mut ev_type: u16, mut ev_code: u16, mut ev_val: i32) -> i32 = "osw_sys_evdev_read"
-    fn ipc_query(endpoint: [u8], cmd: [u8], mut out_buf: [u8]) -> i64 = "osw_sys_ipc_query"
+    fn exec_mcp() -> i32 = "osw_sys_exec_mcp"
 }
 
 /// Set `O_NONBLOCK` on a raw POSIX descriptor using Blood's safe `std.os.Libc`.

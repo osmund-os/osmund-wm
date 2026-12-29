@@ -79,7 +79,8 @@ jobs:
           assert d["blur_microbench"]["post_free_bytes"] == 0, d["blur_microbench"]
           assert d["clients_fb_5_parity_mcp"]["ipc_verified"]["batch_all_ok"] is True
           mcp_v = d["clients_fb_5_parity_mcp"]["mcp_verified"]
-          assert mcp_v["rc"] == 0 and mcp_v["tool_count"] == 34 and mcp_v["resource_count"] == 9, mcp_v
+          assert mcp_v["rc"] == 0 and mcp_v["tool_count"] == 37 and mcp_v["resource_count"] == 11, mcp_v
+          assert mcp_v["default_off_ok"] is True and mcp_v["turned_off_ok"] is True and mcp_v["ai_diagnostics_ok"] is True, mcp_v
           assert mcp_v["server"] == "osmund-ui" and mcp_v["schema_version"] == "1.0.0" and mcp_v["has_hierarchical_root"], mcp_v
           assert mcp_v["has_all_1to1_tools"] is True and mcp_v["observe_sub_ms"] is True, mcp_v
           assert mcp_v["find_ok"] and mcp_v["click_ok"] and mcp_v["type_ok"] and mcp_v["scroll_ok"] and mcp_v["ui_stop_ok"] and mcp_v["batch_ok"], mcp_v
@@ -142,7 +143,7 @@ jobs:
         shell: pwsh
         run: |
           python bench/run_windows_benchmark.py
-          python -c "import json; d = json.load(open('build/windows-benchmark-results.json')); assert d['idle_cpu']['idle_cpu_pct'] < 2.0, d['idle_cpu']; assert d['live_dry_run_and_mcp']['batch_all_ok']; assert d['live_dry_run_and_mcp']['monitors_count'] >= 1; m = d['live_dry_run_and_mcp']['mcp']; assert m['rc'] == 0 and m['tool_count'] == 34 and m['resource_count'] == 9 and m['monitors_ok'] and m['batch_ok'], m; print('ALL WINDOWS CI E2E & PERF GATES PASSED')"
+          python -c "import json; d = json.load(open('build/windows-benchmark-results.json')); assert d['idle_cpu']['idle_cpu_pct'] < 2.0, d['idle_cpu']; assert d['live_dry_run_and_mcp']['batch_all_ok']; assert d['live_dry_run_and_mcp']['monitors_count'] >= 1; m = d['live_dry_run_and_mcp']['mcp']; assert m['rc'] == 0 and m['default_off_ok'] and m['tool_count'] == 37 and m['resource_count'] == 11 and m['monitors_ok'] and m['batch_ok'] and m['ai_diagnostics_ok'], m; print('ALL WINDOWS CI E2E & PERF GATES PASSED')"
 
       - name: Upload Windows benchmark JSON
         uses: actions/upload-artifact@v4
