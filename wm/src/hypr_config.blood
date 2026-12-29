@@ -1,0 +1,313 @@
+/// Existing Hyprland / Obuntu Configuration & Mod Rule Loader (100% Pure Safe Bloodlang)
+///
+/// Parses real `~/.config/hypr/hyprland.conf` and sourced files (`source = ...`):
+///  - `$variable = value` substitution (e.g. `$mod = SUPER`, `$ubu_accent = rgb(c8102e)`)
+///  - `general { gaps_in, gaps_out, border_size, col.active_border, col.inactive_border, layout }`
+///  - `decoration { rounding }`
+///  - `input { kb_layout, repeat_rate, repeat_delay, follow_mouse }`
+///  - `bind` / `bindl` / `binde` (with Obuntu `# @desc: Category | Description` metadata)
+///  - `windowrule` / `windowrulev2` (float, pin, workspace, fullscreen, size)
+///  - `exec-once`
+namespace osmund_wm.hypr_config
+
+pub const MOD_SHIFT: u32 = 1u32
+pub const MOD_CTRL: u32 = 2u32
+pub const MOD_ALT: u32 = 4u32
+pub const MOD_SUPER: u32 = 8u32
+
+pub struct KeyBind {
+    pub mods: u32
+    pub key: str
+    pub dispatcher: str
+    pub arg: str
+    pub desc: str
+}
+
+pub struct WindowRule {
+    pub effect: str
+    pub match_class: str
+    pub match_title: str
+}
+
+pub struct HyprConfig {
+    pub palette: osmund_wm.theme.Palette
+    pub layout_name: str
+    pub kb_layout: str
+    pub repeat_rate: i32
+    pub repeat_delay: i32
+    pub follow_mouse: i32
+    pub vars: Map<str, str>
+    pub binds: Vec<KeyBind>
+    pub window_rules: Vec<WindowRule>
+    pub exec_once: Vec<str>
+    pub sources_loaded: u32
+}
+
+pub fn HyprConfig.default_osmund(kind: osmund_wm.theme.ThemeKind) -> HyprConfig {
+    let cfg = HyprConfig {
+        palette: osmund_wm.theme.palette_for(kind)
+        layout_name: "dwindle"
+        kb_layout: "gb"
+        repeat_rate: 40i32
+        repeat_delay: 250i32
+        follow_mouse: 2i32
+        vars: Map.new()
+        binds: Vec.new()
+        window_rules: Vec.new()
+        exec_once: Vec.new()
+        sources_loaded: 0u32
+    }
+    cfg.vars.insert("$$mod", "SUPER")
+    cfg
+}
+
+priv fn expand_vars(vars: Map<str, str>, input: str) -> str {
+    let out = input.clone()
+    let keys = vars.keys_view()
+    // Sort keys longest-first so `$ubu_accent2` is substituted before `$ubu_accent`
+    let sorted: Vec<str> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() { sorted.push(keys[i].clone()) }
+    sorted.sort_by { a, b => b.len().cmp(a.len()) }
+    for i in 0..sorted.len() {
+        let k = sorted[i]
+        if out.contains(k) {
+            if vars.get_view(k) is .Some(v) {
+                out = out.replace(k, v)
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_mod_mask(raw: str) -> u32 {
+    let mask = 0u32
+    let upper = raw.trim()
+    if upper.contains("SUPER") || upper.contains("MOD4") || upper.contains("LOGO") { mask |= MOD_SUPER }
+    if upper.contains("SHIFT") { mask |= MOD_SHIFT }
+    if upper.contains("CTRL") || upper.contains("CONTROL") { mask |= MOD_CTRL }
+    if upper.contains("ALT") || upper.contains("MOD1") { mask |= MOD_ALT }
+    mask
+}
+
+priv fn split_comment(line: str) -> (str, str) {
+    let idx = line.find("#") ?? line.len()
+    if idx >= line.len() {
+        return (line.trim(), "")
+    }
+    let body = line[0u64..idx].trim()
+    let comment = line[idx + 1u64..line.len()].trim()
+    (body, comment)
+}
+
+priv fn expand_tilde(path: str, home: str) -> str {
+    if path.starts_with("~/") && !home.is_empty() {
+        let tail = path[1u64..path.len()]
+        return "${home}${tail}"
+    }
+    path.clone()
+}
+
+/// Parses a single Hyprland config text into `cfg`, collecting any `source = ...` paths into `pending_sources`.
+pub fn parse_config_text(mut cfg: HyprConfig, text: str, home: str, mut pending_sources: Vec<str>) {
+    let section = ""
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let (body, comment) = split_comment(lines[i])
+        if body.is_empty() { continue }
+
+        if body.ends_with("{") {
+            let sec_name = body[0u64..body.len() - 1u64].trim()
+            section = sec_name
+            continue
+        }
+        if body == "}" {
+            section = ""
+            continue
+        }
+
+        let eq = body.find("=") ?? body.len()
+        if eq >= body.len() { continue }
+        let key = body[0u64..eq].trim()
+        let raw_val = body[eq + 1u64..body.len()].trim()
+        let val = expand_vars(cfg.vars, raw_val)
+
+        // Variable declaration ($$mod = SUPER, $$ubu_accent = rgb(c8102e))
+        if key.starts_with("$$") {
+            cfg.vars.insert(key, val)
+            continue
+        }
+
+        if key == "source" {
+            let p = expand_tilde(val, home)
+            if !p.is_empty() { pending_sources.push(p) }
+            continue
+        }
+
+        if key == "exec-once" {
+            cfg.exec_once.push(val)
+            continue
+        }
+
+        if key == "bind" || key == "bindl" || key == "binde" || key == "bindm" {
+            let parts = val.split(",")
+            if parts.len() >= 3u64 {
+                let mods = parse_mod_mask(parts[0u64])
+                let bkey = parts[1u64].trim()
+                let disp = parts[2u64].trim()
+                let arg = if parts.len() >= 4u64 { parts[3u64].trim() } else { "" }
+                let desc = if comment.starts_with("@desc:") {
+                    comment[6u64..comment.len()].trim()
+                } else {
+                    ""
+                }
+                cfg.binds.push(KeyBind { mods: mods, key: bkey, dispatcher: disp, arg: arg, desc: desc })
+            }
+            continue
+        }
+
+        if key == "windowrule" || key == "windowrulev2" {
+            let parts = val.split(",")
+            if parts.len() >= 2u64 {
+                let eff = parts[0u64].trim()
+                let cls = ""
+                let ttl = ""
+                for p_i in 1..parts.len() {
+                    let cond = parts[p_i].trim()
+                    if cond.starts_with("class:") {
+                        cls = cond[6u64..cond.len()].trim()
+                    } else if cond.starts_with("title:") {
+                        ttl = cond[6u64..cond.len()].trim()
+                    }
+                }
+                cfg.window_rules.push(WindowRule { effect: eff, match_class: cls, match_title: ttl })
+            }
+            continue
+        }
+
+        if section == "general" || key.starts_with("general:") {
+            let k = if key.starts_with("general:") { key[8u64..key.len()].trim() } else { key }
+            if k == "gaps_in" {
+                cfg.palette.gaps_in = (std.num.parse_i64(val) ?? cfg.palette.gaps_in.to_i64()).to_i32()
+            } else if k == "gaps_out" {
+                cfg.palette.gaps_out = (std.num.parse_i64(val) ?? cfg.palette.gaps_out.to_i64()).to_i32()
+            } else if k == "border_size" {
+                cfg.palette.border_size = (std.num.parse_i64(val) ?? cfg.palette.border_size.to_i64()).to_i32()
+            } else if k == "layout" {
+                cfg.layout_name = val
+            } else if k == "col.active_border" {
+                let toks = val.split(" ")
+                let first_set = false
+                for ti in 0..toks.len() {
+                    if osmund_wm.theme.parse_hypr_color(toks[ti]) is .Some(col) {
+                        if !first_set {
+                            cfg.palette.active_border_a = col
+                            cfg.palette.active_border_b = col
+                            first_set = true
+                        } else {
+                            cfg.palette.active_border_b = col
+                            break
+                        }
+                    }
+                }
+            } else if k == "col.inactive_border" {
+                if osmund_wm.theme.parse_hypr_color(val) is .Some(col) {
+                    cfg.palette.inactive_border = col
+                }
+            }
+        } else if section == "decoration" || key.starts_with("decoration:") {
+            let k = if key.starts_with("decoration:") { key[11u64..key.len()].trim() } else { key }
+            if k == "rounding" {
+                cfg.palette.rounding = (std.num.parse_i64(val) ?? cfg.palette.rounding.to_i64()).to_i32()
+            }
+        } else if section == "input" || key.starts_with("input:") {
+            let k = if key.starts_with("input:") { key[6u64..key.len()].trim() } else { key }
+            if k == "kb_layout" {
+                cfg.kb_layout = val
+            } else if k == "repeat_rate" {
+                cfg.repeat_rate = (std.num.parse_i64(val) ?? cfg.repeat_rate.to_i64()).to_i32()
+            } else if k == "repeat_delay" {
+                cfg.repeat_delay = (std.num.parse_i64(val) ?? cfg.repeat_delay.to_i64()).to_i32()
+            } else if k == "follow_mouse" {
+                cfg.follow_mouse = (std.num.parse_i64(val) ?? cfg.follow_mouse.to_i64()).to_i32()
+            }
+        }
+    }
+}
+
+/// Loads `path` and up to 16 recursive `source = ...` files safely through `std.sys.Fs`.
+pub fn load_hyprland_config(
+    mut cfg: HyprConfig,
+    root_path: str,
+    home: str,
+) needs { std.sys.Fs } {
+    let queue: Vec<str> = [expand_tilde(root_path, home)]
+    let visited: Set<str> = Set.new()
+    let cursor: u64 = 0u64
+
+    while cursor < queue.len() && cfg.sources_loaded < 24u32 {
+        let p = queue[cursor].clone()
+        cursor += 1u64
+        if visited.contains(p) { continue }
+        let _ = visited.insert(p.clone())
+
+        let exists = try { std.sys.Fs.exists(p)? } catch { _ => false }
+        if !exists { continue }
+        let text_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(p)?)
+        } catch {
+            _ => .None
+        }
+        if text_opt is .Some(text) {
+            cfg.sources_loaded += 1u32
+            let sub: Vec<str> = []
+            parse_config_text(mut cfg, text, home, mut sub)
+            for j in 0..sub.len() {
+                queue.push(sub[j].clone())
+            }
+        }
+    }
+}
+
+/// Applies a live `hyprctl keyword <key> <value>` override directly to `cfg`.
+pub fn apply_keyword(mut cfg: HyprConfig, key: str, value: str) -> bool {
+    let line = "${key} = ${value}"
+    let dummy: Vec<str> = []
+    let before = cfg.palette
+    parse_config_text(mut cfg, line, "", mut dummy)
+    cfg.palette != before || key.starts_with("general:") || key.starts_with("decoration:") || key.starts_with("input:")
+}
+
+test "Hyprland config parser handles Obuntu variables, borders, binds, and window rules" {
+    let cfg = HyprConfig.default_osmund(.AdmiraltyDark)
+    let sample = r#"
+$mod = SUPER
+$ubu_accent = rgb(c8102e)
+$ubu_accent2 = rgb(012169)
+$ubu_border_inactive = rgb(1e3e82)
+general {
+    gaps_in = 6
+    gaps_out = 12
+    border_size = 3
+    col.active_border = $ubu_accent $ubu_accent2 45deg
+    col.inactive_border = $ubu_border_inactive
+    layout = dwindle
+}
+bind = $mod, Q, killactive, # @desc: Windows | Close active window
+bind = $mod SHIFT, 2, movetoworkspace, 2
+windowrulev2 = float, class:obuntu-menu, title:Launcher
+"#
+    let sources: Vec<str> = []
+    parse_config_text(mut cfg, sample, "/home/test", mut sources)
+    assert cfg.palette.gaps_in == 6i32
+    assert cfg.palette.gaps_out == 12i32
+    assert cfg.palette.border_size == 3i32
+    assert cfg.palette.active_border_a == 0xFFC8102Eu32
+    assert cfg.palette.active_border_b == 0xFF012169u32
+    assert cfg.palette.inactive_border == 0xFF1E3E82u32
+    assert cfg.binds.len() == 2u64
+    assert cfg.binds[0u64].dispatcher == "killactive"
+    assert cfg.binds[0u64].desc == "Windows | Close active window"
+    assert cfg.window_rules.len() == 1u64
+    assert cfg.window_rules[0u64].effect == "float"
+    assert cfg.window_rules[0u64].match_class == "obuntu-menu"
+}

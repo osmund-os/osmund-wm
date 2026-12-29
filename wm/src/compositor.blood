@@ -1,0 +1,588 @@
+/// OSmund Wayland Compositor — Core State Machine, AVX2 SIMD Compositor & Hyprland Dispatcher
+///
+/// 100% Pure Safe Bloodlang — ZERO `std.Unsafe`:
+///  - AVX2 256-bit SIMD (`std.simd.u32x8`) background clear & client SHM surface blitting
+///  - Direct zero-copy reads from Blood's linear `std.ReadMap.view_of()`
+///  - Hyprland-compatible workspaces (1..10), dispatchers, live config/theme reload, and mods
+namespace osmund_wm.compositor
+
+pub struct FrameTelemetry {
+    pub layout_runs: u64
+    pub layout_total_ns: u64
+    pub layout_max_ns: u64
+    pub frames_rendered: u64
+    pub frame_total_ns: u64
+    pub frame_max_ns: u64
+    pub commits_handled: u64
+    pub ipc_commands: u64
+    pub peak_windows: u32
+}
+
+pub fn FrameTelemetry.new() -> FrameTelemetry {
+    FrameTelemetry {
+        layout_runs: 0u64
+        layout_total_ns: 0u64
+        layout_max_ns: 0u64
+        frames_rendered: 0u64
+        frame_total_ns: 0u64
+        frame_max_ns: 0u64
+        commits_handled: 0u64
+        ipc_commands: 0u64
+        peak_windows: 0u32
+    }
+}
+
+pub struct WindowMeta {
+    pub win_id: u32
+    pub workspace: u32
+    pub title: str
+    pub app_id: str
+    pub floating: bool
+    pub fullscreen: bool
+}
+
+pub struct Compositor {
+    pub width: i32
+    pub height: i32
+    pub active_workspace: u32
+    pub config: osmund_wm.hypr_config.HyprConfig
+    pub config_path: str
+    pub home_dir: str
+    pub mods: osmund_wm.mods.ModEngine
+    pub tree: osmund_wm.layout.DwindleTree
+    pub tiled: Vec<osmund_wm.layout.TiledRect>
+    pub windows: Vec<WindowMeta>
+    pub focused_win: u32
+    pub focused_handle: osmund_wm.layout.NodeHandle
+    pub layout_dirty: bool
+    pub damage_dirty: bool
+    pub running: bool
+    pub render_fb: bool
+    pub fb: Vec<u32>
+    pub telemetry: FrameTelemetry
+}
+
+pub fn Compositor.new(
+    width: i32,
+    height: i32,
+    move config: osmund_wm.hypr_config.HyprConfig,
+    config_path: str,
+    home_dir: str,
+    render_fb: bool,
+) -> Compositor {
+    let pixel_count = if render_fb { width.to_u64() * height.to_u64() } else { 0u64 }
+    let bg = config.palette.bg
+    let fb = if render_fb { Vec.filled(pixel_count, bg) } else { Vec.new() }
+    Compositor {
+        width: width
+        height: height
+        active_workspace: 1u32
+        config: move config
+        config_path: config_path.clone()
+        home_dir: home_dir.clone()
+        mods: osmund_wm.mods.ModEngine.new()
+        tree: osmund_wm.layout.DwindleTree.new()
+        tiled: Vec.with_capacity(64u64)
+        windows: Vec.with_capacity(32u64)
+        focused_win: 0u32
+        focused_handle: osmund_wm.layout.NodeHandle { index: osmund_wm.layout.INVALID_SLOT, gen: 0u32 }
+        layout_dirty: true
+        damage_dirty: true
+        running: true
+        render_fb: render_fb
+        fb: fb
+        telemetry: FrameTelemetry.new()
+    }
+}
+
+pub fn Compositor.viewport(c: Compositor) -> osmund_wm.layout.Rect {
+    osmund_wm.layout.Rect { x: 0i32, y: 0i32, w: c.width, h: c.height }
+}
+
+priv fn Compositor.find_window_meta(c: Compositor, win_id: u32) -> Option<u64> {
+    for i in 0..c.windows.len() {
+        if c.windows[i].win_id == win_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Compositor.recompute_layout(mut c: Compositor) {
+    let t0 = std.perf.now_ns()
+    let vp = c.viewport()
+    let (g_in, g_out) = c.mods.effective_gaps(
+        c.config.palette.gaps_in,
+        c.config.palette.gaps_out,
+        c.tree.window_count,
+    )
+    c.tree.recompute(vp, g_in, g_out, c.config.palette.border_size, mut c.tiled)
+    let dt = std.perf.now_ns() - t0
+    c.telemetry.layout_runs += 1u64
+    c.telemetry.layout_total_ns += dt
+    if dt > c.telemetry.layout_max_ns { c.telemetry.layout_max_ns = dt }
+    c.layout_dirty = false
+    c.damage_dirty = true
+}
+
+pub fn Compositor.apply_layout_to_clients(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+) needs { osmund_wm.os_unix.PosixScm } {
+    c.recompute_layout()
+    for i in 0..c.tiled.len() {
+        let r = c.tiled[i]
+        let active = r.win_id == c.focused_win
+        srv.configure_toplevel(r.win_id, r.client.w, r.client.h, active)
+    }
+    srv.set_keyboard_focus(c.focused_win)
+}
+
+pub fn Compositor.handle_wl_action(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+    mut ipc: osmund_wm.hypr_ipc.IpcServer,
+    act: osmund_wm.wl_server.WlAction,
+) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    match act {
+        .ToplevelNew { win_id, title, app_id } => {
+            let placement = c.mods.on_window_open(c.config.window_rules, app_id, title)
+            let is_float = placement == .Floating
+            let is_fs = placement == .Fullscreen
+            let ws = match placement {
+                .Workspace { id } => id
+                _ => c.active_workspace
+            }
+            c.windows.push(WindowMeta {
+                win_id: win_id
+                workspace: ws
+                title: title.clone()
+                app_id: app_id.clone()
+                floating: is_float
+                fullscreen: is_fs
+            })
+            let vp = c.viewport()
+            let anchor = if c.tree.is_handle_valid(c.focused_handle) { c.focused_win } else { 0u32 }
+            let h = c.tree.insert_window(win_id, anchor, vp)
+            c.focused_win = win_id
+            c.focused_handle = h
+            c.mods.on_focus(win_id)
+            if c.tree.window_count > c.telemetry.peak_windows {
+                c.telemetry.peak_windows = c.tree.window_count
+            }
+            c.apply_layout_to_clients(mut srv)
+            ipc.broadcast_event("openwindow>>$win_id,$ws,$app_id,$title")
+            ipc.broadcast_event("activewindow>>$app_id,$title")
+        }
+        .ToplevelCommit { .. } => {
+            c.telemetry.commits_handled += 1u64
+            c.damage_dirty = true
+        }
+        .ToplevelDestroy { win_id } => {
+            let _ = c.tree.remove_window(win_id)
+            c.mods.on_close(win_id)
+            if c.find_window_meta(win_id) is .Some(wi) {
+                let _ = try { let _ = c.windows.remove(wi)?; true } catch { _ => false }
+            }
+            if c.focused_win == win_id { c.focused_win = 0u32 }
+            c.recompute_layout()
+            if c.focused_win == 0u32 && c.tiled.len() > 0u64 {
+                let last = c.tiled[c.tiled.len() - 1u64]
+                c.focused_win = last.win_id
+                c.focused_handle = osmund_wm.layout.NodeHandle { index: last.node_idx, gen: last.node_gen }
+            }
+            c.apply_layout_to_clients(mut srv)
+            ipc.broadcast_event("closewindow>>$win_id")
+        }
+        .ToplevelTitle { win_id, title } => {
+            if c.find_window_meta(win_id) is .Some(wi) {
+                c.windows[wi].title = title.clone()
+            }
+        }
+        .ToplevelAppId { win_id, app_id } => {
+            if c.find_window_meta(win_id) is .Some(wi) {
+                c.windows[wi].app_id = app_id.clone()
+            }
+        }
+        .LayerSurfaceMap { .. } => {
+            c.damage_dirty = true
+        }
+    }
+}
+
+/// AVX2 256-bit SIMD framebuffer clear (8 pixels per store!).
+@inline
+pub fn simd_fill_u32(mut fb: [u32], color: u32) {
+    let n = fb.len()
+    let vec8 = std.simd.u32x8.splat(color)
+    let i: u64 = 0u64
+    let simd_end = n & 0xFFFF_FFFF_FFFF_FFF8u64
+    while i < simd_end {
+        std.simd.u32x8.store_slice(vec8, mut fb, i)
+        i += 8u64
+    }
+    while i < n {
+        fb[i] = color
+        i += 1u64
+    }
+}
+
+/// AVX2 256-bit SIMD blit directly from a Wayland client's safe linear `std.ReadMap`
+/// into Blood's ARGB8888 framebuffer (8 pixels per AVX2 load+store, ZERO `std.Unsafe`!).
+pub fn simd_blit_readmap(
+    src_bytes: [u8],
+    src_off: u64,
+    src_w: i32,
+    src_h: i32,
+    src_stride: u64,
+    mut fb: [u32],
+    fb_w: i32,
+    fb_h: i32,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+) {
+    let copy_w = std.num.min(src_w, dst_w)
+    let copy_h = std.num.min(src_h, dst_h)
+    if dst_x < 0i32 || dst_y < 0i32 || copy_w <= 0i32 || copy_h <= 0i32 { return }
+    let cw = std.num.min(copy_w, fb_w - dst_x)
+    let ch = std.num.min(copy_h, fb_h - dst_y)
+    if cw <= 0i32 || ch <= 0i32 { return }
+
+    let cw_u = cw.to_u64()
+    let fb_w_u = fb_w.to_u64()
+    let dst_x_u = dst_x.to_u64()
+    let simd_w = cw_u & 0xFFFF_FFFF_FFFF_FFF8u64
+
+    for row in 0..ch.to_u64() {
+        let srow = src_off + row * src_stride
+        if srow + cw_u * 4u64 > src_bytes.len() { break }
+        let drow = (dst_y.to_u64() + row) * fb_w_u + dst_x_u
+        if drow + cw_u > fb.len() { break }
+
+        let col: u64 = 0u64
+        while col < simd_w {
+            let v = std.simd.u32x8.load(src_bytes, srow + col * 4u64)
+            std.simd.u32x8.store_slice(v, mut fb, drow + col)
+            col += 8u64
+        }
+        while col < cw_u {
+            fb[drow + col] = std.bytes.load_u32_le(src_bytes, srow + col * 4u64)
+            col += 1u64
+        }
+    }
+}
+
+priv fn draw_window_border(
+    mut fb: [u32],
+    fb_w: i32,
+    fb_h: i32,
+    frame: osmund_wm.layout.Rect,
+    border: i32,
+    active: bool,
+    pal: osmund_wm.theme.Palette,
+) {
+    if border <= 0i32 { return }
+    let x0 = std.num.max(frame.x, 0i32)
+    let y0 = std.num.max(frame.y, 0i32)
+    let x1 = std.num.min(frame.x + frame.w, fb_w)
+    let y1 = std.num.min(frame.y + frame.h, fb_h)
+    if x1 <= x0 || y1 <= y0 { return }
+
+    let w_u = fb_w.to_u64()
+    let top_end = std.num.min(frame.y + border, y1)
+    let bot_start = std.num.max(frame.y + frame.h - border, y0)
+    let left_end = std.num.min(frame.x + border, x1)
+    let right_start = std.num.max(frame.x + frame.w - border, x0)
+
+    for y_i in y0.to_u64()..top_end.to_u64() {
+        let ly = y_i.to_i32() - frame.y
+        let row_off = y_i * w_u
+        for x_i in x0.to_u64()..x1.to_u64() {
+            fb[row_off + x_i] = if active {
+                osmund_wm.theme.border_color_45deg(pal, x_i.to_i32() - frame.x, ly, frame.w, frame.h)
+            } else {
+                pal.inactive_border
+            }
+        }
+    }
+    for y_i in bot_start.to_u64()..y1.to_u64() {
+        let ly = y_i.to_i32() - frame.y
+        let row_off = y_i * w_u
+        for x_i in x0.to_u64()..x1.to_u64() {
+            fb[row_off + x_i] = if active {
+                osmund_wm.theme.border_color_45deg(pal, x_i.to_i32() - frame.x, ly, frame.w, frame.h)
+            } else {
+                pal.inactive_border
+            }
+        }
+    }
+    for y_i in top_end.to_u64()..bot_start.to_u64() {
+        let ly = y_i.to_i32() - frame.y
+        let row_off = y_i * w_u
+        for x_i in x0.to_u64()..left_end.to_u64() {
+            fb[row_off + x_i] = if active {
+                osmund_wm.theme.border_color_45deg(pal, x_i.to_i32() - frame.x, ly, frame.w, frame.h)
+            } else {
+                pal.inactive_border
+            }
+        }
+        for x_i in right_start.to_u64()..x1.to_u64() {
+            fb[row_off + x_i] = if active {
+                osmund_wm.theme.border_color_45deg(pal, x_i.to_i32() - frame.x, ly, frame.w, frame.h)
+            } else {
+                pal.inactive_border
+            }
+        }
+    }
+}
+
+/// Composites a full frame using AVX2 `std.simd.u32x8` + fires Wayland frame callbacks.
+pub fn Compositor.composite_and_present(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+) needs { osmund_wm.os_unix.PosixScm } {
+    if c.layout_dirty { c.recompute_layout() }
+    let t0 = std.perf.now_ns()
+    let pal = c.config.palette
+
+    if c.render_fb && c.fb.len() == (c.width.to_u64() * c.height.to_u64()) {
+        simd_fill_u32(mut c.fb, pal.bg)
+        for i in 0..c.tiled.len() {
+            let r = c.tiled[i]
+            draw_window_border(
+                mut c.fb,
+                c.width,
+                c.height,
+                r.frame,
+                pal.border_size,
+                r.win_id == c.focused_win,
+                pal,
+            )
+            if srv.surface_blit_info(r.win_id) is .Some(bi) {
+                if srv.find_pool_index(bi.client_id, bi.pool_obj_id) is .Some(pi) {
+                    let src_view = srv.shm_pools[pi].map.view_of()
+                    simd_blit_readmap(
+                        src_view,
+                        bi.offset,
+                        bi.width,
+                        bi.height,
+                        bi.stride,
+                        mut c.fb,
+                        c.width,
+                        c.height,
+                        r.client.x,
+                        r.client.y,
+                        r.client.w,
+                        r.client.h,
+                    )
+                }
+            }
+        }
+    }
+
+    let now_ms = (std.perf.now_ns() / 1_000_000u64).to_u32()
+    srv.fire_frame_callbacks(now_ms)
+
+    let dt = std.perf.now_ns() - t0
+    c.telemetry.frames_rendered += 1u64
+    c.telemetry.frame_total_ns += dt
+    if dt > c.telemetry.frame_max_ns { c.telemetry.frame_max_ns = dt }
+    c.damage_dirty = false
+}
+
+/// Handles a Hyprland-compatible IPC command (`hyprctl` / `osmund-wm-mcp` / Obuntu scripts).
+pub fn Compositor.handle_ipc_command(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+    raw_cmd: str,
+) -> str needs { osmund_wm.os_unix.PosixScm, std.sys.Fs } {
+    c.telemetry.ipc_commands += 1u64
+    let cmd = if raw_cmd.starts_with("j/") {
+        raw_cmd[2u64..raw_cmd.len()].trim()
+    } else if raw_cmd.starts_with("/") {
+        raw_cmd[1u64..raw_cmd.len()].trim()
+    } else {
+        raw_cmd.trim()
+    }
+
+    if cmd == "clients" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("[")
+        for i in 0..c.tiled.len() {
+            let r = c.tiled[i]
+            let ttl = ""
+            let aid = ""
+            let ws = c.active_workspace
+            let fl = false
+            if c.find_window_meta(r.win_id) is .Some(wi) {
+                ttl = c.windows[wi].title.clone()
+                aid = c.windows[wi].app_id.clone()
+                ws = c.windows[wi].workspace
+                fl = c.windows[wi].floating
+            }
+            if i > 0u64 { out.push_str(",") }
+            let fl_s = if fl { "true" } else { "false" }
+            let act_s = if r.win_id == c.focused_win { "true" } else { "false" }
+            out.push_str("{\"id\":${r.win_id},\"at\":[${r.frame.x},${r.frame.y}],\"size\":[${r.frame.w},${r.frame.h}],\"workspace\":{\"id\":$ws,\"name\":\"$ws\"},\"floating\":$fl_s,\"focused\":$act_s,\"class\":\"$aid\",\"title\":\"$ttl\"}")
+        }
+        out.push_str("]")
+        return out.to_str() ?? "[]"
+    }
+
+    if cmd == "activewindow" {
+        if c.focused_win == 0u32 { return "{}" }
+        let ttl = ""
+        let aid = ""
+        if c.find_window_meta(c.focused_win) is .Some(wi) {
+            ttl = c.windows[wi].title.clone()
+            aid = c.windows[wi].app_id.clone()
+        }
+        return "{\"id\":${c.focused_win},\"workspace\":{\"id\":${c.active_workspace}},\"class\":\"$aid\",\"title\":\"$ttl\"}"
+    }
+
+    if cmd == "workspaces" {
+        return "[{\"id\":${c.active_workspace},\"name\":\"${c.active_workspace}\",\"monitor\":\"eDP-1\",\"windows\":${c.tiled.len()}}]"
+    }
+
+    if cmd == "monitors" {
+        return "[{\"id\":0,\"name\":\"eDP-1\",\"width\":${c.width},\"height\":${c.height},\"refreshRate\":60.0,\"activeWorkspace\":{\"id\":${c.active_workspace}}}]"
+    }
+
+    if cmd == "version" {
+        return "{\"name\":\"osmund-wm\",\"version\":\"0.2.0\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"protocols\":[\"wl_compositor\",\"wl_subcompositor\",\"wl_shm\",\"wl_data_device_manager\",\"wl_seat\",\"wl_output\",\"xdg_wm_base\",\"zxdg_decoration_manager_v1\",\"zwlr_layer_shell_v1\",\"zwlr_screencopy_manager_v1\"]}"
+    }
+
+    if cmd == "mods" {
+        return c.mods.list_json()
+    }
+
+    if cmd == "telemetry" {
+        let avg_l = if c.telemetry.layout_runs > 0u64 { c.telemetry.layout_total_ns / c.telemetry.layout_runs } else { 0u64 }
+        let avg_f = if c.telemetry.frames_rendered > 0u64 { c.telemetry.frame_total_ns / c.telemetry.frames_rendered } else { 0u64 }
+        return "{\"frames\":${c.telemetry.frames_rendered},\"commits\":${c.telemetry.commits_handled},\"windows\":${c.tiled.len()},\"peak_windows\":${c.telemetry.peak_windows},\"layout_avg_ns\":$avg_l,\"frame_avg_ns\":$avg_f,\"ipc_commands\":${c.telemetry.ipc_commands}}"
+    }
+
+    if cmd == "reload" {
+        if !c.config_path.is_empty() {
+            let fresh = osmund_wm.hypr_config.HyprConfig.default_osmund(c.config.palette.kind)
+            osmund_wm.hypr_config.load_hyprland_config(mut fresh, c.config_path, c.home_dir)
+            c.config = fresh
+            c.apply_layout_to_clients(mut srv)
+        }
+        return "ok"
+    }
+
+    if cmd.starts_with("keyword ") {
+        let rest = cmd[8u64..cmd.len()].trim()
+        let sp = rest.find(" ") ?? rest.len()
+        if sp < rest.len() {
+            let k = rest[0u64..sp].trim()
+            let v = rest[sp + 1u64..rest.len()].trim()
+            if osmund_wm.hypr_config.apply_keyword(mut c.config, k, v) {
+                c.apply_layout_to_clients(mut srv)
+                return "ok"
+            }
+        }
+        return "err: invalid keyword"
+    }
+
+    if cmd.starts_with("dispatch ") {
+        let rest = cmd[9u64..cmd.len()].trim()
+        let sp = rest.find(" ") ?? rest.len()
+        let disp = if sp < rest.len() { rest[0u64..sp].trim() } else { rest }
+        let arg = if sp < rest.len() { rest[sp + 1u64..rest.len()].trim() } else { "" }
+        return c.run_dispatcher(mut srv, disp, arg)
+    }
+
+    "unknown request"
+}
+
+pub fn Compositor.run_dispatcher(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+    disp: str,
+    arg: str,
+) -> str needs { osmund_wm.os_unix.PosixScm } {
+    if disp == "killactive" {
+        if c.focused_win != 0u32 { srv.close_toplevel(c.focused_win) }
+        return "ok"
+    }
+    if disp == "togglesplit" {
+        if c.tree.toggle_split(c.focused_win) { c.apply_layout_to_clients(mut srv) }
+        return "ok"
+    }
+    if disp == "movefocus" {
+        let delta = if arg == "l" || arg == "u" || arg == "prev" { -1i32 } else { 1i32 }
+        let next = osmund_wm.layout.cycle_focus(c.tiled, c.focused_win, delta)
+        if next != 0u32 {
+            c.focused_win = next
+            c.mods.on_focus(next)
+            c.apply_layout_to_clients(mut srv)
+        }
+        return "ok"
+    }
+    if disp == "swapwindow" || disp == "swapnext" {
+        let snap = c.tiled.clone()
+        if c.tree.swap_with_next(c.focused_win, snap) { c.apply_layout_to_clients(mut srv) }
+        return "ok"
+    }
+    if disp == "splitratio" {
+        let delta = if arg.starts_with("-") { -500i32 } else { 500i32 }
+        if c.tree.adjust_ratio(c.focused_win, delta) { c.apply_layout_to_clients(mut srv) }
+        return "ok"
+    }
+    if disp == "workspace" {
+        let ws = (std.num.parse_u64(arg) ?? c.active_workspace.to_u64()).to_u32()
+        if ws >= 1u32 && ws <= 10u32 { c.active_workspace = ws }
+        return "ok"
+    }
+    if disp == "theme" {
+        let next_kind = if arg == "dover" || arg == "light" {
+            osmund_wm.theme.ThemeKind.DoverChalk
+        } else if arg == "admiralty" || arg == "dark" {
+            osmund_wm.theme.ThemeKind.AdmiraltyDark
+        } else {
+            osmund_wm.theme.toggle_theme(c.config.palette.kind)
+        }
+        c.config.palette = osmund_wm.theme.palette_for(next_kind)
+        c.damage_dirty = true
+        return "ok"
+    }
+    if disp == "togglemod" {
+        if c.mods.toggle_mod(arg) {
+            c.apply_layout_to_clients(mut srv)
+            return "ok"
+        }
+        return "err: unknown mod"
+    }
+    if disp == "exit" {
+        c.running = false
+        return "ok"
+    }
+    "err: unknown dispatcher"
+}
+
+pub fn Compositor.dump_ppm(c: Compositor, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !c.render_fb || c.fb.len() == 0u64 { return }
+    let header = "P6\n${c.width} ${c.height}\n255\n"
+    let buf = std.bytes.Bytes.with_capacity(header.len() + c.fb.len() * 3u64)
+    buf.push_str(header)
+    for i in 0..c.fb.len() {
+        let px = c.fb[i]
+        buf.push_byte(((px >> 16u32) & 0xFFu32).to_u8())
+        buf.push_byte(((px >> 8u32) & 0xFFu32).to_u8())
+        buf.push_byte((px & 0xFFu32).to_u8())
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move buf))?
+}
+
+test "AVX2 SIMD framebuffer fill and 45-degree border paint match OSmund palette" {
+    let cfg = osmund_wm.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+    let comp = Compositor.new(256i32, 128i32, cfg, "", "", true)
+    simd_fill_u32(mut comp.fb, comp.config.palette.bg)
+    assert comp.fb[0u64] == 0xFF040B1Cu32
+    assert comp.fb[255u64] == 0xFF040B1Cu32
+    let r = osmund_wm.layout.Rect { x: 8i32, y: 8i32, w: 80i32, h: 60i32 }
+    draw_window_border(mut comp.fb, 256i32, 128i32, r, 2i32, true, comp.config.palette)
+    assert comp.fb[8u64 * 256u64 + 8u64] == 0xFFC8102Eu32
+}

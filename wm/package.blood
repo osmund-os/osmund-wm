@@ -1,0 +1,13 @@
+Package {
+    name: "osmund_wm"
+    version: "0.2.0"
+    entry: "osmund_wm.main"
+    ffi: Ffi {
+        symbols: ["osw_sys_*"]
+        linux: Link {
+            c_sources: ["csrc/scm_rights.c"]
+            c_flags: ["-O3", "-D_GNU_SOURCE", "-Wall", "-Wextra"]
+            libs: []
+        }
+    }
+}

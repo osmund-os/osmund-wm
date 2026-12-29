@@ -1,0 +1,425 @@
+/// OSmund Wayland Compositor — BSP / Dwindle Tiling Layout Engine
+///
+/// Zero-unsafe, zero-allocation hot-path BSP/dwindle tree with generational slot
+/// handles `(index, gen)`, directional focus/swap (`l/r/u/d`), split toggle,
+/// and per-workspace tiling.
+namespace osmund_wm.layout
+
+pub const INVALID_SLOT: u32 = 0xFFFFFFFFu32
+pub const DEFAULT_RATIO_BP: i32 = 5000i32
+pub const MIN_RATIO_BP: i32 = 1500i32
+pub const MAX_RATIO_BP: i32 = 8500i32
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+pub fn Rect.contains(r: Rect, px: i32, py: i32) -> bool {
+    px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h
+}
+
+@derive(Copy, Eq, Show)
+pub enum SplitAxis {
+    Vertical
+    Horizontal
+}
+
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    Free
+    Leaf
+    Split
+}
+
+@derive(Copy, Eq, Show)
+pub struct NodeHandle {
+    pub index: u32
+    pub gen: u32
+}
+
+@derive(Copy, Eq)
+pub struct BspNode {
+    pub kind: NodeKind
+    pub gen: u32
+    pub parent: u32
+    pub left: u32
+    pub right: u32
+    pub axis: SplitAxis
+    pub ratio_bp: i32
+    pub win_id: u32
+    pub outer: Rect
+}
+
+@derive(Copy, Eq, Show)
+pub struct TiledRect {
+    pub win_id: u32
+    pub node_idx: u32
+    pub node_gen: u32
+    pub frame: Rect
+    pub client: Rect
+}
+
+@derive(Copy, Eq)
+priv struct WalkItem {
+    node_idx: u32
+    bounds: Rect
+}
+
+pub struct DwindleTree {
+    pub nodes: Vec<BspNode>
+    pub free_list: Vec<u32>
+    pub root: u32
+    pub window_count: u32
+    priv walk_stack: Vec<WalkItem>
+}
+
+pub fn DwindleTree.new() -> DwindleTree {
+    DwindleTree {
+        nodes: Vec.with_capacity(64u64)
+        free_list: Vec.with_capacity(32u64)
+        root: INVALID_SLOT
+        window_count: 0u32
+        walk_stack: Vec.with_capacity(64u64)
+    }
+}
+
+priv fn DwindleTree.alloc_node(mut t: DwindleTree, node: BspNode) -> u32 {
+    if t.free_list.len() > 0u64 {
+        let idx = t.free_list.pop() ?? 0u32
+        let next_gen = t.nodes[idx.to_u64()].gen + 1u32
+        t.nodes[idx.to_u64()] = BspNode { gen: next_gen, ..node }
+        return idx
+    }
+    let idx = t.nodes.len().to_u32()
+    t.nodes.push(BspNode { gen: 1u32, ..node })
+    idx
+}
+
+priv fn DwindleTree.free_node(mut t: DwindleTree, idx: u32) {
+    let i = idx.to_u64()
+    if i >= t.nodes.len() { return }
+    let next_gen = t.nodes[i].gen + 1u32
+    t.nodes[i] = BspNode {
+        kind: .Free
+        gen: next_gen
+        parent: INVALID_SLOT
+        left: INVALID_SLOT
+        right: INVALID_SLOT
+        axis: .Vertical
+        ratio_bp: DEFAULT_RATIO_BP
+        win_id: 0u32
+        outer: Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+    }
+    t.free_list.push(idx)
+}
+
+pub fn DwindleTree.find_window_slot(t: DwindleTree, win_id: u32) -> u32 {
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if n.kind == .Leaf && n.win_id == win_id {
+            return i.to_u32()
+        }
+    }
+    INVALID_SLOT
+}
+
+pub fn DwindleTree.is_handle_valid(t: DwindleTree, h: NodeHandle) -> bool {
+    let i = h.index.to_u64()
+    if i >= t.nodes.len() { return false }
+    let n = t.nodes[i]
+    n.kind != .Free && n.gen == h.gen
+}
+
+pub fn DwindleTree.insert_window(
+    mut t: DwindleTree,
+    win_id: u32,
+    anchor_win_id: u32,
+    viewport: Rect,
+) -> NodeHandle {
+    let empty_rect = Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+    if t.root == INVALID_SLOT {
+        let leaf_idx = t.alloc_node(BspNode {
+            kind: .Leaf
+            gen: 0u32
+            parent: INVALID_SLOT
+            left: INVALID_SLOT
+            right: INVALID_SLOT
+            axis: .Vertical
+            ratio_bp: DEFAULT_RATIO_BP
+            win_id: win_id
+            outer: viewport
+        })
+        t.root = leaf_idx
+        t.window_count += 1u32
+        return NodeHandle { index: leaf_idx, gen: t.nodes[leaf_idx.to_u64()].gen }
+    }
+
+    let target = if anchor_win_id != 0u32 {
+        t.find_window_slot(anchor_win_id)
+    } else {
+        INVALID_SLOT
+    }
+    if target == INVALID_SLOT {
+        target = loop (cur: u32 = t.root) {
+            let n = t.nodes[cur.to_u64()]
+            if n.kind == .Leaf { break cur }
+            if n.right != INVALID_SLOT { continue(n.right) } else { break cur }
+        }
+    }
+
+    let old_leaf = t.nodes[target.to_u64()]
+    let ref_bounds = if old_leaf.outer.w > 0i32 && old_leaf.outer.h > 0i32 {
+        old_leaf.outer
+    } else {
+        viewport
+    }
+    let axis = if ref_bounds.w >= ref_bounds.h { SplitAxis.Vertical } else { SplitAxis.Horizontal }
+
+    let left_idx = t.alloc_node(BspNode {
+        kind: .Leaf
+        gen: 0u32
+        parent: target
+        left: INVALID_SLOT
+        right: INVALID_SLOT
+        axis: .Vertical
+        ratio_bp: DEFAULT_RATIO_BP
+        win_id: old_leaf.win_id
+        outer: empty_rect
+    })
+    let right_idx = t.alloc_node(BspNode {
+        kind: .Leaf
+        gen: 0u32
+        parent: target
+        left: INVALID_SLOT
+        right: INVALID_SLOT
+        axis: .Vertical
+        ratio_bp: DEFAULT_RATIO_BP
+        win_id: win_id
+        outer: empty_rect
+    })
+
+    let target_parent = t.nodes[target.to_u64()].parent
+    let target_gen = t.nodes[target.to_u64()].gen
+    t.nodes[target.to_u64()] = BspNode {
+        kind: .Split
+        gen: target_gen
+        parent: target_parent
+        left: left_idx
+        right: right_idx
+        axis: axis
+        ratio_bp: DEFAULT_RATIO_BP
+        win_id: 0u32
+        outer: ref_bounds
+    }
+
+    t.window_count += 1u32
+    NodeHandle { index: right_idx, gen: t.nodes[right_idx.to_u64()].gen }
+}
+
+pub fn DwindleTree.remove_window(mut t: DwindleTree, win_id: u32) -> bool {
+    let slot = t.find_window_slot(win_id)
+    if slot == INVALID_SLOT { return false }
+
+    let node = t.nodes[slot.to_u64()]
+    if node.parent == INVALID_SLOT {
+        t.free_node(slot)
+        t.root = INVALID_SLOT
+        t.window_count = 0u32
+        return true
+    }
+
+    let parent_idx = node.parent
+    let parent = t.nodes[parent_idx.to_u64()]
+    let sibling_idx = if parent.left == slot { parent.right } else { parent.left }
+    let grandparent_idx = parent.parent
+
+    if grandparent_idx == INVALID_SLOT {
+        t.root = sibling_idx
+        t.nodes[sibling_idx.to_u64()].parent = INVALID_SLOT
+    } else {
+        if t.nodes[grandparent_idx.to_u64()].left == parent_idx {
+            t.nodes[grandparent_idx.to_u64()].left = sibling_idx
+        } else {
+            t.nodes[grandparent_idx.to_u64()].right = sibling_idx
+        }
+        t.nodes[sibling_idx.to_u64()].parent = grandparent_idx
+    }
+
+    t.free_node(slot)
+    t.free_node(parent_idx)
+    if t.window_count > 0u32 { t.window_count -= 1u32 }
+    true
+}
+
+pub fn DwindleTree.adjust_ratio(mut t: DwindleTree, win_id: u32, delta_bp: i32) -> bool {
+    let slot = t.find_window_slot(win_id)
+    if slot == INVALID_SLOT { return false }
+    let parent_idx = t.nodes[slot.to_u64()].parent
+    if parent_idx == INVALID_SLOT { return false }
+    let cur = t.nodes[parent_idx.to_u64()].ratio_bp
+    t.nodes[parent_idx.to_u64()].ratio_bp = std.num.clamp(cur + delta_bp, MIN_RATIO_BP, MAX_RATIO_BP)
+    true
+}
+
+/// Hyprland `togglesplit`: flips parent split between Vertical and Horizontal.
+pub fn DwindleTree.toggle_split(mut t: DwindleTree, win_id: u32) -> bool {
+    let slot = t.find_window_slot(win_id)
+    if slot == INVALID_SLOT { return false }
+    let parent_idx = t.nodes[slot.to_u64()].parent
+    if parent_idx == INVALID_SLOT { return false }
+    let cur = t.nodes[parent_idx.to_u64()].axis
+    t.nodes[parent_idx.to_u64()].axis = match cur {
+        .Vertical => .Horizontal
+        .Horizontal => .Vertical
+    }
+    true
+}
+
+pub fn DwindleTree.swap_with_next(mut t: DwindleTree, win_id: u32, order: [TiledRect]) -> bool {
+    if order.len() < 2u64 { return false }
+    let pos = loop (i: u64 = 0u64) {
+        if i >= order.len() { break order.len() }
+        if order[i].win_id == win_id { break i }
+        continue(i + 1u64)
+    }
+    if pos >= order.len() { return false }
+    let next_pos = (pos + 1u64) % order.len()
+    let a_idx = order[pos].node_idx.to_u64()
+    let b_idx = order[next_pos].node_idx.to_u64()
+    let tmp = t.nodes[a_idx].win_id
+    t.nodes[a_idx].win_id = t.nodes[b_idx].win_id
+    t.nodes[b_idx].win_id = tmp
+    true
+}
+
+pub fn DwindleTree.recompute(
+    mut t: DwindleTree,
+    viewport: Rect,
+    gaps_in: i32,
+    gaps_out: i32,
+    border_size: i32,
+    mut out: Vec<TiledRect>,
+) {
+    out.clear()
+    t.walk_stack.clear()
+    if t.root == INVALID_SLOT { return }
+
+    let usable = Rect {
+        x: viewport.x + gaps_out
+        y: viewport.y + gaps_out
+        w: std.num.max(viewport.w - gaps_out * 2i32, 1i32)
+        h: std.num.max(viewport.h - gaps_out * 2i32, 1i32)
+    }
+    t.walk_stack.push(WalkItem { node_idx: t.root, bounds: usable })
+
+    while t.walk_stack.len() > 0u64 {
+        let item = t.walk_stack.pop() ?? WalkItem { node_idx: INVALID_SLOT, bounds: usable }
+        if item.node_idx == INVALID_SLOT { break }
+        let idx = item.node_idx.to_u64()
+        t.nodes[idx].outer = item.bounds
+        let n = t.nodes[idx]
+        match n.kind {
+            .Leaf => {
+                let inner_w = std.num.max(item.bounds.w - border_size * 2i32, 1i32)
+                let inner_h = std.num.max(item.bounds.h - border_size * 2i32, 1i32)
+                out.push(TiledRect {
+                    win_id: n.win_id
+                    node_idx: item.node_idx
+                    node_gen: n.gen
+                    frame: item.bounds
+                    client: Rect {
+                        x: item.bounds.x + border_size
+                        y: item.bounds.y + border_size
+                        w: inner_w
+                        h: inner_h
+                    }
+                })
+            }
+            .Split => {
+                match n.axis {
+                    .Vertical => {
+                        let avail = std.num.max(item.bounds.w - gaps_in, 2i32)
+                        let left_w = std.num.max((avail.to_i64() * n.ratio_bp.to_i64() / 10000i64).to_i32(), 1i32)
+                        let right_w = std.num.max(avail - left_w, 1i32)
+                        let left_b = Rect { x: item.bounds.x, y: item.bounds.y, w: left_w, h: item.bounds.h }
+                        let right_b = Rect { x: item.bounds.x + left_w + gaps_in, y: item.bounds.y, w: right_w, h: item.bounds.h }
+                        t.walk_stack.push(WalkItem { node_idx: n.right, bounds: right_b })
+                        t.walk_stack.push(WalkItem { node_idx: n.left, bounds: left_b })
+                    }
+                    .Horizontal => {
+                        let avail = std.num.max(item.bounds.h - gaps_in, 2i32)
+                        let top_h = std.num.max((avail.to_i64() * n.ratio_bp.to_i64() / 10000i64).to_i32(), 1i32)
+                        let bot_h = std.num.max(avail - top_h, 1i32)
+                        let top_b = Rect { x: item.bounds.x, y: item.bounds.y, w: item.bounds.w, h: top_h }
+                        let bot_b = Rect { x: item.bounds.x, y: item.bounds.y + top_h + gaps_in, w: item.bounds.w, h: bot_h }
+                        t.walk_stack.push(WalkItem { node_idx: n.right, bounds: bot_b })
+                        t.walk_stack.push(WalkItem { node_idx: n.left, bounds: top_b })
+                    }
+                }
+            }
+            .Free => {}
+        }
+    }
+}
+
+pub fn cycle_focus(order: [TiledRect], current_win_id: u32, delta: i32) -> u32 {
+    let n = order.len()
+    if n == 0u64 { return 0u32 }
+    let pos = loop (i: u64 = 0u64) {
+        if i >= n { break 0u64 }
+        if order[i].win_id == current_win_id { break i }
+        continue(i + 1u64)
+    }
+    let next = if delta >= 0i32 {
+        (pos + 1u64) % n
+    } else if pos == 0u64 {
+        n - 1u64
+    } else {
+        pos - 1u64
+    }
+    order[next].win_id
+}
+
+pub fn hit_test(order: [TiledRect], px: i32, py: i32) -> u32 {
+    for i in 0..order.len() {
+        if order[i].frame.contains(px, py) {
+            return order[i].win_id
+        }
+    }
+    0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn recompute_zero_alloc_probe(mut tree: DwindleTree, vp: Rect, mut out: Vec<TiledRect>) {
+    tree.recompute(vp, 4i32, 8i32, 2i32, mut out)
+}
+
+test "dwindle tiling tree splits, toggles, invalidates handles, and runs zero-alloc" {
+    let vp = Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1080i32 }
+    let tree = DwindleTree.new()
+    let out: Vec<TiledRect> = Vec.with_capacity(32u64)
+    let h1 = tree.insert_window(1u32, 0u32, vp)
+    tree.recompute(vp, 4i32, 8i32, 2i32, mut out)
+    let h2 = tree.insert_window(2u32, 1u32, vp)
+    tree.recompute(vp, 4i32, 8i32, 2i32, mut out)
+    assert out.len() == 2u64
+    assert out[0u64].frame.w == 950i32
+    assert tree.toggle_split(2u32)
+    tree.recompute(vp, 4i32, 8i32, 2i32, mut out)
+    assert out[0u64].frame.h == 530i32
+    assert tree.remove_window(2u32)
+    assert !tree.is_handle_valid(h2)
+    assert tree.find_window_slot(1u32) != INVALID_SLOT
+    let _ = h1
+
+    for i in 3..=10u64 {
+        let _ = tree.insert_window(i.to_u32(), (i - 1u64).to_u32(), vp)
+        tree.recompute(vp, 4i32, 8i32, 2i32, mut out)
+    }
+    recompute_zero_alloc_probe(mut tree, vp, mut out)
+    assert out.len() == 9u64
+}

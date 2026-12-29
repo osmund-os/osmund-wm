@@ -1,0 +1,135 @@
+/// 100% Pure Safe Bloodlang Wayland Binary Wire Protocol Encoder & Decoder
+///
+/// Implements the exact Freedesktop Wayland binary wire format with zero
+/// `libwayland-server`, zero `std.Unsafe`, and reusable byte buffers:
+///   Header (8 bytes):
+///     [0..4] object_id: u32 LE
+///     [4..8] (msg_size << 16) | opcode: u32 LE  (msg_size >= 8, multiple of 4)
+///   Payload:
+///     u32/i32/fixed/object/new_id: 4 bytes LE
+///     string: u32 len_with_nul + UTF-8 bytes + 0x00 + pad to 4 bytes (null/empty = len 0)
+///     array:  u32 byte_len + raw bytes + pad to 4 bytes
+namespace osmund_wm.wl_wire
+
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub object_id: u32
+    pub opcode: u16
+    pub size: u16
+}
+
+/// Decodes a Wayland 8-byte message header if `buf[off..]` has at least 8 bytes.
+@inline
+pub fn peek_header(buf: [u8], off: u64) -> Option<Header> {
+    if off + 8u64 > buf.len() { return .None }
+    let obj = std.bytes.load_u32_le(buf, off)
+    let word = std.bytes.load_u32_le(buf, off + 4u64)
+    let opcode = (word & 0xFFFFu32).to_u16()
+    let size = (word >> 16u32).to_u16()
+    if size < 8u16 || (size & 3u16) != 0u16 { return .None }
+    .Some(Header { object_id: obj, opcode: opcode, size: size })
+}
+
+/// Cursor for zero-copy reading of one Wayland message payload slice.
+@derive(Copy)
+pub struct Reader {
+    pub pos: u64
+}
+
+pub fn Reader.new() -> Reader { Reader { pos: 0u64 } }
+
+pub fn Reader.u32(mut r: Reader, payload: [u8]) -> Option<u32> {
+    if r.pos + 4u64 > payload.len() { return .None }
+    let v = std.bytes.load_u32_le(payload, r.pos)
+    r.pos += 4u64
+    .Some(v)
+}
+
+pub fn Reader.i32(mut r: Reader, payload: [u8]) -> Option<i32> {
+    let .Some(u) = r.u32(payload) else { return .None }
+    .Some(u.to_i32())
+}
+
+pub fn Reader.str_owned(mut r: Reader, payload: [u8]) -> Option<str> {
+    let .Some(raw_len) = r.u32(payload) else { return .None }
+    if raw_len == 0u32 { return .Some("") }
+    let len = raw_len.to_u64()
+    let padded = (len + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    if r.pos + padded > payload.len() { return .None }
+    let text_len = if len > 0u64 && payload[r.pos + len - 1u64] == 0u8 { len - 1u64 } else { len }
+    let s = std.text.from_utf8_slice(payload[r.pos..r.pos + text_len]) ?? ""
+    r.pos += padded
+    .Some(s)
+}
+
+pub fn Reader.skip_array(mut r: Reader, payload: [u8]) -> bool {
+    let .Some(raw_len) = r.u32(payload) else { return false }
+    let padded = (raw_len.to_u64() + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+    if r.pos + padded > payload.len() { return false }
+    r.pos += padded
+    true
+}
+
+/// Appends a Wayland message header into `out`, returning the byte offset of the header
+/// so `finish_msg` can patch the exact final 16-bit size in place.
+@inline
+pub fn begin_msg(mut out: std.bytes.Bytes, object_id: u32, opcode: u16) -> u64 {
+    let start = out.len()
+    out.push_u32_le(object_id)
+    out.push_u32_le(opcode.to_u32())
+    start
+}
+
+@inline
+pub fn finish_msg(mut out: std.bytes.Bytes, start: u64, opcode: u16) {
+    let size = (out.len() - start).to_u32()
+    let word = (size << 16u32) | opcode.to_u32()
+    let hdr = out.slice_mut(start + 4u64, start + 8u64)
+    hdr[0u64] = (word & 0xFFu32).to_u8()
+    hdr[1u64] = ((word >> 8u32) & 0xFFu32).to_u8()
+    hdr[2u64] = ((word >> 16u32) & 0xFFu32).to_u8()
+    hdr[3u64] = ((word >> 24u32) & 0xFFu32).to_u8()
+}
+
+pub fn push_str_wl(mut out: std.bytes.Bytes, s: str) {
+    let bytes: [u8] = s
+    let len_with_nul = bytes.len() + 1u64
+    out.push_u32_le(len_with_nul.to_u32())
+    out.push_bytes(bytes)
+    out.push_byte(0u8)
+    let rem = len_with_nul & 3u64
+    if rem != 0u64 {
+        for _ in 0..(4u64 - rem) {
+            out.push_byte(0u8)
+        }
+    }
+}
+
+pub fn push_u32_array_wl(mut out: std.bytes.Bytes, vals: [u32]) {
+    let byte_len = (vals.len() * 4u64).to_u32()
+    out.push_u32_le(byte_len)
+    for i in 0..vals.len() {
+        out.push_u32_le(vals[i])
+    }
+}
+
+test "Wayland binary wire encoder and decoder round-trip strings, arrays, and headers" {
+    let buf = std.bytes.Bytes.new()
+    let h0 = begin_msg(mut buf, 2u32, 0u16)
+    buf.push_u32_le(7u32)
+    push_str_wl(mut buf, "wl_compositor")
+    buf.push_u32_le(4u32)
+    finish_msg(mut buf, h0, 0u16)
+
+    let view = buf.view_of()
+    let .Some(hdr) = peek_header(view, 0u64) else { assert false; return }
+    assert hdr.object_id == 2u32
+    assert hdr.opcode == 0u16
+    assert hdr.size.to_u64() == view.len()
+
+    let r = Reader.new()
+    let payload = view[8u64..view.len()]
+    assert r.u32(payload) == .Some(7u32)
+    assert r.str_owned(payload) == .Some("wl_compositor")
+    assert r.u32(payload) == .Some(4u32)
+}

@@ -1,0 +1,317 @@
+/// `osmund-wm` — Zero-Unsafe Pure-Bloodlang Wayland Compositor Entry Point
+///
+/// Single-threaded `std.sys.Poll` (`epoll`) event loop unifying:
+///  - Native pure-Bloodlang Wayland wire server (`WAYLAND_DISPLAY`)
+///  - Hyprland-compatible IPC server (`HYPRLAND_INSTANCE_SIGNATURE`, `.socket.sock`, `.socket2.sock`)
+///  - AVX2 SIMD (`std.simd.u32x8`) compositing & zero-alloc BSP/dwindle tiling
+///  - Existing Hyprland/Obuntu config + mods loader
+namespace osmund_wm
+
+priv const TOK_WL_LISTEN: u64 = 1u64
+priv const TOK_IPC1_LISTEN: u64 = 2u64
+priv const TOK_IPC2_LISTEN: u64 = 3u64
+priv const TOK_CLIENT_BASE: u64 = 1000u64
+
+priv struct CliConfig {
+    theme: osmund_wm.theme.ThemeKind
+    width: i32
+    height: i32
+    socket: str
+    hypr_config_path: str
+    dump_ppm: str
+    bench_layout_iters: u64
+    bench_simd_iters: u64
+    render_fb: bool
+    enable_ipc: bool
+    stats_json: bool
+}
+
+priv fn default_cli() -> CliConfig {
+    CliConfig {
+        theme: .AdmiraltyDark
+        width: 1920i32
+        height: 1080i32
+        socket: ""
+        hypr_config_path: ""
+        dump_ppm: ""
+        bench_layout_iters: 0u64
+        bench_simd_iters: 0u64
+        render_fb: true
+        enable_ipc: true
+        stats_json: false
+    }
+}
+
+priv fn parse_args(args: [str]) -> CliConfig {
+    let cfg = default_cli()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--theme" && i + 1u64 < args.len() {
+            i += 1u64
+            cfg.theme = if args[i] == "dover" || args[i] == "light" { .DoverChalk } else { .AdmiraltyDark }
+        } else if a == "--width" && i + 1u64 < args.len() {
+            i += 1u64
+            cfg.width = (std.num.parse_i64(args[i]) ?? 1920i64).to_i32()
+        } else if a == "--height" && i + 1u64 < args.len() {
+            i += 1u64
+            cfg.height = (std.num.parse_i64(args[i]) ?? 1080i64).to_i32()
+        } else if a == "--socket" && i + 1u64 < args.len() {
+            i += 1u64
+            cfg.socket = args[i].clone()
+        } else if a == "--config" && i + 1u64 < args.len() {
+            i += 1u64
+            cfg.hypr_config_path = args[i].clone()
+        } else if a == "--dump-ppm" && i + 1u64 < args.len() {
+            i += 1u64
+            cfg.dump_ppm = args[i].clone()
+        } else if a == "--bench-layout" && i + 1u64 < args.len() {
+            i += 1u64
+            cfg.bench_layout_iters = std.num.parse_u64(args[i]) ?? 10000u64
+        } else if a == "--bench-simd" && i + 1u64 < args.len() {
+            i += 1u64
+            cfg.bench_simd_iters = std.num.parse_u64(args[i]) ?? 200u64
+        } else if a == "--no-fb" {
+            cfg.render_fb = false
+        } else if a == "--no-ipc" {
+            cfg.enable_ipc = false
+        } else if a == "--stats-json" {
+            cfg.stats_json = true
+        }
+        i += 1u64
+    }
+    cfg
+}
+
+priv fn run_layout_bench(iters: u64, width: i32, height: i32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let counts: [u64; 5] = [1u64, 5u64, 10u64, 20u64, 50u64]
+    let vp = osmund_wm.layout.Rect { x: 0i32, y: 0i32, w: width, h: height }
+    std.sys.Stdio.write_out("{\"bench\":\"dwindle_recompute\",\"iters\":$iters,\"results\":[")?
+    for c_idx in 0..counts.len() {
+        let win_n = counts[c_idx]
+        let tree = osmund_wm.layout.DwindleTree.new()
+        let out: Vec<osmund_wm.layout.TiledRect> = Vec.with_capacity(win_n + 4u64)
+        for w in 1..=win_n {
+            let anchor = if w > 1u64 { (w - 1u64).to_u32() } else { 0u32 }
+            let _ = tree.insert_window(w.to_u32(), anchor, vp)
+            tree.recompute(vp, 4i32, 8i32, 2i32, mut out)
+        }
+        for _ in 0..200u64 { tree.recompute(vp, 4i32, 8i32, 2i32, mut out) }
+
+        let samples: Vec<u64> = Vec.with_capacity(iters)
+        let total: u64 = 0u64
+        let chk: u64 = 0u64
+        for _ in 0..iters {
+            let t0 = std.perf.now_ns()
+            tree.recompute(vp, 4i32, 8i32, 2i32, mut out)
+            let dt = std.perf.now_ns() - t0
+            samples.push(dt)
+            total += dt
+            chk += out[0u64].client.w.to_u64()
+        }
+        let _ = chk.black_box()
+        samples.sort()
+        let sep = if c_idx > 0u64 { "," } else { "" }
+        std.sys.Stdio.write_out("${sep}{\"windows\":$win_n,\"mean_ns\":${total / iters},\"p50_ns\":${samples[iters / 2u64]},\"p95_ns\":${samples[(iters * 95u64) / 100u64]},\"p99_ns\":${samples[(iters * 99u64) / 100u64]}}")?
+    }
+    std.sys.Stdio.write_out("]}\n")?
+}
+
+priv fn run_simd_bench(iters: u64, width: i32, height: i32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n = width.to_u64() * height.to_u64()
+    let fb = Vec.filled(n, 0xFF040B1Cu32)
+    // Warmup
+    for _ in 0..20u64 { osmund_wm.compositor.simd_fill_u32(mut fb, 0xFF040B1Cu32) }
+    let samples: Vec<u64> = Vec.with_capacity(iters)
+    let total: u64 = 0u64
+    for i in 0..iters {
+        let col = if (i & 1u64) == 0u64 { 0xFF040B1Cu32 } else { 0xFFF7F5F0u32 }
+        let t0 = std.perf.now_ns()
+        osmund_wm.compositor.simd_fill_u32(mut fb, col)
+        let dt = std.perf.now_ns() - t0
+        samples.push(dt)
+        total += dt
+    }
+    let _ = fb[0u64].black_box()
+    samples.sort()
+    std.sys.Stdio.write_out("{\"bench\":\"simd_1080p_clear\",\"pixels\":$n,\"iters\":$iters,\"mean_ns\":${total / iters},\"p50_ns\":${samples[iters / 2u64]},\"p99_ns\":${samples[(iters * 99u64) / 100u64]}}\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll } {
+    let start_ns = std.perf.now_ns()
+    let args = std.os.args()
+    let cli = parse_args(args)
+
+    if cli.bench_layout_iters > 0u64 {
+        try { run_layout_bench(cli.bench_layout_iters, cli.width, cli.height)?; return 0u8 } catch {
+            e => { std.sys.Stdio.eprintln("osmund-wm: layout bench error: $e"); return 1u8 }
+        }
+    }
+    if cli.bench_simd_iters > 0u64 {
+        try { run_simd_bench(cli.bench_simd_iters, cli.width, cli.height)?; return 0u8 } catch {
+            e => { std.sys.Stdio.eprintln("osmund-wm: simd bench error: $e"); return 1u8 }
+        }
+    }
+
+    let runtime_dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let home_dir = std.sys.Env.var("HOME") ?? ""
+
+    // Load Hyprland/Obuntu config if requested
+    let hypr_cfg = osmund_wm.hypr_config.HyprConfig.default_osmund(cli.theme)
+    if !cli.hypr_config_path.is_empty() {
+        osmund_wm.hypr_config.load_hyprland_config(mut hypr_cfg, cli.hypr_config_path, home_dir)
+    }
+
+    provide { std.os.Libc } {
+        provide { osmund_wm.os_unix.PosixScm } {
+            osmund_wm.os_unix.PosixScm.install_signals()
+
+            let srv_opt = osmund_wm.wl_server.WlServer.create(
+                runtime_dir,
+                cli.socket,
+                cli.width,
+                cli.height,
+                hypr_cfg.repeat_rate,
+                hypr_cfg.repeat_delay,
+            )
+            let .Some(srv) = srv_opt else {
+                std.sys.Stdio.eprintln("osmund-wm: failed to create Wayland Unix socket in $runtime_dir")
+                return 1u8
+            }
+
+            let sig = "osmund_wm_${start_ns & 0xFFFF_FFFFu64}"
+            let ipc = if cli.enable_ipc {
+                osmund_wm.hypr_ipc.IpcServer.create(runtime_dir, sig) ?? osmund_wm.hypr_ipc.IpcServer.disabled()
+            } else {
+                osmund_wm.hypr_ipc.IpcServer.disabled()
+            }
+
+            let poller_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch { _ => .None }
+            let .Some(poller) = poller_opt else {
+                srv.destroy()
+                ipc.destroy()
+                std.sys.Stdio.eprintln("osmund-wm: failed to open epoll")
+                return 1u8
+            }
+
+            let read_interest = std.sys.Interest.of(.Readable)
+            try {
+                std.sys.Poll.register(mut poller, srv.listen_raw_fd, std.sys.Token { raw: TOK_WL_LISTEN }, read_interest)?
+                if ipc.sock1_raw_fd >= 0i32 {
+                    std.sys.Poll.register(mut poller, ipc.sock1_raw_fd, std.sys.Token { raw: TOK_IPC1_LISTEN }, read_interest)?
+                }
+                if ipc.sock2_raw_fd >= 0i32 {
+                    std.sys.Poll.register(mut poller, ipc.sock2_raw_fd, std.sys.Token { raw: TOK_IPC2_LISTEN }, read_interest)?
+                }
+            } catch {
+                e => { std.sys.Stdio.eprintln("osmund-wm: poll register warning: $e") }
+            }
+
+            let comp = osmund_wm.compositor.Compositor.new(
+                cli.width,
+                cli.height,
+                move hypr_cfg,
+                cli.hypr_config_path,
+                home_dir,
+                cli.render_fb,
+            )
+            let startup_us = (std.perf.now_ns() - start_ns) / 1000u64
+
+            let ipc_sock_str = ipc.sock1_path.clone()
+            try {
+                std.sys.Stdio.write_out("READY socket=${srv.socket_name} sig=$sig ipc=$ipc_sock_str startup_us=$startup_us sources=${comp.config.sources_loaded} binds=${comp.config.binds.len()} rules=${comp.config.window_rules.len()}\n")?
+            } catch {
+                e => { std.sys.Stdio.eprintln("osmund-wm: stdout error: $e") }
+            }
+
+            // Reusable zero-alloc event & accept scratch buffers
+            let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
+            let new_fds: Vec<i32> = Vec.with_capacity(16u64)
+
+            while comp.running {
+                if osmund_wm.os_unix.PosixScm.quit_requested() != 0u32 {
+                    comp.running = false
+                    break
+                }
+
+                let timeout_opt: Option<u64> = if comp.damage_dirty { .Some(0u64) } else { .Some(16_000_000u64) }
+                let ready_n = try {
+                    std.sys.Poll.wait(mut poller, mut events, timeout_opt)?
+                } catch {
+                    _ => 0u64
+                }
+
+                for ei in 0..ready_n {
+                    let tok = events[ei].token.raw
+                    if tok == TOK_WL_LISTEN {
+                        srv.accept_new_clients(mut new_fds)
+                        for fi in 0..new_fds.len() {
+                            let cfd = new_fds[fi]
+                            try {
+                                std.sys.Poll.register(
+                                    mut poller,
+                                    cfd,
+                                    std.sys.Token { raw: TOK_CLIENT_BASE + cfd.to_u64() },
+                                    read_interest,
+                                )?
+                            } catch {
+                                _ => {}
+                            }
+                        }
+                    } else if tok == TOK_IPC1_LISTEN {
+                        loop () {
+                            if ipc.accept_one_command() is .Some((cfd, cmd)) {
+                                let reply = comp.handle_ipc_command(mut srv, cmd)
+                                osmund_wm.hypr_ipc.reply_and_close(cfd, reply)
+                                continue()
+                            }
+                            break
+                        }
+                    } else if tok == TOK_IPC2_LISTEN {
+                        ipc.accept_event_subscribers()
+                    } else if tok >= TOK_CLIENT_BASE {
+                        let cfd = (tok - TOK_CLIENT_BASE).to_i32()
+                        let still_alive = srv.handle_client_readable(cfd)
+                        if !still_alive {
+                            try { std.sys.Poll.deregister(mut poller, cfd)? } catch { _ => {} }
+                        }
+                    }
+                }
+
+                // Drain Wayland actions emitted by pure-Blood server into Compositor
+                if srv.actions.len() > 0u64 {
+                    let batch = std.mem.take(mut srv.actions)
+                    for ai in 0..batch.len() {
+                        comp.handle_wl_action(mut srv, mut ipc, batch[ai].clone())
+                    }
+                }
+
+                if comp.damage_dirty {
+                    comp.composite_and_present(mut srv)
+                }
+                srv.flush_all()
+            }
+
+            if !cli.dump_ppm.is_empty() {
+                try { comp.dump_ppm(cli.dump_ppm)? } catch {
+                    e => { std.sys.Stdio.eprintln("osmund-wm: dump-ppm failed: $e") }
+                }
+            }
+
+            if cli.stats_json {
+                let avg_l = if comp.telemetry.layout_runs > 0u64 { comp.telemetry.layout_total_ns / comp.telemetry.layout_runs } else { 0u64 }
+                let avg_f = if comp.telemetry.frames_rendered > 0u64 { comp.telemetry.frame_total_ns / comp.telemetry.frames_rendered } else { 0u64 }
+                try {
+                    std.sys.Stdio.write_out("{\"startup_us\":$startup_us,\"frames\":${comp.telemetry.frames_rendered},\"commits\":${comp.telemetry.commits_handled},\"peak_windows\":${comp.telemetry.peak_windows},\"layout_runs\":${comp.telemetry.layout_runs},\"layout_avg_ns\":$avg_l,\"layout_max_ns\":${comp.telemetry.layout_max_ns},\"frame_avg_ns\":$avg_f,\"frame_max_ns\":${comp.telemetry.frame_max_ns},\"ipc_commands\":${comp.telemetry.ipc_commands}}\n")?
+                } catch {
+                    e => { std.sys.Stdio.eprintln("osmund-wm: stats write error: $e") }
+                }
+            }
+
+            try { std.sys.Poll.close(mut poller)? } catch { _ => {} }
+            ipc.destroy()
+            srv.destroy()
+        }
+    }
+    0u8
+}

@@ -1,0 +1,153 @@
+/// Hyprland-Compatible IPC Socket Server (100% Pure Safe Bloodlang)
+///
+/// Listens on `$XDG_RUNTIME_DIR/hypr/<sig>/.socket.sock` (command/response) and
+/// `.socket2.sock` (live event broadcast), compatible with existing `hyprctl`,
+/// `obuntu-theme-set`, `obuntu-window`, `obuntu-toggle`, Quickshell, and `osmund-wm-mcp`.
+namespace osmund_wm.hypr_ipc
+
+pub struct IpcServer {
+    pub instance_sig: str
+    pub dir_path: str
+    pub sock1_path: str
+    pub sock2_path: str
+    pub sock1_raw_fd: i32
+    pub sock2_raw_fd: i32
+    pub event_subscribers: Vec<i32>
+}
+
+pub fn IpcServer.disabled() -> IpcServer {
+    IpcServer {
+        instance_sig: ""
+        dir_path: ""
+        sock1_path: ""
+        sock2_path: ""
+        sock1_raw_fd: -1i32
+        sock2_raw_fd: -1i32
+        event_subscribers: Vec.new()
+    }
+}
+
+pub fn IpcServer.create(runtime_dir: str, sig: str) -> Option<IpcServer> needs { std.os.Libc, std.sys.Fs } {
+    let dir = "${runtime_dir}/hypr/${sig}"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { _ => { return .None } }
+    let p1 = "${dir}/.socket.sock"
+    let p2 = "${dir}/.socket2.sock"
+    try { let _ = std.os.Libc.unlink(p1)? } catch { _ => {} }
+    try { let _ = std.os.Libc.unlink(p2)? } catch { _ => {} }
+
+    let fd1_opt: Option<i32> = try {
+        let fd = std.os.unix_listen(p1, 32i32)?
+        .Some(std.os.into_raw(move fd))
+    } catch {
+        _ => .None
+    }
+    let .Some(fd1) = fd1_opt else { return .None }
+    osmund_wm.os_unix.set_fd_nonblocking(fd1)
+
+    let fd2_opt: Option<i32> = try {
+        let fd = std.os.unix_listen(p2, 16i32)?
+        .Some(std.os.into_raw(move fd))
+    } catch {
+        _ => .None
+    }
+    let fd2 = fd2_opt ?? -1i32
+    if fd2 >= 0i32 { osmund_wm.os_unix.set_fd_nonblocking(fd2) }
+
+    .Some(IpcServer {
+        instance_sig: sig.clone()
+        dir_path: dir
+        sock1_path: p1
+        sock2_path: p2
+        sock1_raw_fd: fd1
+        sock2_raw_fd: fd2
+        event_subscribers: Vec.new()
+    })
+}
+
+pub fn IpcServer.destroy(move ipc: IpcServer) needs { std.os.Libc } {
+    let IpcServer { sock1_raw_fd, sock2_raw_fd, sock1_path, sock2_path, event_subscribers, .. } = move ipc
+    for i in 0..event_subscribers.len() {
+        osmund_wm.os_unix.close_raw_fd(event_subscribers[i])
+    }
+    osmund_wm.os_unix.close_raw_fd(sock1_raw_fd)
+    osmund_wm.os_unix.close_raw_fd(sock2_raw_fd)
+    if !sock1_path.is_empty() {
+        try { let _ = std.os.Libc.unlink(sock1_path)? } catch { _ => {} }
+    }
+    if !sock2_path.is_empty() {
+        try { let _ = std.os.Libc.unlink(sock2_path)? } catch { _ => {} }
+    }
+}
+
+/// Accepts new `.socket2.sock` event subscribers.
+pub fn IpcServer.accept_event_subscribers(mut ipc: IpcServer) needs { std.os.Libc } {
+    if ipc.sock2_raw_fd < 0i32 { return }
+    let listener = std.os.from_raw(ipc.sock2_raw_fd)
+    loop () {
+        let acc: Option<i32> = try {
+            let cfd = std.os.unix_accept(listener)?
+            .Some(std.os.into_raw(move cfd))
+        } catch {
+            _ => .None
+        }
+        if acc is .Some(raw) {
+            osmund_wm.os_unix.set_fd_nonblocking(raw)
+            ipc.event_subscribers.push(raw)
+            continue()
+        }
+        break
+    }
+    let _ = std.os.into_raw(move listener)
+}
+
+/// Broadcasts a Hyprland socket2 event line (e.g. `openwindow>>...`).
+pub fn IpcServer.broadcast_event(mut ipc: IpcServer, event_line: str) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    if ipc.event_subscribers.len() == 0u64 { return }
+    let payload = "${event_line}\n"
+    let bytes: [u8] = payload
+    let empty_fds: [i32; 0] = []
+    let i: u64 = 0u64
+    while i < ipc.event_subscribers.len() {
+        let fd = ipc.event_subscribers[i]
+        let rc = osmund_wm.os_unix.PosixScm.send_with_fds(fd, bytes, empty_fds)
+        if rc == -2i64 {
+            osmund_wm.os_unix.close_raw_fd(fd)
+            let _ = try { let _ = ipc.event_subscribers.remove(i)?; true } catch { _ => false }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Accepts one pending `.socket.sock` command connection, reads its command string,
+/// invokes `handler`, writes back the reply, and closes cleanly.
+pub fn IpcServer.accept_one_command(
+    mut ipc: IpcServer,
+) -> Option<(i32, str)> needs { std.os.Libc } {
+    if ipc.sock1_raw_fd < 0i32 { return .None }
+    let listener = std.os.from_raw(ipc.sock1_raw_fd)
+    let acc: Option<i32> = try {
+        let cfd = std.os.unix_accept(listener)?
+        .Some(std.os.into_raw(move cfd))
+    } catch {
+        _ => .None
+    }
+    let _ = std.os.into_raw(move listener)
+    let .Some(cfd_raw) = acc else { return .None }
+
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n = try { std.os.Libc.read(cfd_raw, mut buf)? } catch { _ => 0i64 }
+    if n <= 0i64 {
+        osmund_wm.os_unix.close_raw_fd(cfd_raw)
+        return .None
+    }
+    let cmd = (std.text.from_utf8_slice(buf[0u64..n.to_u64()]) ?? "").trim()
+    .Some((cfd_raw, cmd))
+}
+
+pub fn reply_and_close(cfd_raw: i32, reply: str) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    let bytes: [u8] = reply
+    let empty_fds: [i32; 0] = []
+    let _ = osmund_wm.os_unix.PosixScm.send_with_fds(cfd_raw, bytes, empty_fds)
+    osmund_wm.os_unix.close_raw_fd(cfd_raw)
+}

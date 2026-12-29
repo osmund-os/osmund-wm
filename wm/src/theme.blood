@@ -1,0 +1,160 @@
+/// OSmund Wayland Compositor — Theme & Geometry Palette
+///
+/// Exact palette parity with `core/themes/manifest.json` (`osmund-admiralty` and
+/// `osmund-dover-chalk`) plus Hyprland `rgb(RRGGBB)` / `rgba(RRGGBBAA)` color parsing
+/// for live reload from `~/.config/obuntu/current/hyprland.conf`.
+namespace osmund_wm.theme
+
+pub const DEFAULT_GAPS_IN: i32 = 4i32
+pub const DEFAULT_GAPS_OUT: i32 = 8i32
+pub const DEFAULT_BORDER_SIZE: i32 = 2i32
+pub const DEFAULT_ROUNDING: i32 = 8i32
+
+@derive(Copy, Eq, Show)
+pub enum ThemeKind {
+    AdmiraltyDark
+    DoverChalk
+    Custom
+}
+
+/// Packed XRGB8888 / ARGB8888 colors (0xFFRRGGBB) plus configurable Hyprland geometry.
+@derive(Copy, Eq)
+pub struct Palette {
+    pub kind: ThemeKind
+    pub bg: u32
+    pub surface: u32
+    pub fg: u32
+    pub muted: u32
+    pub active_border_a: u32
+    pub active_border_b: u32
+    pub inactive_border: u32
+    pub gaps_in: i32
+    pub gaps_out: i32
+    pub border_size: i32
+    pub rounding: i32
+}
+
+pub fn palette_for(kind: ThemeKind) -> Palette {
+    match kind {
+        .AdmiraltyDark | .Custom => Palette {
+            kind: .AdmiraltyDark
+            bg: 0xFF040B1Cu32
+            surface: 0xFF06132Eu32
+            fg: 0xFFF8FAFCu32
+            muted: 0xFF94A3B8u32
+            active_border_a: 0xFFC8102Eu32
+            active_border_b: 0xFF012169u32
+            inactive_border: 0xFF1E3E82u32
+            gaps_in: DEFAULT_GAPS_IN
+            gaps_out: DEFAULT_GAPS_OUT
+            border_size: DEFAULT_BORDER_SIZE
+            rounding: DEFAULT_ROUNDING
+        }
+        .DoverChalk => Palette {
+            kind: .DoverChalk
+            bg: 0xFFF7F5F0u32
+            surface: 0xFFEFECE4u32
+            fg: 0xFF0D1B2Au32
+            muted: 0xFF4B5B6Bu32
+            active_border_a: 0xFFC8102Eu32
+            active_border_b: 0xFF012169u32
+            inactive_border: 0xFFD8D2C5u32
+            gaps_in: DEFAULT_GAPS_IN
+            gaps_out: DEFAULT_GAPS_OUT
+            border_size: DEFAULT_BORDER_SIZE
+            rounding: DEFAULT_ROUNDING
+        }
+    }
+}
+
+pub fn toggle_theme(kind: ThemeKind) -> ThemeKind {
+    match kind {
+        .AdmiraltyDark | .Custom => .DoverChalk
+        .DoverChalk => .AdmiraltyDark
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a' + 10u8).to_u32()) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A' + 10u8).to_u32()) }
+    .None
+}
+
+/// Parses Hyprland/CSS colors: `#RRGGBB`, `rgb(RRGGBB)`, `rgba(RRGGBBAA)`, or `0xAARRGGBB`.
+pub fn parse_hypr_color(raw: str) -> Option<u32> {
+    let t = raw.trim()
+    let b: [u8] = t
+    if b.len() == 0u64 { return .None }
+
+    let hex_start = 0u64
+    let hex_len = b.len()
+    if t.starts_with("rgb(") && t.ends_with(")") && b.len() >= 11u64 {
+        hex_start = 4u64
+        hex_len = b.len() - 5u64
+    } else if t.starts_with("rgba(") && t.ends_with(")") && b.len() >= 14u64 {
+        hex_start = 5u64
+        hex_len = b.len() - 6u64
+    } else if t.starts_with("#") {
+        hex_start = 1u64
+        hex_len = b.len() - 1u64
+    } else if t.starts_with("0x") || t.starts_with("0X") {
+        hex_start = 2u64
+        hex_len = b.len() - 2u64
+    }
+
+    if hex_len != 6u64 && hex_len != 8u64 { return .None }
+    let acc: u32 = 0u32
+    for i in 0..hex_len {
+        let .Some(d) = hex_val(b[hex_start + i]) else { return .None }
+        acc = (acc << 4u32) | d
+    }
+    if hex_len == 6u64 {
+        return .Some(0xFF000000u32 | acc)
+    }
+    // rgba(RRGGBBAA) -> 0xAARRGGBB
+    if t.starts_with("rgba(") {
+        let rgb = (acc >> 8u32) & 0x00FFFFFFu32
+        let a = acc & 0xFFu32
+        return .Some((a << 24u32) | rgb)
+    }
+    .Some(acc)
+}
+
+/// Pure integer ARGB8888 interpolation for Hyprland 45-degree active border gradient.
+@inline
+pub fn lerp_argb(c0: u32, c1: u32, t_256: u32) -> u32 {
+    let t = if t_256 > 256u32 { 256u32 } else { t_256 }
+    let inv = 256u32 - t
+    let r0 = (c0 >> 16u32) & 0xFFu32
+    let g0 = (c0 >> 8u32) & 0xFFu32
+    let b0 = c0 & 0xFFu32
+    let r1 = (c1 >> 16u32) & 0xFFu32
+    let g1 = (c1 >> 8u32) & 0xFFu32
+    let b1 = c1 & 0xFFu32
+    let r = (r0 * inv + r1 * t) >> 8u32
+    let g = (g0 * inv + g1 * t) >> 8u32
+    let b = (b0 * inv + b1 * t) >> 8u32
+    0xFF000000u32 | (r << 16u32) | (g << 8u32) | b
+}
+
+@inline
+pub fn border_color_45deg(p: Palette, lx: i32, ly: i32, w: i32, h: i32) -> u32 {
+    let denom = w + h
+    if denom <= 1i32 { return p.active_border_a }
+    let num = lx + ly
+    let clamped = if num < 0i32 { 0i32 } else if num > denom { denom } else { num }
+    let t = ((clamped.to_u64() * 256u64) / denom.to_u64()).to_u32()
+    lerp_argb(p.active_border_a, p.active_border_b, t)
+}
+
+test "palette colors and Hyprland rgb()/rgba() parser match OSmund manifest" {
+    let dark = palette_for(.AdmiraltyDark)
+    assert dark.bg == 0xFF040B1Cu32
+    assert parse_hypr_color("rgb(c8102e)") == .Some(0xFFC8102Eu32)
+    assert parse_hypr_color("rgb(012169)") == .Some(0xFF012169u32)
+    assert parse_hypr_color("#1e3e82") == .Some(0xFF1E3E82u32)
+    assert parse_hypr_color("rgba(040b1cff)") == .Some(0xFF040B1Cu32)
+    assert border_color_45deg(dark, 0i32, 0i32, 800i32, 600i32) == dark.active_border_a
+    assert border_color_45deg(dark, 800i32, 600i32, 800i32, 600i32) == dark.active_border_b
+}

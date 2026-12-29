@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & Wayland test client deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            libwayland-dev \
+            wayland-protocols
+
+      - name: Install Bloodlang v0.0.26 (SHA-256 verified)
+        run: |
+          mkdir -p "$HOME/.local/opt/blood-0.0.26"
+          cd "$HOME/.local/opt/blood-0.0.26"
+          curl -fsSL -O https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
+          curl -fsSL -O https://github.com/anomalyco/blood/releases/download/v0.0.26/SHA256SUMS.txt
+          grep blood-0.0.26-linux-x86_64.tar.gz SHA256SUMS.txt | sha256sum -c -
+          tar -xzf blood-0.0.26-linux-x86_64.tar.gz
+          echo "$HOME/.local/opt/blood-0.0.26" >> "$GITHUB_PATH"
+
+      - name: Verify zero std.Unsafe in Bloodlang sources
+        run: |
+          if grep -rn 'std\.Unsafe' wm/src/ wm_mcp/src/ | grep -vE ':[0-9]+:[[:space:]]*//'; then
+            echo "ERROR: std.Unsafe is forbidden in osmund-wm" >&2
+            exit 1
+          fi
+
+      - name: Check, lint, test, and build osmund-wm + osmund-wm-mcp
+        run: |
+          blood --version
+          make check lint test build build-optz build-mcp client
+          ls -lh build/osmund-wm build/osmund-wm-optz build/osmund-wm-mcp
+          ldd build/osmund-wm
+          ldd build/osmund-wm-mcp
+
+      - name: Verify headless Wayland wire server, Hyprland IPC, and Bloodlang MCP E2E
+        run: |
+          ./build/osmund-wm --bench-layout 1000
+          ./build/osmund-wm --bench-simd 50
+          python3 bench/run_benchmark.py

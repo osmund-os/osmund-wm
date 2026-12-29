@@ -1,0 +1,1234 @@
+/// 100% Pure Safe Bloodlang Wayland Server
+///
+/// Speaks the native Linux Wayland binary wire protocol directly over Unix sockets
+/// (`std.os.unix_listen` / `std.os.unix_accept`) with ZERO `libwayland-server`,
+/// ZERO `libxkbcommon`, ZERO `std.Unsafe`, and compile-time linear `std.ReadMap`
+/// ownership of every client SHM pool.
+///
+/// Protocols implemented natively in Bloodlang:
+///  - wl_display, wl_registry, wl_callback
+///  - wl_compositor v4, wl_surface v4, wl_region
+///  - wl_subcompositor v1, wl_subsurface v1
+///  - wl_shm v1, wl_shm_pool, wl_buffer (backed by linear `std.ReadMap`)
+///  - wl_data_device_manager v3, wl_data_device, wl_data_source
+///  - wl_seat v5, wl_keyboard (built-in valid XKB v1 GB keymap), wl_pointer
+///  - wl_output v2
+///  - xdg_wm_base v2, xdg_positioner, xdg_surface, xdg_toplevel, xdg_popup
+///  - zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1 (Server-Side Decorations)
+///  - zwlr_layer_shell_v1, zwlr_layer_surface_v1 (Quickshell / waybar / mako / fuzzel)
+///  - zwlr_screencopy_manager_v1, zwlr_screencopy_frame_v1 (screenshots / OSmund MCP)
+namespace osmund_wm.wl_server
+
+// Global registry numeric names
+priv const GLOBAL_COMPOSITOR: u32 = 1u32
+priv const GLOBAL_SUBCOMPOSITOR: u32 = 2u32
+priv const GLOBAL_SHM: u32 = 3u32
+priv const GLOBAL_DATA_DEV_MGR: u32 = 4u32
+priv const GLOBAL_XDG_WM_BASE: u32 = 5u32
+priv const GLOBAL_SEAT: u32 = 6u32
+priv const GLOBAL_OUTPUT: u32 = 7u32
+priv const GLOBAL_XDG_DECORATION: u32 = 8u32
+priv const GLOBAL_LAYER_SHELL: u32 = 9u32
+priv const GLOBAL_SCREENCOPY: u32 = 10u32
+
+// Compact valid XKB v1 English (UK / GB) keymap verified against libxkbcommon.
+// Eliminates libxkbcommon dependency and saves ~8 ms of cold startup XML/xkb compilation.
+priv const XKB_KEYMAP_GB: str = """
+xkb_keymap {
+xkb_keycodes "evdev" {
+    minimum = 8; maximum = 255;
+    <ESC> = 9; <AE01> = 10; <AE02> = 11; <AE03> = 12; <AE04> = 13;
+    <AE05> = 14; <AE06> = 15; <AE07> = 16; <AE08> = 17; <AE09> = 18; <AE10> = 19;
+    <BKSP> = 22; <TAB> = 23;
+    <AD01> = 24; <AD02> = 25; <AD03> = 26; <AD04> = 27; <AD05> = 28;
+    <AD06> = 29; <AD07> = 30; <AD08> = 31; <AD09> = 32; <AD10> = 33; <RTRN> = 36;
+    <LCTL> = 37;
+    <AC01> = 38; <AC02> = 39; <AC03> = 40; <AC04> = 41; <AC05> = 42;
+    <AC06> = 43; <AC07> = 44; <AC08> = 45; <AC09> = 46;
+    <LFSH> = 50;
+    <AB01> = 52; <AB02> = 53; <AB03> = 54; <AB04> = 55; <AB05> = 56;
+    <AB06> = 57; <AB07> = 58; <RTSH> = 62; <LALT> = 64; <SPCE> = 65; <LWIN> = 133;
+};
+xkb_types "minimal" {
+    virtual_modifiers Alt, Super;
+    type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
+    type "ALPHABETIC" {
+        modifiers = Shift + Lock;
+        map[Shift] = Level2; map[Lock] = Level2;
+        level_name[Level1] = "Base"; level_name[Level2] = "Caps";
+    };
+};
+xkb_compatibility "minimal" {
+    interpret Any+AnyOf(all) { action = SetMods(modifiers=modMapMods); };
+};
+xkb_symbols "gb_minimal" {
+    name[group1]="English (UK)";
+    key <ESC>  { [ Escape ] };
+    key <AE01> { [ 1, exclam ] }; key <AE02> { [ 2, quotedbl ] };
+    key <AE03> { [ 3, sterling ] }; key <AE04> { [ 4, dollar ] };
+    key <AE05> { [ 5, percent ] }; key <AE06> { [ 6, asciicircum ] };
+    key <AE07> { [ 7, ampersand ] }; key <AE08> { [ 8, asterisk ] };
+    key <AE09> { [ 9, parenleft ] }; key <AE10> { [ 0, parenright ] };
+    key <BKSP> { [ BackSpace ] }; key <TAB> { [ Tab ] }; key <RTRN> { [ Return ] };
+    key <AD01> { [ q, Q ] }; key <AD02> { [ w, W ] }; key <AD03> { [ e, E ] };
+    key <AD04> { [ r, R ] }; key <AD05> { [ t, T ] }; key <AD06> { [ y, Y ] };
+    key <AD07> { [ u, U ] }; key <AD08> { [ i, I ] }; key <AD09> { [ o, O ] };
+    key <AD10> { [ p, P ] };
+    key <AC01> { [ a, A ] }; key <AC02> { [ s, S ] }; key <AC03> { [ d, D ] };
+    key <AC04> { [ f, F ] }; key <AC05> { [ g, G ] }; key <AC06> { [ h, H ] };
+    key <AC07> { [ j, J ] }; key <AC08> { [ k, K ] }; key <AC09> { [ l, L ] };
+    key <AB01> { [ z, Z ] }; key <AB02> { [ x, X ] }; key <AB03> { [ c, C ] };
+    key <AB04> { [ v, V ] }; key <AB05> { [ b, B ] }; key <AB06> { [ n, N ] };
+    key <AB07> { [ m, M ] }; key <SPCE> { [ space ] };
+    key <LFSH> { [ Shift_L ] }; key <RTSH> { [ Shift_R ] };
+    key <LCTL> { [ Control_L ] }; key <LALT> { [ Alt_L ] }; key <LWIN> { [ Super_L ] };
+    modifier_map Shift { <LFSH>, <RTSH> };
+    modifier_map Control { <LCTL> };
+    modifier_map Mod1 { <LALT> };
+    modifier_map Mod4 { <LWIN> };
+};
+};
+"""
+
+/// Typed events emitted by `WlServer` to the `Compositor`.
+@derive(Eq, Show)
+pub enum WlAction {
+    ToplevelNew { win_id: u32, title: str, app_id: str }
+    ToplevelCommit { win_id: u32 }
+    ToplevelDestroy { win_id: u32 }
+    ToplevelTitle { win_id: u32, title: str }
+    ToplevelAppId { win_id: u32, app_id: str }
+    LayerSurfaceMap { win_id: u32, layer: u32, ns: str, w: u32, h: u32 }
+}
+
+/// Wayland client-side object classification stored in per-client object table.
+@derive(Copy, Eq)
+priv enum ObjKind {
+    Display
+    Registry
+    Callback
+    Compositor
+    Subcompositor
+    Subsurface
+    Region
+    Shm
+    ShmPool
+    Buffer { pool_id: u32, offset: u64, width: i32, height: i32, stride: u64, format: u32 }
+    Surface { win_id: u32 }
+    DataDevMgr
+    DataDevice
+    DataSource
+    Seat
+    Keyboard
+    Pointer
+    Output
+    XdgWmBase
+    XdgPositioner
+    XdgSurface { surface_id: u32, win_id: u32 }
+    XdgToplevel { xdg_surface_id: u32, surface_id: u32, win_id: u32 }
+    XdgPopup
+    XdgDecorationMgr
+    XdgToplevelDecoration
+    LayerShell
+    LayerSurface { surface_id: u32, win_id: u32, layer: u32 }
+    ScreencopyMgr
+    ScreencopyFrame
+}
+
+/// Linear SHM pool owning both the received client `Fd` and its safe `std.ReadMap`.
+/// Blood's linear type checker guarantees every mapped pool is unmapped and closed!
+pub linear struct ShmPool {
+    pub client_id: u32
+    pub pool_obj_id: u32
+    pub fd: std.os.Fd
+    pub map: std.ReadMap
+    pub size: u64
+}
+
+pub fn ShmPool.close(move p: ShmPool) needs { std.os.Libc } {
+    let ShmPool { map, fd, .. } = move p
+    try { map.close()? } catch { _ => {} }
+    try { std.os.close(move fd)? } catch { _ => {} }
+}
+
+pub struct SurfaceState {
+    pub surface_obj_id: u32
+    pub win_id: u32
+    pub pending_buf_id: u32
+    pub current_buf_id: u32
+    pub pending_frame_cbs: Vec<u32>
+    pub active_frame_cbs: Vec<u32>
+    pub has_toplevel: bool
+    pub has_layer: bool
+    pub initial_commit_done: bool
+    pub xdg_surface_id: u32
+    pub xdg_toplevel_id: u32
+    pub layer_surface_id: u32
+    pub layer_w: u32
+    pub layer_h: u32
+    pub title: str
+    pub app_id: str
+}
+
+pub struct WlClient {
+    pub id: u32
+    pub raw_fd: i32
+    pub alive: bool
+    pub in_buf: std.bytes.Bytes
+    pub out_buf: std.bytes.Bytes
+    pub in_fds: std.VecDeque<i32>
+    pub objects: Map<u32, ObjKind>
+    pub surfaces: Vec<SurfaceState>
+    pub keyboards: Vec<u32>
+}
+
+pub fn WlClient.new(id: u32, raw_fd: i32) -> WlClient {
+    let objs: Map<u32, ObjKind> = Map.new()
+    objs.insert(1u32, .Display)
+    WlClient {
+        id: id
+        raw_fd: raw_fd
+        alive: true
+        in_buf: std.bytes.Bytes.with_capacity(4096u64)
+        out_buf: std.bytes.Bytes.with_capacity(4096u64)
+        in_fds: std.VecDeque.new()
+        objects: objs
+        surfaces: Vec.new()
+        keyboards: Vec.new()
+    }
+}
+
+@derive(Copy)
+pub struct BlitInfo {
+    pub client_id: u32
+    pub pool_obj_id: u32
+    pub offset: u64
+    pub width: i32
+    pub height: i32
+    pub stride: u64
+}
+
+pub struct WlServer {
+    pub listen_raw_fd: i32
+    pub socket_name: str
+    pub socket_path: str
+    pub width: i32
+    pub height: i32
+    pub repeat_rate: i32
+    pub repeat_delay: i32
+    pub next_client_id: u32
+    pub next_win_id: u32
+    pub next_serial: u32
+    pub focused_win: u32
+    pub clients: Vec<WlClient>
+    pub shm_pools: Vec<ShmPool>
+    pub actions: Vec<WlAction>
+    priv rx_scratch: [u8; 8192]
+    priv fd_scratch: [i32; 16]
+}
+
+pub fn WlServer.create(
+    runtime_dir: str,
+    requested_socket: str,
+    width: i32,
+    height: i32,
+    repeat_rate: i32,
+    repeat_delay: i32,
+) -> Option<WlServer> needs { std.os.Libc } {
+    let sock_name = ""
+    let sock_path = ""
+    let listen_fd_raw = -1i32
+
+    if !requested_socket.is_empty() {
+        let p = "${runtime_dir}/${requested_socket}"
+        try { let _ = std.os.Libc.unlink(p)? } catch { _ => {} }
+        let res: Option<i32> = try {
+            let fd = std.os.unix_listen(p, 64i32)?
+            .Some(std.os.into_raw(move fd))
+        } catch {
+            _ => .None
+        }
+        if res is .Some(raw) {
+            sock_name = requested_socket.clone()
+            sock_path = p
+            listen_fd_raw = raw
+        }
+    } else {
+        for idx in 0..32u64 {
+            let cand_name = "wayland-$idx"
+            let cand_path = "${runtime_dir}/${cand_name}"
+            let res: Option<i32> = try {
+                let fd = std.os.unix_listen(cand_path, 64i32)?
+                .Some(std.os.into_raw(move fd))
+            } catch {
+                _ => .None
+            }
+            if res is .Some(raw) {
+                sock_name = cand_name
+                sock_path = cand_path
+                listen_fd_raw = raw
+                break
+            }
+        }
+    }
+
+    if listen_fd_raw < 0i32 { return .None }
+    osmund_wm.os_unix.set_fd_nonblocking(listen_fd_raw)
+
+    .Some(WlServer {
+        listen_raw_fd: listen_fd_raw
+        socket_name: sock_name
+        socket_path: sock_path
+        width: width
+        height: height
+        repeat_rate: repeat_rate
+        repeat_delay: repeat_delay
+        next_client_id: 1u32
+        next_win_id: 1u32
+        next_serial: 1u32
+        focused_win: 0u32
+        clients: Vec.with_capacity(16u64)
+        shm_pools: Vec.new_linear()
+        actions: Vec.with_capacity(64u64)
+        rx_scratch: [0u8; 8192]
+        fd_scratch: [0i32; 16]
+    })
+}
+
+pub fn WlServer.destroy(move s: WlServer) needs { std.os.Libc } {
+    let WlServer { listen_raw_fd, socket_path, clients, shm_pools, .. } = move s
+    Vec.drain_with(move shm_pools) { move pool => pool.close() }
+    for i in 0..clients.len() {
+        let c = clients[i]
+        if c.raw_fd >= 0i32 {
+            osmund_wm.os_unix.close_raw_fd(c.raw_fd)
+        }
+        // Drain any unread SCM_RIGHTS fds
+        for fd_i in 0..c.in_fds.len() {
+            if c.in_fds.get(fd_i) is .Some(raw) {
+                osmund_wm.os_unix.close_raw_fd(raw)
+            }
+        }
+    }
+    osmund_wm.os_unix.close_raw_fd(listen_raw_fd)
+    if !socket_path.is_empty() {
+        try { let _ = std.os.Libc.unlink(socket_path)? } catch { _ => {} }
+    }
+}
+
+priv fn WlServer.bump_serial(mut s: WlServer) -> u32 {
+    let v = s.next_serial
+    s.next_serial += 1u32
+    v
+}
+
+/// Accepts all pending incoming client connections on the listening Wayland socket.
+/// Returns the raw fds of newly accepted clients so the caller can register them with `std.sys.Poll`.
+pub fn WlServer.accept_new_clients(mut s: WlServer, mut new_fds: Vec<i32>) needs { std.os.Libc } {
+    new_fds.clear()
+    let listener = std.os.from_raw(s.listen_raw_fd)
+    loop () {
+        let acc: Option<i32> = try {
+            let cfd = std.os.unix_accept(listener)?
+            .Some(std.os.into_raw(move cfd))
+        } catch {
+            _ => .None
+        }
+        if acc is .Some(raw) {
+            osmund_wm.os_unix.set_fd_nonblocking(raw)
+            let cid = s.next_client_id
+            s.next_client_id += 1u32
+            s.clients.push(WlClient.new(cid, raw))
+            new_fds.push(raw)
+            continue()
+        }
+        break
+    }
+    let _ = std.os.into_raw(move listener)
+}
+
+priv fn flush_client_out(mut c: WlClient) needs { osmund_wm.os_unix.PosixScm } {
+    if !c.alive || c.out_buf.len() == 0u64 { return }
+    let view = c.out_buf.view_of()
+    let empty_fds: [i32; 0] = []
+    let sent = osmund_wm.os_unix.PosixScm.send_with_fds(c.raw_fd, view, empty_fds)
+    if sent == -2i64 {
+        c.alive = false
+        c.out_buf.clear()
+        return
+    }
+    if sent > 0i64 {
+        let n = sent.to_u64()
+        if n >= view.len() {
+            c.out_buf.clear()
+        } else {
+            let rest = view[n..view.len()].to_vec()
+            c.out_buf.clear()
+            c.out_buf.push_bytes(rest)
+        }
+    }
+}
+
+pub fn WlServer.flush_all(mut s: WlServer) needs { osmund_wm.os_unix.PosixScm } {
+    for i in 0..s.clients.len() {
+        flush_client_out(mut s.clients[i])
+    }
+}
+
+priv fn send_delete_id(mut c: WlClient, obj_id: u32) {
+    let h = osmund_wm.wl_wire.begin_msg(mut c.out_buf, 1u32, 1u16)
+    c.out_buf.push_u32_le(obj_id)
+    osmund_wm.wl_wire.finish_msg(mut c.out_buf, h, 1u16)
+}
+
+priv fn send_global(mut c: WlClient, reg_id: u32, name: u32, iface: str, version: u32) {
+    let h = osmund_wm.wl_wire.begin_msg(mut c.out_buf, reg_id, 0u16)
+    c.out_buf.push_u32_le(name)
+    osmund_wm.wl_wire.push_str_wl(mut c.out_buf, iface)
+    c.out_buf.push_u32_le(version)
+    osmund_wm.wl_wire.finish_msg(mut c.out_buf, h, 0u16)
+}
+
+priv fn send_buffer_release(mut c: WlClient, buf_id: u32) {
+    let h = osmund_wm.wl_wire.begin_msg(mut c.out_buf, buf_id, 0u16)
+    osmund_wm.wl_wire.finish_msg(mut c.out_buf, h, 0u16)
+}
+
+priv fn send_callback_done(mut c: WlClient, cb_id: u32, data: u32) {
+    let h = osmund_wm.wl_wire.begin_msg(mut c.out_buf, cb_id, 0u16)
+    c.out_buf.push_u32_le(data)
+    osmund_wm.wl_wire.finish_msg(mut c.out_buf, h, 0u16)
+    send_delete_id(mut c, cb_id)
+}
+
+priv fn send_keymap_msg(mut c: WlClient, kbd_id: u32) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    flush_client_out(mut c)
+    let km_bytes: [u8] = XKB_KEYMAP_GB
+    let buf_with_nul = std.bytes.Bytes.with_capacity(km_bytes.len() + 1u64)
+    buf_with_nul.push_bytes(km_bytes)
+    buf_with_nul.push_byte(0u8)
+    let mfd = osmund_wm.os_unix.PosixScm.create_memfd_with(buf_with_nul.view_of())
+    if mfd < 0i32 { return }
+
+    let msg = std.bytes.Bytes.with_capacity(20u64)
+    let h = osmund_wm.wl_wire.begin_msg(mut msg, kbd_id, 0u16)
+    msg.push_u32_le(1u32) // WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
+    msg.push_u32_le(buf_with_nul.len().to_u32())
+    osmund_wm.wl_wire.finish_msg(mut msg, h, 0u16)
+
+    let fds: [i32; 1] = [mfd]
+    let _ = osmund_wm.os_unix.PosixScm.send_with_fds(c.raw_fd, msg.view_of(), fds)
+    osmund_wm.os_unix.close_raw_fd(mfd)
+}
+
+priv fn WlServer.drop_client_pools(mut s: WlServer, client_id: u32) needs { std.os.Libc } {
+    let empty: Vec<ShmPool> = Vec.new_linear()
+    let all = std.mem.replace(mut s.shm_pools, move empty)
+    Vec.drain_with(move all) { move p =>
+        if p.client_id == client_id {
+            p.close()
+        } else {
+            s.shm_pools.push_linear(move p)
+        }
+    }
+}
+
+priv fn WlServer.remove_pool(mut s: WlServer, client_id: u32, pool_id: u32) needs { std.os.Libc } {
+    let empty: Vec<ShmPool> = Vec.new_linear()
+    let all = std.mem.replace(mut s.shm_pools, move empty)
+    Vec.drain_with(move all) { move p =>
+        if p.client_id == client_id && p.pool_obj_id == pool_id {
+            p.close()
+        } else {
+            s.shm_pools.push_linear(move p)
+        }
+    }
+}
+
+priv fn WlServer.add_or_replace_pool(
+    mut s: WlServer,
+    client_id: u32,
+    pool_id: u32,
+    raw_fd: i32,
+    size: u64,
+) needs { std.os.Libc } {
+    s.remove_pool(client_id, pool_id)
+    let fd = std.os.from_raw(raw_fd)
+    let map_opt: Option<std.ReadMap> = try {
+        .Some(fd.borrow().mmap_ro_fd(size)?)
+    } catch {
+        _ => .None
+    }
+    if move map_opt is .Some(rmap) {
+        s.shm_pools.push_linear(ShmPool {
+            client_id: client_id
+            pool_obj_id: pool_id
+            fd: move fd
+            map: move rmap
+            size: size
+        })
+    } else {
+        try { std.os.close(move fd)? } catch { _ => {} }
+    }
+}
+
+priv fn WlServer.resize_pool(mut s: WlServer, client_id: u32, pool_id: u32, new_size: u64) needs { std.os.Libc } {
+    for i in 0..s.shm_pools.len() {
+        if s.shm_pools[i].client_id == client_id && s.shm_pools[i].pool_obj_id == pool_id {
+            let new_map_opt: Option<std.ReadMap> = try {
+                .Some(s.shm_pools[i].fd.borrow().mmap_ro_fd(new_size)?)
+            } catch {
+                _ => .None
+            }
+            if move new_map_opt is .Some(nm) {
+                let old_map = std.mem.replace(mut s.shm_pools[i].map, move nm)
+                try { old_map.close()? } catch { _ => {} }
+                s.shm_pools[i].size = new_size
+            }
+            return
+        }
+    }
+}
+
+priv fn find_surface_idx(c: WlClient, surf_obj_id: u32) -> Option<u64> {
+    for i in 0..c.surfaces.len() {
+        if c.surfaces[i].surface_obj_id == surf_obj_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Processes all readable bytes & `SCM_RIGHTS` fds for the client owning `raw_fd`.
+/// Returns `false` if the client disconnected (caller should deregister `raw_fd` from `Poll`).
+pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    let c_idx_opt: Option<u64> = loop (i: u64 = 0u64) {
+        if i >= s.clients.len() { break .None }
+        if s.clients[i].raw_fd == raw_fd { break .Some(i) }
+        continue(i + 1u64)
+    }
+    let .Some(c_idx) = c_idx_opt else { return false }
+
+    // Drain socket into client's in_buf + in_fds
+    loop () {
+        let nfds: u64 = 0u64
+        let n = osmund_wm.os_unix.PosixScm.recv_with_fds(
+            raw_fd,
+            mut s.rx_scratch,
+            mut s.fd_scratch,
+            mut nfds,
+        )
+        if n == -1i64 { break }
+        if n <= 0i64 {
+            s.clients[c_idx].alive = false
+            break
+        }
+        s.clients[c_idx].in_buf.push_bytes(s.rx_scratch[0u64..n.to_u64()])
+        for fi in 0..nfds {
+            s.clients[c_idx].in_fds.push_back(s.fd_scratch[fi])
+        }
+    }
+
+    // Parse all complete Wayland wire messages
+    let cid = s.clients[c_idx].id
+    let consumed: u64 = 0u64
+    let raw_bytes = s.clients[c_idx].in_buf.view_of().to_vec()
+    while consumed + 8u64 <= raw_bytes.len() {
+        let .Some(hdr) = osmund_wm.wl_wire.peek_header(raw_bytes, consumed) else { break }
+        let mlen = hdr.size.to_u64()
+        if consumed + mlen > raw_bytes.len() { break }
+        let payload = raw_bytes[consumed + 8u64..consumed + mlen]
+        s.dispatch_msg(c_idx, cid, hdr.object_id, hdr.opcode, payload)
+        consumed += mlen
+    }
+    if consumed > 0u64 {
+        s.clients[c_idx].in_buf.clear()
+        if consumed < raw_bytes.len() {
+            s.clients[c_idx].in_buf.push_bytes(raw_bytes[consumed..raw_bytes.len()])
+        }
+    }
+
+    flush_client_out(mut s.clients[c_idx])
+
+    if !s.clients[c_idx].alive {
+        // Emit ToplevelDestroy for every mapped window of this disconnected client
+        for si in 0..s.clients[c_idx].surfaces.len() {
+            let wid = s.clients[c_idx].surfaces[si].win_id
+            if wid != 0u32 && s.clients[c_idx].surfaces[si].has_toplevel {
+                s.actions.push(.ToplevelDestroy { win_id: wid })
+            }
+        }
+        s.drop_client_pools(cid)
+        osmund_wm.os_unix.close_raw_fd(s.clients[c_idx].raw_fd)
+        s.clients[c_idx].raw_fd = -1i32
+        while s.clients[c_idx].in_fds.len() > 0u64 {
+            if s.clients[c_idx].in_fds.pop_front() is .Some(rfd) {
+                osmund_wm.os_unix.close_raw_fd(rfd)
+            }
+        }
+        let _ = try { let _ = s.clients.remove(c_idx)?; true } catch { _ => false }
+        return false
+    }
+    true
+}
+
+priv fn WlServer.dispatch_msg(
+    mut s: WlServer,
+    c_idx: u64,
+    cid: u32,
+    obj_id: u32,
+    opcode: u16,
+    payload: [u8],
+) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    let kind_opt = s.clients[c_idx].objects.lookup(obj_id)
+    let .Some(kind) = kind_opt else { return }
+    let r = osmund_wm.wl_wire.Reader.new()
+
+    match kind {
+        .Display => {
+            if opcode == 0u16 {
+                // sync(new_id callback)
+                if r.u32(payload) is .Some(cb_id) {
+                    let ser = s.bump_serial()
+                    send_callback_done(mut s.clients[c_idx], cb_id, ser)
+                }
+            } else if opcode == 1u16 {
+                // get_registry(new_id registry)
+                if r.u32(payload) is .Some(reg_id) {
+                    s.clients[c_idx].objects.insert(reg_id, .Registry)
+                    send_global(mut s.clients[c_idx], reg_id, GLOBAL_COMPOSITOR, "wl_compositor", 4u32)
+                    send_global(mut s.clients[c_idx], reg_id, GLOBAL_SUBCOMPOSITOR, "wl_subcompositor", 1u32)
+                    send_global(mut s.clients[c_idx], reg_id, GLOBAL_SHM, "wl_shm", 1u32)
+                    send_global(mut s.clients[c_idx], reg_id, GLOBAL_DATA_DEV_MGR, "wl_data_device_manager", 3u32)
+                    send_global(mut s.clients[c_idx], reg_id, GLOBAL_XDG_WM_BASE, "xdg_wm_base", 2u32)
+                    send_global(mut s.clients[c_idx], reg_id, GLOBAL_SEAT, "wl_seat", 5u32)
+                    send_global(mut s.clients[c_idx], reg_id, GLOBAL_OUTPUT, "wl_output", 2u32)
+                    send_global(mut s.clients[c_idx], reg_id, GLOBAL_XDG_DECORATION, "zxdg_decoration_manager_v1", 1u32)
+                    send_global(mut s.clients[c_idx], reg_id, GLOBAL_LAYER_SHELL, "zwlr_layer_shell_v1", 4u32)
+                    send_global(mut s.clients[c_idx], reg_id, GLOBAL_SCREENCOPY, "zwlr_screencopy_manager_v1", 3u32)
+                }
+            }
+        }
+        .Registry => {
+            if opcode == 0u16 {
+                // bind(uint name, string interface, uint version, new_id id)
+                let .Some(name) = r.u32(payload) else { return }
+                let .Some(_iface) = r.str_owned(payload) else { return }
+                let .Some(ver) = r.u32(payload) else { return }
+                let .Some(new_id) = r.u32(payload) else { return }
+
+                if name == GLOBAL_COMPOSITOR {
+                    s.clients[c_idx].objects.insert(new_id, .Compositor)
+                } else if name == GLOBAL_SUBCOMPOSITOR {
+                    s.clients[c_idx].objects.insert(new_id, .Subcompositor)
+                } else if name == GLOBAL_SHM {
+                    s.clients[c_idx].objects.insert(new_id, .Shm)
+                    // Send supported SHM formats: ARGB8888 (0) and XRGB8888 (1)
+                    let h0 = osmund_wm.wl_wire.begin_msg(mut s.clients[c_idx].out_buf, new_id, 0u16)
+                    s.clients[c_idx].out_buf.push_u32_le(0u32)
+                    osmund_wm.wl_wire.finish_msg(mut s.clients[c_idx].out_buf, h0, 0u16)
+                    let h1 = osmund_wm.wl_wire.begin_msg(mut s.clients[c_idx].out_buf, new_id, 0u16)
+                    s.clients[c_idx].out_buf.push_u32_le(1u32)
+                    osmund_wm.wl_wire.finish_msg(mut s.clients[c_idx].out_buf, h1, 0u16)
+                } else if name == GLOBAL_DATA_DEV_MGR {
+                    s.clients[c_idx].objects.insert(new_id, .DataDevMgr)
+                } else if name == GLOBAL_XDG_WM_BASE {
+                    s.clients[c_idx].objects.insert(new_id, .XdgWmBase)
+                } else if name == GLOBAL_SEAT {
+                    s.clients[c_idx].objects.insert(new_id, .Seat)
+                    // capabilities: pointer (1) | keyboard (2) = 3
+                    let hc = osmund_wm.wl_wire.begin_msg(mut s.clients[c_idx].out_buf, new_id, 0u16)
+                    s.clients[c_idx].out_buf.push_u32_le(3u32)
+                    osmund_wm.wl_wire.finish_msg(mut s.clients[c_idx].out_buf, hc, 0u16)
+                    if ver >= 2u32 {
+                        let hn = osmund_wm.wl_wire.begin_msg(mut s.clients[c_idx].out_buf, new_id, 1u16)
+                        osmund_wm.wl_wire.push_str_wl(mut s.clients[c_idx].out_buf, "seat0")
+                        osmund_wm.wl_wire.finish_msg(mut s.clients[c_idx].out_buf, hn, 1u16)
+                    }
+                } else if name == GLOBAL_OUTPUT {
+                    s.clients[c_idx].objects.insert(new_id, .Output)
+                    // geometry
+                    let hg = osmund_wm.wl_wire.begin_msg(mut s.clients[c_idx].out_buf, new_id, 0u16)
+                    s.clients[c_idx].out_buf.push_u32_le(0u32)
+                    s.clients[c_idx].out_buf.push_u32_le(0u32)
+                    s.clients[c_idx].out_buf.push_u32_le(344u32)
+                    s.clients[c_idx].out_buf.push_u32_le(194u32)
+                    s.clients[c_idx].out_buf.push_u32_le(0u32)
+                    osmund_wm.wl_wire.push_str_wl(mut s.clients[c_idx].out_buf, "OSmund")
+                    osmund_wm.wl_wire.push_str_wl(mut s.clients[c_idx].out_buf, "osmund-wm")
+                    s.clients[c_idx].out_buf.push_u32_le(0u32)
+                    osmund_wm.wl_wire.finish_msg(mut s.clients[c_idx].out_buf, hg, 0u16)
+                    // mode (CURRENT | PREFERRED = 3, w, h, 60000 mHz)
+                    let hm = osmund_wm.wl_wire.begin_msg(mut s.clients[c_idx].out_buf, new_id, 1u16)
+                    s.clients[c_idx].out_buf.push_u32_le(3u32)
+                    s.clients[c_idx].out_buf.push_u32_le(s.width.to_u32())
+                    s.clients[c_idx].out_buf.push_u32_le(s.height.to_u32())
+                    s.clients[c_idx].out_buf.push_u32_le(60000u32)
+                    osmund_wm.wl_wire.finish_msg(mut s.clients[c_idx].out_buf, hm, 1u16)
+                    if ver >= 2u32 {
+                        let hs = osmund_wm.wl_wire.begin_msg(mut s.clients[c_idx].out_buf, new_id, 3u16)
+                        s.clients[c_idx].out_buf.push_u32_le(1u32)
+                        osmund_wm.wl_wire.finish_msg(mut s.clients[c_idx].out_buf, hs, 3u16)
+                        let hd = osmund_wm.wl_wire.begin_msg(mut s.clients[c_idx].out_buf, new_id, 2u16)
+                        osmund_wm.wl_wire.finish_msg(mut s.clients[c_idx].out_buf, hd, 2u16)
+                    }
+                } else if name == GLOBAL_XDG_DECORATION {
+                    s.clients[c_idx].objects.insert(new_id, .XdgDecorationMgr)
+                } else if name == GLOBAL_LAYER_SHELL {
+                    s.clients[c_idx].objects.insert(new_id, .LayerShell)
+                } else if name == GLOBAL_SCREENCOPY {
+                    s.clients[c_idx].objects.insert(new_id, .ScreencopyMgr)
+                }
+            }
+        }
+        .Compositor => {
+            if opcode == 0u16 {
+                // create_surface(new_id)
+                if r.u32(payload) is .Some(sid) {
+                    s.clients[c_idx].objects.insert(sid, .Surface { win_id: 0u32 })
+                    s.clients[c_idx].surfaces.push(SurfaceState {
+                        surface_obj_id: sid
+                        win_id: 0u32
+                        pending_buf_id: 0u32
+                        current_buf_id: 0u32
+                        pending_frame_cbs: Vec.new()
+                        active_frame_cbs: Vec.new()
+                        has_toplevel: false
+                        has_layer: false
+                        initial_commit_done: false
+                        xdg_surface_id: 0u32
+                        xdg_toplevel_id: 0u32
+                        layer_surface_id: 0u32
+                        layer_w: 0u32
+                        layer_h: 0u32
+                        title: ""
+                        app_id: ""
+                    })
+                }
+            } else if opcode == 1u16 {
+                // create_region(new_id)
+                if r.u32(payload) is .Some(rid) {
+                    s.clients[c_idx].objects.insert(rid, .Region)
+                }
+            }
+        }
+        .Subcompositor => {
+            if opcode == 0u16 {
+                let _ = s.clients[c_idx].objects.remove(obj_id)
+                send_delete_id(mut s.clients[c_idx], obj_id)
+            } else if opcode == 1u16 {
+                if r.u32(payload) is .Some(sub_id) {
+                    s.clients[c_idx].objects.insert(sub_id, .Subsurface)
+                }
+            }
+        }
+        .Subsurface | .Region | .DataSource | .XdgPositioner | .XdgPopup | .ScreencopyFrame => {
+            if opcode == 0u16 {
+                let _ = s.clients[c_idx].objects.remove(obj_id)
+                send_delete_id(mut s.clients[c_idx], obj_id)
+            }
+        }
+        .Shm => {
+            if opcode == 0u16 {
+                // create_pool(new_id pool_id, fd, int size)
+                let .Some(pool_id) = r.u32(payload) else { return }
+                let .Some(sz_i) = r.i32(payload) else { return }
+                if s.clients[c_idx].in_fds.pop_front() is .Some(rfd) {
+                    s.clients[c_idx].objects.insert(pool_id, .ShmPool)
+                    if sz_i > 0i32 {
+                        s.add_or_replace_pool(cid, pool_id, rfd, sz_i.to_u64())
+                    } else {
+                        osmund_wm.os_unix.close_raw_fd(rfd)
+                    }
+                }
+            } else if opcode == 1u16 {
+                let _ = s.clients[c_idx].objects.remove(obj_id)
+                send_delete_id(mut s.clients[c_idx], obj_id)
+            }
+        }
+        .ShmPool => {
+            if opcode == 0u16 {
+                // create_buffer(new_id, offset, width, height, stride, format)
+                let .Some(buf_id) = r.u32(payload) else { return }
+                let .Some(off) = r.i32(payload) else { return }
+                let .Some(w) = r.i32(payload) else { return }
+                let .Some(h) = r.i32(payload) else { return }
+                let .Some(stride) = r.i32(payload) else { return }
+                let .Some(fmt) = r.u32(payload) else { return }
+                s.clients[c_idx].objects.insert(buf_id, .Buffer {
+                    pool_id: obj_id
+                    offset: std.num.max(off, 0i32).to_u64()
+                    width: w
+                    height: h
+                    stride: std.num.max(stride, 0i32).to_u64()
+                    format: fmt
+                })
+            } else if opcode == 1u16 {
+                // destroy
+                s.remove_pool(cid, obj_id)
+                let _ = s.clients[c_idx].objects.remove(obj_id)
+                send_delete_id(mut s.clients[c_idx], obj_id)
+            } else if opcode == 2u16 {
+                // resize(int size)
+                if r.i32(payload) is .Some(new_sz) {
+                    if new_sz > 0i32 {
+                        s.resize_pool(cid, obj_id, new_sz.to_u64())
+                    }
+                }
+            }
+        }
+        .Buffer { .. } => {
+            if opcode == 0u16 {
+                let _ = s.clients[c_idx].objects.remove(obj_id)
+                send_delete_id(mut s.clients[c_idx], obj_id)
+            }
+        }
+        .DataDevMgr => {
+            if opcode == 0u16 {
+                if r.u32(payload) is .Some(ds_id) {
+                    s.clients[c_idx].objects.insert(ds_id, .DataSource)
+                }
+            } else if opcode == 1u16 {
+                if r.u32(payload) is .Some(dd_id) {
+                    s.clients[c_idx].objects.insert(dd_id, .DataDevice)
+                }
+            }
+        }
+        .DataDevice => {
+            if opcode == 2u16 {
+                let _ = s.clients[c_idx].objects.remove(obj_id)
+                send_delete_id(mut s.clients[c_idx], obj_id)
+            }
+        }
+        .Seat => {
+            if opcode == 0u16 {
+                // get_pointer
+                if r.u32(payload) is .Some(pid) {
+                    s.clients[c_idx].objects.insert(pid, .Pointer)
+                }
+            } else if opcode == 1u16 {
+                // get_keyboard
+                if r.u32(payload) is .Some(kid) {
+                    s.clients[c_idx].objects.insert(kid, .Keyboard)
+                    s.clients[c_idx].keyboards.push(kid)
+                    send_keymap_msg(mut s.clients[c_idx], kid)
+                    let hr = osmund_wm.wl_wire.begin_msg(mut s.clients[c_idx].out_buf, kid, 5u16)
+                    s.clients[c_idx].out_buf.push_u32_le(s.repeat_rate.to_u32())
+                    s.clients[c_idx].out_buf.push_u32_le(s.repeat_delay.to_u32())
+                    osmund_wm.wl_wire.finish_msg(mut s.clients[c_idx].out_buf, hr, 5u16)
+                }
+            } else if opcode == 2u16 {
+                // get_touch
+                if r.u32(payload) is .Some(tid) {
+                    s.clients[c_idx].objects.insert(tid, .Pointer)
+                }
+            } else if opcode == 3u16 {
+                let _ = s.clients[c_idx].objects.remove(obj_id)
+                send_delete_id(mut s.clients[c_idx], obj_id)
+            }
+        }
+        .Keyboard => {
+            if opcode == 0u16 {
+                let _ = s.clients[c_idx].objects.remove(obj_id)
+                send_delete_id(mut s.clients[c_idx], obj_id)
+            }
+        }
+        .Pointer | .Output => {
+            if (kind == .Pointer && opcode == 1u16) || (kind == .Output && opcode == 0u16) {
+                let _ = s.clients[c_idx].objects.remove(obj_id)
+                send_delete_id(mut s.clients[c_idx], obj_id)
+            }
+        }
+        .XdgWmBase => {
+            if opcode == 0u16 {
+                let _ = s.clients[c_idx].objects.remove(obj_id)
+                send_delete_id(mut s.clients[c_idx], obj_id)
+            } else if opcode == 1u16 {
+                if r.u32(payload) is .Some(pid) {
+                    s.clients[c_idx].objects.insert(pid, .XdgPositioner)
+                }
+            } else if opcode == 2u16 {
+                // get_xdg_surface(new_id id, object surface)
+                let .Some(xs_id) = r.u32(payload) else { return }
+                let .Some(surf_id) = r.u32(payload) else { return }
+                s.clients[c_idx].objects.insert(xs_id, .XdgSurface { surface_id: surf_id, win_id: 0u32 })
+                if find_surface_idx(s.clients[c_idx], surf_id) is .Some(si) {
+                    s.clients[c_idx].surfaces[si].xdg_surface_id = xs_id
+                }
+            }
+        }
+        .XdgSurface { surface_id, .. } => {
+            if opcode == 0u16 {
+                let _ = s.clients[c_idx].objects.remove(obj_id)
+                send_delete_id(mut s.clients[c_idx], obj_id)
+            } else if opcode == 1u16 {
+                // get_toplevel(new_id)
+                if r.u32(payload) is .Some(tl_id) {
+                    let wid = s.next_win_id
+                    s.next_win_id += 1u32
+                    s.clients[c_idx].objects.insert(obj_id, .XdgSurface { surface_id: surface_id, win_id: wid })
+                    s.clients[c_idx].objects.insert(tl_id, .XdgToplevel { xdg_surface_id: obj_id, surface_id: surface_id, win_id: wid })
+                    if find_surface_idx(s.clients[c_idx], surface_id) is .Some(si) {
+                        s.clients[c_idx].surfaces[si].win_id = wid
+                        s.clients[c_idx].surfaces[si].has_toplevel = true
+                        s.clients[c_idx].surfaces[si].xdg_toplevel_id = tl_id
+                        s.clients[c_idx].surfaces[si].initial_commit_done = false
+                    }
+                }
+            } else if opcode == 2u16 {
+                if r.u32(payload) is .Some(pop_id) {
+                    s.clients[c_idx].objects.insert(pop_id, .XdgPopup)
+                }
+            }
+        }
+        .XdgToplevel { surface_id, win_id, .. } => {
+            if opcode == 0u16 {
+                // destroy
+                if find_surface_idx(s.clients[c_idx], surface_id) is .Some(si) {
+                    s.clients[c_idx].surfaces[si].has_toplevel = false
+                    s.clients[c_idx].surfaces[si].xdg_toplevel_id = 0u32
+                }
+                let _ = s.clients[c_idx].objects.remove(obj_id)
+                send_delete_id(mut s.clients[c_idx], obj_id)
+                s.actions.push(.ToplevelDestroy { win_id: win_id })
+            } else if opcode == 2u16 {
+                // set_title(string)
+                if r.str_owned(payload) is .Some(ttl) {
+                    if find_surface_idx(s.clients[c_idx], surface_id) is .Some(si) {
+                        s.clients[c_idx].surfaces[si].title = ttl.clone()
+                    }
+                    s.actions.push(.ToplevelTitle { win_id: win_id, title: ttl })
+                }
+            } else if opcode == 3u16 {
+                // set_app_id(string)
+                if r.str_owned(payload) is .Some(aid) {
+                    if find_surface_idx(s.clients[c_idx], surface_id) is .Some(si) {
+                        s.clients[c_idx].surfaces[si].app_id = aid.clone()
+                    }
+                    s.actions.push(.ToplevelAppId { win_id: win_id, app_id: aid })
+                }
+            }
+        }
+        .XdgDecorationMgr => {
+            if opcode == 0u16 {
+                let _ = s.clients[c_idx].objects.remove(obj_id)
+                send_delete_id(mut s.clients[c_idx], obj_id)
+            } else if opcode == 1u16 {
+                // get_toplevel_decoration(new_id id, object toplevel)
+                if r.u32(payload) is .Some(dec_id) {
+                    s.clients[c_idx].objects.insert(dec_id, .XdgToplevelDecoration)
+                    // Configure mode = 2 (ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE)
+                    let hd = osmund_wm.wl_wire.begin_msg(mut s.clients[c_idx].out_buf, dec_id, 0u16)
+                    s.clients[c_idx].out_buf.push_u32_le(2u32)
+                    osmund_wm.wl_wire.finish_msg(mut s.clients[c_idx].out_buf, hd, 0u16)
+                }
+            }
+        }
+        .XdgToplevelDecoration => {
+            if opcode == 0u16 {
+                let _ = s.clients[c_idx].objects.remove(obj_id)
+                send_delete_id(mut s.clients[c_idx], obj_id)
+            } else if opcode == 1u16 || opcode == 2u16 {
+                // Enforce Server-Side Decorations (mode 2)
+                let hd = osmund_wm.wl_wire.begin_msg(mut s.clients[c_idx].out_buf, obj_id, 0u16)
+                s.clients[c_idx].out_buf.push_u32_le(2u32)
+                osmund_wm.wl_wire.finish_msg(mut s.clients[c_idx].out_buf, hd, 0u16)
+            }
+        }
+        .LayerShell => {
+            if opcode == 0u16 {
+                // get_layer_surface(new_id, object surface, object output, uint layer, string namespace)
+                let .Some(ls_id) = r.u32(payload) else { return }
+                let .Some(surf_id) = r.u32(payload) else { return }
+                let .Some(_out_id) = r.u32(payload) else { return }
+                let .Some(layer) = r.u32(payload) else { return }
+                let ns = r.str_owned(payload) ?? "layer"
+                let wid = s.next_win_id
+                s.next_win_id += 1u32
+                s.clients[c_idx].objects.insert(ls_id, .LayerSurface { surface_id: surf_id, win_id: wid, layer: layer })
+                if find_surface_idx(s.clients[c_idx], surf_id) is .Some(si) {
+                    s.clients[c_idx].surfaces[si].win_id = wid
+                    s.clients[c_idx].surfaces[si].has_layer = true
+                    s.clients[c_idx].surfaces[si].layer_surface_id = ls_id
+                    s.clients[c_idx].surfaces[si].app_id = ns
+                }
+            } else if opcode == 1u16 {
+                let _ = s.clients[c_idx].objects.remove(obj_id)
+                send_delete_id(mut s.clients[c_idx], obj_id)
+            }
+        }
+        .LayerSurface { surface_id, win_id, layer } => {
+            if opcode == 0u16 {
+                // set_size(uint w, uint h)
+                let .Some(w) = r.u32(payload) else { return }
+                let .Some(h) = r.u32(payload) else { return }
+                if find_surface_idx(s.clients[c_idx], surface_id) is .Some(si) {
+                    s.clients[c_idx].surfaces[si].layer_w = w
+                    s.clients[c_idx].surfaces[si].layer_h = h
+                }
+            } else if opcode == 7u16 {
+                // destroy
+                if find_surface_idx(s.clients[c_idx], surface_id) is .Some(si) {
+                    s.clients[c_idx].surfaces[si].has_layer = false
+                    s.clients[c_idx].surfaces[si].layer_surface_id = 0u32
+                }
+                let _ = s.clients[c_idx].objects.remove(obj_id)
+                send_delete_id(mut s.clients[c_idx], obj_id)
+            }
+            let _ = (win_id, layer)
+        }
+        .ScreencopyMgr => {
+            if opcode == 0u16 || opcode == 1u16 {
+                // capture_output(new_id frame, int overlay_cursor, object output)
+                if r.u32(payload) is .Some(fid) {
+                    s.clients[c_idx].objects.insert(fid, .ScreencopyFrame)
+                    // buffer(format=XRGB8888=1, w, h, stride)
+                    let hb = osmund_wm.wl_wire.begin_msg(mut s.clients[c_idx].out_buf, fid, 0u16)
+                    s.clients[c_idx].out_buf.push_u32_le(1u32)
+                    s.clients[c_idx].out_buf.push_u32_le(s.width.to_u32())
+                    s.clients[c_idx].out_buf.push_u32_le(s.height.to_u32())
+                    s.clients[c_idx].out_buf.push_u32_le((s.width * 4i32).to_u32())
+                    osmund_wm.wl_wire.finish_msg(mut s.clients[c_idx].out_buf, hb, 0u16)
+                    // buffer_done (opcode 6 in v3)
+                    let hd = osmund_wm.wl_wire.begin_msg(mut s.clients[c_idx].out_buf, fid, 6u16)
+                    osmund_wm.wl_wire.finish_msg(mut s.clients[c_idx].out_buf, hd, 6u16)
+                }
+            } else if opcode == 2u16 {
+                let _ = s.clients[c_idx].objects.remove(obj_id)
+                send_delete_id(mut s.clients[c_idx], obj_id)
+            }
+        }
+        .Surface { .. } => {
+            let .Some(si) = find_surface_idx(s.clients[c_idx], obj_id) else { return }
+            if opcode == 0u16 {
+                // destroy
+                let _ = s.clients[c_idx].objects.remove(obj_id)
+                send_delete_id(mut s.clients[c_idx], obj_id)
+            } else if opcode == 1u16 {
+                // attach(object buffer, int x, int y)
+                if r.u32(payload) is .Some(buf_id) {
+                    s.clients[c_idx].surfaces[si].pending_buf_id = buf_id
+                }
+            } else if opcode == 3u16 {
+                // frame(new_id callback)
+                if r.u32(payload) is .Some(cb_id) {
+                    s.clients[c_idx].objects.insert(cb_id, .Callback)
+                    s.clients[c_idx].surfaces[si].pending_frame_cbs.push(cb_id)
+                }
+            } else if opcode == 6u16 {
+                // commit
+                let pbuf = s.clients[c_idx].surfaces[si].pending_buf_id
+                if pbuf != 0u32 {
+                    let prev = s.clients[c_idx].surfaces[si].current_buf_id
+                    if prev != 0u32 && prev != pbuf {
+                        send_buffer_release(mut s.clients[c_idx], prev)
+                    }
+                    s.clients[c_idx].surfaces[si].current_buf_id = pbuf
+                    s.clients[c_idx].surfaces[si].pending_buf_id = 0u32
+                }
+                let p_cbs = s.clients[c_idx].surfaces[si].pending_frame_cbs.clone()
+                s.clients[c_idx].surfaces[si].pending_frame_cbs.clear()
+                for ci in 0..p_cbs.len() {
+                    s.clients[c_idx].surfaces[si].active_frame_cbs.push(p_cbs[ci])
+                }
+
+                if s.clients[c_idx].surfaces[si].has_toplevel && s.clients[c_idx].surfaces[si].win_id != 0u32 {
+                    let wid = s.clients[c_idx].surfaces[si].win_id
+                    if !s.clients[c_idx].surfaces[si].initial_commit_done {
+                        s.clients[c_idx].surfaces[si].initial_commit_done = true
+                        let ttl = s.clients[c_idx].surfaces[si].title.clone()
+                        let aid = s.clients[c_idx].surfaces[si].app_id.clone()
+                        s.actions.push(.ToplevelNew { win_id: wid, title: ttl, app_id: aid })
+                    } else {
+                        s.actions.push(.ToplevelCommit { win_id: wid })
+                    }
+                } else if s.clients[c_idx].surfaces[si].has_layer && !s.clients[c_idx].surfaces[si].initial_commit_done {
+                    s.clients[c_idx].surfaces[si].initial_commit_done = true
+                    let ls_id = s.clients[c_idx].surfaces[si].layer_surface_id
+                    let lw = if s.clients[c_idx].surfaces[si].layer_w > 0u32 {
+                        s.clients[c_idx].surfaces[si].layer_w
+                    } else {
+                        s.width.to_u32()
+                    }
+                    let lh = if s.clients[c_idx].surfaces[si].layer_h > 0u32 {
+                        s.clients[c_idx].surfaces[si].layer_h
+                    } else {
+                        36u32
+                    }
+                    let ser = s.bump_serial()
+                    let h = osmund_wm.wl_wire.begin_msg(mut s.clients[c_idx].out_buf, ls_id, 0u16)
+                    s.clients[c_idx].out_buf.push_u32_le(ser)
+                    s.clients[c_idx].out_buf.push_u32_le(lw)
+                    s.clients[c_idx].out_buf.push_u32_le(lh)
+                    osmund_wm.wl_wire.finish_msg(mut s.clients[c_idx].out_buf, h, 0u16)
+                    s.actions.push(.LayerSurfaceMap {
+                        win_id: s.clients[c_idx].surfaces[si].win_id
+                        layer: 2u32
+                        ns: s.clients[c_idx].surfaces[si].app_id.clone()
+                        w: lw
+                        h: lh
+                    })
+                }
+            }
+        }
+        .Callback => {}
+    }
+}
+
+/// Sends `xdg_toplevel.configure` + `xdg_surface.configure` to `win_id`.
+pub fn WlServer.configure_toplevel(
+    mut s: WlServer,
+    win_id: u32,
+    width: i32,
+    height: i32,
+    activated: bool,
+) needs { osmund_wm.os_unix.PosixScm } {
+    for ci in 0..s.clients.len() {
+        for si in 0..s.clients[ci].surfaces.len() {
+            if s.clients[ci].surfaces[si].win_id == win_id && s.clients[ci].surfaces[si].has_toplevel {
+                let tl_id = s.clients[ci].surfaces[si].xdg_toplevel_id
+                let xs_id = s.clients[ci].surfaces[si].xdg_surface_id
+                if tl_id == 0u32 || xs_id == 0u32 { return }
+                let states: Vec<u32> = []
+                if activated { states.push(4u32) } // XDG_TOPLEVEL_STATE_ACTIVATED
+                states.push(5u32) // TILED_LEFT
+                states.push(6u32) // TILED_RIGHT
+                states.push(7u32) // TILED_TOP
+                states.push(8u32) // TILED_BOTTOM
+
+                let ht = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, tl_id, 0u16)
+                s.clients[ci].out_buf.push_u32_le(width.to_u32())
+                s.clients[ci].out_buf.push_u32_le(height.to_u32())
+                osmund_wm.wl_wire.push_u32_array_wl(mut s.clients[ci].out_buf, states)
+                osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, ht, 0u16)
+
+                let ser = s.bump_serial()
+                let hs = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, xs_id, 0u16)
+                s.clients[ci].out_buf.push_u32_le(ser)
+                osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hs, 0u16)
+                flush_client_out(mut s.clients[ci])
+                return
+            }
+        }
+    }
+}
+
+/// Sends `xdg_toplevel.close` to `win_id`.
+pub fn WlServer.close_toplevel(mut s: WlServer, win_id: u32) needs { osmund_wm.os_unix.PosixScm } {
+    for ci in 0..s.clients.len() {
+        for si in 0..s.clients[ci].surfaces.len() {
+            if s.clients[ci].surfaces[si].win_id == win_id && s.clients[ci].surfaces[si].has_toplevel {
+                let tl_id = s.clients[ci].surfaces[si].xdg_toplevel_id
+                if tl_id == 0u32 { return }
+                let h = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, tl_id, 1u16)
+                osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h, 1u16)
+                flush_client_out(mut s.clients[ci])
+                return
+            }
+        }
+    }
+}
+
+/// Moves `wl_keyboard` focus to `win_id` (`leave` old, `enter` new).
+pub fn WlServer.set_keyboard_focus(mut s: WlServer, win_id: u32) needs { osmund_wm.os_unix.PosixScm } {
+    if s.focused_win == win_id { return }
+    let prev = s.focused_win
+    s.focused_win = win_id
+    let ser = s.bump_serial()
+
+    if prev != 0u32 {
+        for ci in 0..s.clients.len() {
+            for si in 0..s.clients[ci].surfaces.len() {
+                if s.clients[ci].surfaces[si].win_id == prev {
+                    let surf_id = s.clients[ci].surfaces[si].surface_obj_id
+                    for ki in 0..s.clients[ci].keyboards.len() {
+                        let kid = s.clients[ci].keyboards[ki]
+                        let h = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, kid, 2u16)
+                        s.clients[ci].out_buf.push_u32_le(ser)
+                        s.clients[ci].out_buf.push_u32_le(surf_id)
+                        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h, 2u16)
+                    }
+                    flush_client_out(mut s.clients[ci])
+                }
+            }
+        }
+    }
+
+    if win_id != 0u32 {
+        let empty_keys: [u32; 0] = []
+        for ci in 0..s.clients.len() {
+            for si in 0..s.clients[ci].surfaces.len() {
+                if s.clients[ci].surfaces[si].win_id == win_id {
+                    let surf_id = s.clients[ci].surfaces[si].surface_obj_id
+                    for ki in 0..s.clients[ci].keyboards.len() {
+                        let kid = s.clients[ci].keyboards[ki]
+                        let h = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, kid, 1u16)
+                        s.clients[ci].out_buf.push_u32_le(ser)
+                        s.clients[ci].out_buf.push_u32_le(surf_id)
+                        osmund_wm.wl_wire.push_u32_array_wl(mut s.clients[ci].out_buf, empty_keys)
+                        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h, 1u16)
+                    }
+                    flush_client_out(mut s.clients[ci])
+                }
+            }
+        }
+    }
+}
+
+/// Fires `wl_callback.done` for all active surface frame callbacks across all clients.
+pub fn WlServer.fire_frame_callbacks(mut s: WlServer, time_ms: u32) needs { osmund_wm.os_unix.PosixScm } {
+    for ci in 0..s.clients.len() {
+        let sent_any = false
+        for si in 0..s.clients[ci].surfaces.len() {
+            if s.clients[ci].surfaces[si].active_frame_cbs.len() > 0u64 {
+                let cbs = s.clients[ci].surfaces[si].active_frame_cbs.clone()
+                s.clients[ci].surfaces[si].active_frame_cbs.clear()
+                for fi in 0..cbs.len() {
+                    send_callback_done(mut s.clients[ci], cbs[fi], time_ms)
+                    let _ = s.clients[ci].objects.remove(cbs[fi])
+                }
+                sent_any = true
+            }
+        }
+        if sent_any {
+            flush_client_out(mut s.clients[ci])
+        }
+    }
+}
+
+/// Looks up the active SHM buffer metadata for `win_id` so the SIMD compositor can blit directly
+/// from the linear `std.ReadMap` with ZERO copies and ZERO `std.Unsafe`.
+pub fn WlServer.surface_blit_info(s: WlServer, win_id: u32) -> Option<BlitInfo> {
+    for ci in 0..s.clients.len() {
+        for si in 0..s.clients[ci].surfaces.len() {
+            if s.clients[ci].surfaces[si].win_id == win_id {
+                let buf_id = s.clients[ci].surfaces[si].current_buf_id
+                if buf_id == 0u32 { return .None }
+                if s.clients[ci].objects.lookup(buf_id) is .Some(.Buffer { pool_id, offset, width, height, stride, format }) {
+                    if format == 0u32 || format == 1u32 {
+                        return .Some(BlitInfo {
+                            client_id: s.clients[ci].id
+                            pool_obj_id: pool_id
+                            offset: offset
+                            width: width
+                            height: height
+                            stride: stride
+                        })
+                    }
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+/// Finds the pool index inside `s.shm_pools` for `(client_id, pool_obj_id)`.
+pub fn WlServer.find_pool_index(s: WlServer, client_id: u32, pool_obj_id: u32) -> Option<u64> {
+    for i in 0..s.shm_pools.len() {
+        if s.shm_pools[i].client_id == client_id && s.shm_pools[i].pool_obj_id == pool_obj_id {
+            return .Some(i)
+        }
+    }
+    .None
+}

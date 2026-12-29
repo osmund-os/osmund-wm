@@ -1,0 +1,42 @@
+/// Safe Bloodlang wrappers over the minimal 70-line POSIX libc helper (`csrc/scm_rights.c`)
+/// for Linux `SCM_RIGHTS` control-message fd passing and `memfd_create`.
+/// ZERO `std.Unsafe`, ZERO third-party libraries (only standard libc).
+namespace osmund_wm.os_unix
+
+pub extern service PosixScm {
+    fn install_signals() = "osw_sys_install_signals"
+    fn quit_requested() -> u32 = "osw_sys_quit_requested"
+    fn recv_with_fds(
+        fd: i32,
+        mut buf: [u8],
+        mut fds_out: [i32],
+        mut nfds_out: u64,
+    ) -> i64 = "osw_sys_recv_with_fds"
+    fn send_with_fds(
+        fd: i32,
+        buf: [u8],
+        fds: [i32],
+    ) -> i64 = "osw_sys_send_with_fds"
+    fn create_memfd_with(data: [u8]) -> i32 = "osw_sys_create_memfd_with"
+}
+
+/// Set `O_NONBLOCK` on a raw POSIX descriptor using Blood's safe `std.os.Libc`.
+pub fn set_fd_nonblocking(raw_fd: i32) needs { std.os.Libc } {
+    try {
+        let flags = std.os.Libc.fcntl(raw_fd, 3i32, 0i32)? // F_GETFL = 3
+        let _ = std.os.Libc.fcntl(raw_fd, 4i32, flags | 2048i32)? // F_SETFL = 4, O_NONBLOCK = 0x800
+    } catch {
+        _ => {}
+    }
+}
+
+/// Safely close a raw fd through Blood's linear `std.os.Fd`.
+pub fn close_raw_fd(raw_fd: i32) needs { std.os.Libc } {
+    if raw_fd < 0i32 { return }
+    let fd = std.os.from_raw(raw_fd)
+    try {
+        std.os.close(move fd)?
+    } catch {
+        _ => {}
+    }
+}
