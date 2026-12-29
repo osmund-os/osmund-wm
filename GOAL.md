@@ -1,6 +1,6 @@
 # `osmund-wm` — Full Hyprland Port in Pure Zero-Unsafe Bloodlang (`v1.0` Goal — COMPLETE)
 
-> **Objective:** Deliver a 100% pure, zero-`unsafe` Bloodlang (`blood-lang.org` v0.0.26) full rewrite of Hyprland 0.53.x capable of running real Linux/Obuntu Wayland sessions (headless, nested Wayland, and bare-metal Linux DRM/KMS + evdev) with full Hyprland config/IPC/mod compatibility, first-party Bloodlang MCP control, comprehensive real-app end-to-end tests, and hardware-ceiling performance benchmarks.
+> **Objective:** Deliver a 100% pure, zero-`unsafe` Bloodlang (`blood-lang.org` v0.0.26) full rewrite of Hyprland 0.53.x capable of running real Linux/OSmund Wayland sessions (headless, nested Wayland, and bare-metal Linux DRM/KMS + evdev) and native Windows 10/11 Win32/DWM sessions with full Hyprland config/IPC/mod compatibility, first-party Bloodlang MCP control, comprehensive real-app end-to-end tests, and hardware-ceiling performance benchmarks.
 
 ## Hard Non-Negotiable Invariants — ALL VERIFIED
 1. **Zero `std.Unsafe`** across every `.blood` source file (enforced in CI).

@@ -1,4 +1,4 @@
-/// Full Hyprland 0.53 / Obuntu Configuration & Mod Rule Loader (100% Pure Safe Bloodlang)
+/// Full Hyprland 0.53 / OSmund Configuration & Mod Rule Loader (100% Pure Safe Bloodlang)
 ///
 /// Parses real `~/.config/hypr/hyprland.conf` and all recursively `source`d files:
 ///  - `$variable = value` substitution (longest-key-first so `$ubu_accent2` beats `$ubu_accent`)
@@ -855,8 +855,28 @@ priv fn apply_scoped_setting(mut cfg: HyprConfig, full_key: str, val: str) {
     }
 }
 
+pub fn resolve_config_path(root_path: str, home: str) -> str needs { std.sys.Fs } {
+    if root_path != "auto" {
+        return expand_tilde(root_path, home)
+    }
+    let candidates: [str; 4] = [
+        "~/.config/osmund/wm.conf",
+        "~/.config/osmund/hyprland.conf",
+        "/usr/share/osmund/hypr/hyprland.conf",
+        "~/.config/hypr/hyprland.conf",
+    ]
+    for ci in 0..candidates.len() {
+        let p = expand_tilde(candidates[ci], home)
+        let exists = try { std.sys.Fs.exists(p)? } catch { _ => false }
+        if exists { return p }
+    }
+    ""
+}
+
 pub fn load_hyprland_config(mut cfg: HyprConfig, root_path: str, home: str) needs { std.sys.Fs } {
-    let queue: Vec<str> = [expand_tilde(root_path, home)]
+    let resolved = resolve_config_path(root_path, home)
+    if resolved.is_empty() { return }
+    let queue: Vec<str> = [resolved]
     let visited: Set<str> = Set.new()
     let cursor: u64 = 0u64
 
@@ -908,26 +928,26 @@ test "Hyprland 0.53 config parser handles block windowrule, layerrule, monitors,
     let cfg = HyprConfig.default_osmund(.AdmiraltyDark)
     let sample = r#"
 $mod = SUPER
-$ubu_accent = rgb(c8102e)
-$ubu_accent2 = rgb(012169)
-$ubu_border_inactive = rgb(1e3e82)
-env = XCURSOR_THEME,Obuntu-Cursor-Drop
+$osmund_accent = rgb(c8102e)
+$osmund_accent2 = rgb(012169)
+$osmund_border_inactive = rgb(1e3e82)
+env = XCURSOR_THEME,OSmund-Cursor-Drop
 monitor = desc:BOE 0x0A34, 1920x1200@60, 0x0, 1.25
 general {
     gaps_in = 6
     gaps_out = 12
     border_size = 3
-    col.active_border = $ubu_accent $ubu_accent2 45deg
-    col.inactive_border = $ubu_border_inactive
+    col.active_border = $osmund_accent $osmund_accent2 45deg
+    col.inactive_border = $osmund_border_inactive
     layout = master
 }
 animations {
     enabled = true
-    bezier = obuntuEase, 0.22, 1.0, 0.36, 1.0
-    animation = windows, 1, 2, obuntuEase, slide
+    bezier = osmundEase, 0.22, 1.0, 0.36, 1.0
+    animation = windows, 1, 2, osmundEase, slide
 }
 group {
-    col.border_active = $ubu_accent
+    col.border_active = $osmund_accent
     groupbar {
         enabled = true
         height = 22
@@ -943,8 +963,8 @@ windowrule {
     move = monitor_w*0.66 monitor_h*0.64
 }
 layerrule {
-    name = obuntu-computer-hud
-    match:namespace = ^(obuntu-computer-hud)$
+    name = osmund-computer-hud
+    match:namespace = ^(osmund-computer-hud)$
     no_anim = yes
 }
 bind = $mod, Q, killactive, # @desc: Windows | Close active window
@@ -968,4 +988,30 @@ bind = $mod, C, sendshortcut, CTRL, Insert,
     assert cfg.binds.len() == 2u64
     assert cfg.binds[1u64].dispatcher == "sendshortcut"
     assert cfg.binds[1u64].arg.contains("CTRL")
+}
+
+test "Canonical OSmund config path discovery prefers ~/.config/osmund before Hyprland fallback" {
+    provide { std.sys.MemFs } {
+        let b: Vec<u8> = [10u8]
+        let ok1 = try {
+            std.sys.Fs.make_dir_all("/home/test/.config/hypr")?
+            std.sys.Fs.make_dir_all("/home/test/.config/osmund")?
+            std.sys.Fs.write("/home/test/.config/hypr/hyprland.conf", b)?
+            true
+        } catch { _ => false }
+        assert ok1
+        assert resolve_config_path("auto", "/home/test") == "/home/test/.config/hypr/hyprland.conf"
+        let ok2 = try {
+            std.sys.Fs.write("/home/test/.config/osmund/hyprland.conf", b)?
+            true
+        } catch { _ => false }
+        assert ok2
+        assert resolve_config_path("auto", "/home/test") == "/home/test/.config/osmund/hyprland.conf"
+        let ok3 = try {
+            std.sys.Fs.write("/home/test/.config/osmund/wm.conf", b)?
+            true
+        } catch { _ => false }
+        assert ok3
+        assert resolve_config_path("auto", "/home/test") == "/home/test/.config/osmund/wm.conf"
+    }
 }

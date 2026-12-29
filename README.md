@@ -1,6 +1,10 @@
 # `osmund-wm` — Full 1-to-1 Hyprland Port in Pure Zero-Unsafe Bloodlang (Linux & Windows)
 
-**`osmund-wm`** is a standalone, zero-`unsafe`, pure **[Bloodlang](https://blood-lang.org/)** (`v0.0.26`) 1-to-1 port of **Hyprland 0.53.x** running natively on **BOTH Linux AND Windows 10/11** from a single shared pure-Bloodlang engine (`wm_core`).
+**`osmund-wm`** is the official window manager of **[OSmund](https://osmund.uk)** ([`osmund-os/osmund`](https://github.com/osmund-os/osmund)) — a standalone, zero-`unsafe`, pure **[Bloodlang](https://blood-lang.org/)** (`v0.0.26`) 1-to-1 port of **Hyprland 0.53.x** running natively on **BOTH Linux AND Windows 10/11** from a single shared pure-Bloodlang engine (`wm_core`).
+
+- **Website:** <https://osmund.uk>
+- **Standalone Repository:** <https://github.com/osmund-os/osmund-wm>
+- **Canonical Config Paths (`--config auto`):** `~/.config/osmund/wm.conf` → `~/.config/osmund/hyprland.conf` → `/usr/share/osmund/hypr/hyprland.conf` → `~/.config/hypr/hyprland.conf` (1-to-1 Hyprland fallback)
 
 > **Low footprint ≠ slow:** By eliminating third-party C++ runtime stacks, hidden GC pauses, and redundant memory copies, `osmund-wm` runs in **698 KB (Linux) / 346 KB (Windows)** with **0.00% idle CPU**, **1.20 MB idle PSS**, **1.13 ms cold start**, **79 ns zero-alloc tiling layout**, and **0.98–1.11 ms 5-client 1080p AVX2 compositing (>900 FPS)**.
 
@@ -77,11 +81,11 @@ Every push and pull request runs a full **Dual-OS CI/CD pipeline**:
 make check lint test build build-optz build-mcp
 python3 bench/run_benchmark.py
 
-# Run safely nested inside an existing Wayland desktop (Hyprland / Sway / GNOME):
-./build/osmund-wm --backend wayland --width 1280 --height 720 --config ~/.config/hypr/hyprland.conf
+# Run safely nested inside an existing Wayland desktop (OSmund / Hyprland / Sway / GNOME):
+./build/osmund-wm --backend wayland --width 1280 --height 720 --config auto
 
 # Run bare-metal on a Linux TTY via direct DRM/KMS + evdev:
-./build/osmund-wm --backend drm --config ~/.config/hypr/hyprland.conf --run-exec-once
+./build/osmund-wm --backend drm --config auto --run-exec-once
 ```
 
 ```powershell
@@ -96,7 +100,7 @@ python bench\run_windows_benchmark.py
 
 # Run non-destructive inspection or live Win32/DWM tiling with Super hotkeys:
 .\build\osmund-wm-win.exe --dry-run
-.\build\osmund-wm-win.exe --config "$env:USERPROFILE\.config\hypr\hyprland.conf"
+.\build\osmund-wm-win.exe --config auto
 ```
 
 See [`GOAL.md`](GOAL.md) for the complete milestone tracker and [`BENCHMARK.md`](BENCHMARK.md) for full methodology.

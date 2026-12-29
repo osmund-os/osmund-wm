@@ -27,7 +27,7 @@ Measured on **Ubuntu 26.04 LTS (x86_64 AVX2)** against live system **Hyprland 0.
 
 ---
 
-## 2. Real Linux / Hyprland / Obuntu Application E2E Verification (`v1.0`)
+## 2. Real Linux / Hyprland / OSmund Application E2E Verification (`v1.0`)
 
 Every test executed live against `build/osmund-wm` in an isolated `XDG_RUNTIME_DIR`:
 

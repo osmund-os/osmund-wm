@@ -247,7 +247,7 @@ pub fn match_keybind(
     .None
 }
 
-test "evdev keycode engine tracks modifiers and matches Obuntu Hyprland binds" {
+test "evdev keycode engine tracks modifiers and matches OSmund Hyprland binds" {
     let st = InputState.new(1920i32, 1080i32)
     assert st.update_modifier(KEY_LWIN, true)
     assert st.mods == osmund_wm_core.hypr_config.MOD_SUPER

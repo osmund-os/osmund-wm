@@ -406,7 +406,7 @@ pub fn Compositor.recompute_layout(mut c: Compositor) {
     c.anim.enabled = anim_active
     if anim_active {
         let now = std.perf.now_ns()
-        let curve = osmund_wm_core.anim.Curve.obuntu_ease()
+        let curve = osmund_wm_core.anim.Curve.osmund_ease()
         for i in 0..c.tiled.len() {
             let tr = c.tiled[i]
             let opa = 255u8
@@ -1408,7 +1408,7 @@ pub fn Compositor.switch_workspace(
         c.prev_workspace = c.active_workspace
         c.active_workspace = ws
         c.monitors[c.focused_monitor].active_ws = ws
-        c.anim.start_workspace_slide(dir_sign, c.width, 160u64, osmund_wm_core.anim.Curve.obuntu_ease(), std.perf.now_ns())
+        c.anim.start_workspace_slide(dir_sign, c.width, 160u64, osmund_wm_core.anim.Curve.osmund_ease(), std.perf.now_ns())
     }
     let wi = c.ws_idx()
     c.focused_win = c.ws_focused[wi]
@@ -1886,16 +1886,16 @@ test "Compositor handles layer exclusive zones, Master+Dwindle layouts, and name
         move cfg,
     )
     assert comp.fb.len() == 0u64
-    // Add top bar (24px) & bottom dock (48px) layer surfaces like Obuntu Quickshell!
+    // Add top bar (24px) & bottom dock (48px) layer surfaces like OSmund shell!
     comp.layers.push(LayerMeta {
-        win_id: 100u32, layer: 2u32, namespace_name: "obuntu-bar"
+        win_id: 100u32, layer: 2u32, namespace_name: "osmund-bar"
         width: 1920u32, height: 24u32, anchor: 13u32, exclusive_zone: 24i32
         m_top: 0i32, m_right: 0i32, m_bottom: 0i32, m_left: 0i32
         kb_interactivity: 0u32, no_anim: false
         rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 24i32 }
     })
     comp.layers.push(LayerMeta {
-        win_id: 101u32, layer: 2u32, namespace_name: "obuntu-dock"
+        win_id: 101u32, layer: 2u32, namespace_name: "osmund-dock"
         width: 800u32, height: 48u32, anchor: 2u32, exclusive_zone: 48i32
         m_top: 0i32, m_right: 0i32, m_bottom: 0i32, m_left: 0i32
         kb_interactivity: 0u32, no_anim: false

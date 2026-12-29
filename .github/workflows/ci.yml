@@ -38,10 +38,14 @@ jobs:
           chmod -R go-w "$HOME/.local/opt/blood-0.0.26"
           echo "$HOME/.local/opt/blood-0.0.26" >> "$GITHUB_PATH"
 
-      - name: Verify zero std.Unsafe in all Bloodlang sources
+      - name: Verify zero std.Unsafe & zero legacy branding in all sources and docs
         run: |
           if grep -rn 'std\.Unsafe' wm_core/src/ wm/src/ wm_win/src/ wm_mcp/src/ | grep -vE ':[0-9]+:[[:space:]]*//'; then
             echo "ERROR: std.Unsafe is forbidden in osmund-wm" >&2
+            exit 1
+          fi
+          if grep -rni --exclude-dir=.git --exclude-dir=build --exclude-dir=.blood 'obuntu' wm_core/ wm/ wm_win/ wm_mcp/ bench/ README.md GOAL.md BENCHMARK.md osmund-wm.desktop; then
+            echo "ERROR: Legacy branding reference found; use canonical OSmund branding/paths" >&2
             exit 1
           fi
 

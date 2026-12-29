@@ -13,7 +13,7 @@ pub struct Curve {
     pub y2: f64
 }
 
-pub fn Curve.obuntu_ease() -> Curve { Curve { x1: 0.22, y1: 1.0, x2: 0.36, y2: 1.0 } }
+pub fn Curve.osmund_ease() -> Curve { Curve { x1: 0.22, y1: 1.0, x2: 0.36, y2: 1.0 } }
 pub fn Curve.linear() -> Curve { Curve { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 } }
 
 /// Evaluates cubic bezier `B(t)` for 1D control points `(0, p1, p2, 1)`.
@@ -92,7 +92,7 @@ pub fn AnimEngine.new(enabled: bool) -> AnimEngine {
         ws_slide_from_x: 0i32
         ws_slide_start_ns: 0u64
         ws_slide_dur_ns: 200_000_000u64
-        ws_slide_curve: Curve.obuntu_ease()
+        ws_slide_curve: Curve.osmund_ease()
         ws_slide_active: false
     }
 }
@@ -260,7 +260,7 @@ pub fn AnimEngine.current_rect(a: AnimEngine, win_id: u32, fallback: osmund_wm_c
 }
 
 test "Cubic bezier animation engine eases smoothly with exact endpoints and VFR sleep" {
-    let ease = Curve.obuntu_ease()
+    let ease = Curve.osmund_ease()
     assert eval_bezier(ease, 0.0) == 0.0
     assert eval_bezier(ease, 1.0) == 1.0
     let mid = eval_bezier(ease, 0.5)

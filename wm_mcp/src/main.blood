@@ -102,13 +102,13 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
         mcp.Tool.new("wm_list_workspaces", "List active workspaces (1..10 + named special workspaces)", empty_schema.clone()),
         mcp.Tool.new("wm_active_workspace", "Get the currently active workspace JSON", empty_schema.clone()),
         mcp.Tool.new("wm_list_monitors", "List active monitors with work areas / reserved zones", empty_schema.clone()),
-        mcp.Tool.new("wm_list_binds", "List parsed Hyprland/Obuntu keybindings & submaps", empty_schema.clone()),
+        mcp.Tool.new("wm_list_binds", "List parsed Hyprland/OSmund keybindings & submaps", empty_schema.clone()),
         mcp.Tool.new("wm_list_layers", "List active layer-shell surfaces (Quickshell/bars/mako/overlays)", empty_schema.clone()),
         mcp.Tool.new("wm_list_devices", "List input keyboards, mice, and switches", empty_schema.clone()),
         mcp.Tool.new("wm_list_animations", "List configured Hyprland cubic-bezier animations", empty_schema.clone()),
         mcp.Tool.new("wm_list_mods", "List active Hyprland/Bloodlang compositor mods and hit counters", empty_schema.clone()),
         mcp.Tool.new("wm_telemetry", "Get live nanosecond layout & compositor telemetry", empty_schema.clone()),
-        mcp.Tool.new("wm_reload_config", "Reload Hyprland/Obuntu configuration files live", empty_schema),
+        mcp.Tool.new("wm_reload_config", "Reload Hyprland/OSmund configuration files live", empty_schema),
         mcp.Tool.new("wm_get_option", "Read a live Hyprland configuration option (e.g. general:layout, general:gaps_in)", opt_schema),
         mcp.Tool.new("wm_set_layout", "Switch active tiling layout engine live between dwindle and master", layout_schema),
         mcp.Tool.new("wm_group_action", "Control tabbed window groups (togglegroup, changegroupactive, moveintogroup, moveoutofgroup, lockactivegroup)", group_schema),
@@ -125,7 +125,7 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
         mcp.Resource { uri: "wm://state/monitors", name: "monitors", description: .Some("Active monitors & work areas JSON"), mime_type: .Some("application/json") },
         mcp.Resource { uri: "wm://state/workspaces", name: "workspaces", description: .Some("Active workspaces JSON"), mime_type: .Some("application/json") },
         mcp.Resource { uri: "wm://state/layers", name: "layers", description: .Some("Active layer-shell surfaces JSON"), mime_type: .Some("application/json") },
-        mcp.Resource { uri: "wm://state/binds", name: "binds", description: .Some("Parsed Hyprland/Obuntu keybindings JSON"), mime_type: .Some("application/json") },
+        mcp.Resource { uri: "wm://state/binds", name: "binds", description: .Some("Parsed Hyprland/OSmund keybindings JSON"), mime_type: .Some("application/json") },
         mcp.Resource { uri: "wm://state/mods", name: "mods", description: .Some("Loaded compositor mods JSON"), mime_type: .Some("application/json") },
         mcp.Resource { uri: "wm://state/telemetry", name: "telemetry", description: .Some("Compositor frame & layout telemetry JSON"), mime_type: .Some("application/json") },
     ]
@@ -203,7 +203,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     provide { McpIpcTransport } {
         let session_opt: Option<mcp.Session> = try {
             let cat = build_catalog()?
-            let cfg = mcp.Session.Config.new("osmund-wm-mcp", "1.1.0")
+            let cfg = mcp.Session.Config.new("osmund-wm-mcp", "1.2.0")
             .Some(mcp.Session.new(move cfg, move cat)?)
         } catch {
             e => {
@@ -262,6 +262,6 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
 
 test "Cross-platform MCP catalog validates all 21 osmund-wm tools and 7 resources" {
     let cat = build_catalog()?
-    let cfg = mcp.Session.Config.new("osmund-wm-mcp", "1.1.0")
+    let cfg = mcp.Session.Config.new("osmund-wm-mcp", "1.2.0")
     let _s = mcp.Session.new(move cfg, move cat)?
 }

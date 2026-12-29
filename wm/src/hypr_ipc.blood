@@ -2,7 +2,7 @@
 ///
 /// Listens on `$XDG_RUNTIME_DIR/hypr/<sig>/.socket.sock` (command/response) and
 /// `.socket2.sock` (live event broadcast), compatible with existing `hyprctl`,
-/// `obuntu-theme-set`, `obuntu-window`, `obuntu-toggle`, Quickshell, and `osmund-wm-mcp`.
+/// `osmund-theme-set`, `osmund-window`, `osmund-toggle`, OSmund shell, and `osmund-wm-mcp`.
 namespace osmund_wm.hypr_ipc
 
 pub struct IpcServer {

@@ -1,7 +1,7 @@
 /// Pure Safe Bloodlang Regex Matcher for Hyprland `windowrule` / `layerrule`
 ///
 /// Zero `std.Unsafe`, zero external regex libraries.
-/// Supports the full Hyprland/Obuntu rule subset:
+/// Supports the full Hyprland/OSmund rule subset:
 ///  - Anchors: `^`, `$`
 ///  - Wildcard & escapes: `.`, `\.`, `\d`, `\w`, `\s`, `\\`, etc.
 ///  - Character classes: `[Pp]`, `[a-z0-9_-]`, `[^abc]`
@@ -503,14 +503,14 @@ pub fn regex_match(pattern: str, text: str) -> bool {
     false
 }
 
-test "Pure Bloodlang regex matches all real Obuntu & Hyprland 0.53 windowrule/layerrule patterns" {
-    // Obuntu floating helpers with nested groups + escaped dots
-    let helpers = r#"^(dev\.obuntu\.(spacedock|form|settings|setup|picker|helper)|obuntu-(spacedock|form|settings|setup|picker|helper|trivy-dashboard)|org\.quickshell)$"#
-    assert regex_match(helpers, "dev.obuntu.settings")
-    assert regex_match(helpers, "obuntu-trivy-dashboard")
+test "Pure Bloodlang regex matches all real OSmund & Hyprland 0.53 windowrule/layerrule patterns" {
+    // OSmund floating helpers with nested groups + escaped dots
+    let helpers = r#"^(dev\.osmund\.(spacedock|form|settings|setup|picker|helper)|osmund-(spacedock|form|settings|setup|picker|helper|trivy-dashboard)|org\.quickshell)$"#
+    assert regex_match(helpers, "dev.osmund.settings")
+    assert regex_match(helpers, "osmund-trivy-dashboard")
     assert regex_match(helpers, "org.quickshell")
     assert !regex_match(helpers, "foot")
-    assert !regex_match(helpers, "devXobuntuXsettings")
+    assert !regex_match(helpers, "devXosmundXsettings")
 
     // Picture-in-Picture character class + optional dot
     let pip = r#"^(Picture.?in.?[Pp]icture)$"#
@@ -528,7 +528,7 @@ test "Pure Bloodlang regex matches all real Obuntu & Hyprland 0.53 windowrule/la
     // Polkit + JetBrains + Layer rules + negative:
     assert regex_match(r#"^(hyprpolkitagent|polkit-.*|org\.kde\.polkit-kde-authentication-agent-1)$"#, "polkit-gnome-1")
     assert regex_match(r#"^(jetbrains-.*)$"#, "jetbrains-idea")
-    assert regex_match(r#"^(selection|hyprpicker|obuntu-capture-picker)$"#, "obuntu-capture-picker")
+    assert regex_match(r#"^(selection|hyprpicker|osmund-capture-picker)$"#, "osmund-capture-picker")
     assert regex_match("negative:^foot$$", "kitty")
     assert !regex_match("negative:^foot$$", "foot")
 }

@@ -797,7 +797,7 @@ priv fn dispatch_registry(
     else if name == GLOBAL_IDLE_INHIBIT { c.objects.insert(new_id, .IdleInhibitMgr) }
     else if name == GLOBAL_WLR_OUTPUT_MGR {
         c.objects.insert(new_id, .WlrOutputMgr)
-        // Send done(serial=1) so wlr-randr/obuntu-display does not stall waiting
+        // Send done(serial=1) so wlr-randr/osmund-display does not stall waiting
         let hd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 1u16)
         c.out_buf.push_u32_le(1u32)
         osmund_wm.wl_wire.finish_msg(mut c.out_buf, hd, 1u16)

@@ -1,7 +1,8 @@
 [Desktop Entry]
 Name=OSmund WM (Bloodlang)
-Comment=Zero-unsafe pure-Bloodlang Hyprland-compatible Wayland compositor
-Exec=osmund-wm --backend drm --config ~/.config/hypr/hyprland.conf --run-exec-once
+Comment=Zero-unsafe pure-Bloodlang Hyprland-compatible Wayland compositor for OSmund
+Exec=osmund-wm --backend drm --config auto --run-exec-once
+Icon=osmund
 Type=Application
 DesktopNames=Hyprland
 Keywords=wayland;compositor;hyprland;bloodlang;osmund;

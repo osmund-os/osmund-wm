@@ -296,7 +296,7 @@ windowrule {
 }
 layerrule {
     name = hud
-    match:namespace = ^(obuntu-computer-hud)$
+    match:namespace = ^(osmund-computer-hud)$
     no_anim = yes
 }
 "#
@@ -311,7 +311,7 @@ layerrule {
     let share = m.evaluate_window_rules(cfg.window_rules, "chromium", "Chrome is sharing your screen", false, 1920i32, 1080i32)
     assert share.workspace_spec == "special:sharing-indicators" && share.workspace_silent
 
-    let hud = m.evaluate_layer_rules(cfg.layer_rules, "obuntu-computer-hud")
+    let hud = m.evaluate_layer_rules(cfg.layer_rules, "osmund-computer-hud")
     assert hud.no_anim
 
     m.on_focus(1u32)

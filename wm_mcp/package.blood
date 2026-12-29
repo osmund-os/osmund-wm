@@ -1,6 +1,6 @@
 Package {
     name: "osmund_wm_mcp"
-    version: "1.1.0"
+    version: "1.2.0"
     entry: "osmund_wm_mcp.main"
     windows: Windows {
         product: "OSmund WM MCP"
