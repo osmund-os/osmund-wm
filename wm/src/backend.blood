@@ -296,8 +296,9 @@ pub fn NestedWlClient.poll_events(mut nc: NestedWlClient, mut out_events: Vec<Ba
     nested_flush(mut nc)
 }
 
-pub fn NestedWlClient.present(mut nc: NestedWlClient, pixels: [u32], w: i32, h: i32) needs { osmund_wm.os_unix.PosixScm } {
-    if !nc.configured || nc.shm_fd < 0i32 || nc.sock_fd < 0i32 { return }
+pub fn NestedWlClient.present(mut nc: NestedWlClient, pixels: [u32], w: i32, h: i32) -> osmund_wm_core.pipeline.DrawOutcome needs { osmund_wm.os_unix.PosixScm } {
+    if nc.sock_fd < 0i32 || nc.shm_fd < 0i32 { return .OutputLost }
+    if !nc.configured { return .BusyRetry }
     let back = 1u32 - nc.front_idx
     let off = back.to_u64() * nc.frame_bytes
     let ok = osmund_wm.os_unix.PosixScm.write_shm_fd(
@@ -312,7 +313,7 @@ pub fn NestedWlClient.present(mut nc: NestedWlClient, pixels: [u32], w: i32, h: 
         nc.height.to_u32(),
         nc.stride,
     )
-    if ok == 0u32 { return }
+    if ok == 0u32 { return .BusyRetry }
     let bid = if back == 0u32 { CID_BUF0 } else { CID_BUF1 }
     // wl_surface.attach(bid, 0, 0) + damage_buffer(0,0,w,h) + commit
     let ha = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, CID_SURFACE, 1u16)
@@ -332,6 +333,7 @@ pub fn NestedWlClient.present(mut nc: NestedWlClient, pixels: [u32], w: i32, h: 
     osmund_wm.wl_wire.finish_msg(mut nc.out_buf, hc, 6u16)
     nc.front_idx = back
     nested_flush(mut nc)
+    .Presented
 }
 
 pub fn NestedWlClient.close(mut nc: NestedWlClient) needs { std.os.Libc } {
@@ -469,17 +471,15 @@ pub fn DisplayBackend.poll_events(mut b: DisplayBackend, mut out: Vec<BackendEve
     }
 }
 
-pub fn DisplayBackend.present(mut b: DisplayBackend, pixels: [u32], w: i32, h: i32) needs { osmund_wm.os_unix.PosixScm } {
-    if pixels.is_empty() { return }
+pub fn DisplayBackend.present(mut b: DisplayBackend, pixels: [u32], w: i32, h: i32) -> osmund_wm_core.pipeline.DrawOutcome needs { osmund_wm.os_unix.PosixScm } {
+    if pixels.is_empty() { return .SkippedUnchanged }
     match b.kind {
-        .Headless => {}
-        .NestedWayland => {
-            b.nested.present(pixels, w, h)
-        }
+        .Headless => .Presented
+        .NestedWayland => b.nested.present(pixels, w, h)
         .DrmKms => {
-            if b.drm_handle >= 0i32 {
-                let _ = osmund_wm.os_unix.PosixScm.drm_present(b.drm_handle, pixels, w.to_u32(), h.to_u32())
-            }
+            if b.drm_handle < 0i32 { return .OutputLost }
+            let rc = osmund_wm.os_unix.PosixScm.drm_present(b.drm_handle, pixels, w.to_u32(), h.to_u32())
+            if rc != 0u32 { .Presented } else { .BusyRetry }
         }
     }
 }

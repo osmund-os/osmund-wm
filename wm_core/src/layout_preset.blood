@@ -1,0 +1,326 @@
+/// Declarative Layout Support (`~/.config/osmund/current/layout.json`) for `osmund-wm`
+///
+/// 100% Pure Safe Bloodlang — ZERO `std.Unsafe`, zero external JSON libs, shared by
+/// BOTH Linux (`osmund-wm`) and Windows (`osmund-wm-win.exe`).
+///
+/// Supports `osmund-core::ShellLayoutAdapter` presets cleanly on startup and config reload:
+///  - `osmund`     : Dwindle tiling, 4/8 gaps, 2px border, 8px rounding, right buttons, Aero Snap, Liquid Glass blur
+///  - `windows-11` : Freedom floating + Aero Snap (halves/quarters/max), 0/0 gaps, 1px border, 8px rounding, right buttons
+///  - `omarchy`    : Dwindle tiling, 4/8 gaps, 2px border, 0px sharp corners, right buttons, blur
+///  - `ubuntu`     : Freedom floating + Aero Snap halves, 0/0 gaps, 1px border, 10px rounding, right buttons
+///  - `macos`      : Freedom floating + Aero Snap, 0/0 gaps, 1px border, 12px rounding, left traffic-light buttons, glass blur
+namespace osmund_wm_core.layout_preset
+
+@derive(Copy, Eq, Show)
+pub enum AeroSnapEdge {
+    Left
+    Right
+    Top
+    Bottom
+    TopLeft
+    TopRight
+    BottomLeft
+    BottomRight
+    Maximize
+    Restore
+}
+
+pub struct DeclarativeLayout {
+    pub id: str
+    pub wm_mode: str               // "dwindle" | "master" | "freedom"
+    pub gaps_in: i32
+    pub gaps_out: i32
+    pub border_size: i32
+    pub rounding: i32
+    pub titlebar_buttons_side: str // "right" | "left"
+    pub aero_snap: bool
+    pub blur_enabled: bool
+    pub shadow_enabled: bool
+    pub loaded_from_file: bool
+}
+
+/// Built-in canonical presets matching `osmund-core::ShellLayoutAdapter`.
+pub fn DeclarativeLayout.for_preset(name: str) -> DeclarativeLayout {
+    let key = name.trim()
+    if key == "windows-11" || key == "win11" || key == "windows" {
+        return DeclarativeLayout {
+            id: "windows-11"
+            wm_mode: "freedom"
+            gaps_in: 0i32
+            gaps_out: 0i32
+            border_size: 1i32
+            rounding: 8i32
+            titlebar_buttons_side: "right"
+            aero_snap: true
+            blur_enabled: true
+            shadow_enabled: true
+            loaded_from_file: false
+        }
+    }
+    if key == "omarchy" {
+        return DeclarativeLayout {
+            id: "omarchy"
+            wm_mode: "dwindle"
+            gaps_in: 4i32
+            gaps_out: 8i32
+            border_size: 2i32
+            rounding: 0i32
+            titlebar_buttons_side: "right"
+            aero_snap: false
+            blur_enabled: true
+            shadow_enabled: false
+            loaded_from_file: false
+        }
+    }
+    if key == "ubuntu" {
+        return DeclarativeLayout {
+            id: "ubuntu"
+            wm_mode: "freedom"
+            gaps_in: 0i32
+            gaps_out: 0i32
+            border_size: 1i32
+            rounding: 10i32
+            titlebar_buttons_side: "right"
+            aero_snap: true
+            blur_enabled: false
+            shadow_enabled: true
+            loaded_from_file: false
+        }
+    }
+    if key == "macos" {
+        return DeclarativeLayout {
+            id: "macos"
+            wm_mode: "freedom"
+            gaps_in: 0i32
+            gaps_out: 0i32
+            border_size: 1i32
+            rounding: 12i32
+            titlebar_buttons_side: "left"
+            aero_snap: true
+            blur_enabled: true
+            shadow_enabled: true
+            loaded_from_file: false
+        }
+    }
+    DeclarativeLayout {
+        id: "osmund"
+        wm_mode: "dwindle"
+        gaps_in: 4i32
+        gaps_out: 8i32
+        border_size: 2i32
+        rounding: 8i32
+        titlebar_buttons_side: "right"
+        aero_snap: true
+        blur_enabled: true
+        shadow_enabled: true
+        loaded_from_file: false
+    }
+}
+
+/// Extracts the raw JSON value token following `"key":` (handles strings, ints, bools).
+priv fn json_find_value(text: str, key: str) -> Option<str> {
+    let needle = "\"${key}\""
+    let pos = text.find(needle) ?? text.len()
+    if pos >= text.len() { return .None }
+    let rest = text[pos + needle.len()..text.len()]
+    let col = rest.find(":") ?? rest.len()
+    if col >= rest.len() { return .None }
+    let after = rest[col + 1u64..rest.len()].trim()
+    if after.is_empty() { return .None }
+    if after.starts_with("\"") {
+        let inner = after[1u64..after.len()]
+        let end_q = inner.find("\"") ?? inner.len()
+        return .Some(inner[0u64..end_q].trim())
+    }
+    let b: [u8] = after
+    let end = 0u64
+    while end < b.len() {
+        let c = b[end]
+        if c == 44u8 || c == 125u8 || c == 93u8 || c == 10u8 || c == 13u8 || c == 32u8 || c == 9u8 {
+            break
+        }
+        end += 1u64
+    }
+    if end == 0u64 { return .None }
+    .Some(after[0u64..end].trim())
+}
+
+priv fn parse_json_bool(raw: str) -> Option<bool> {
+    if raw == "true" || raw == "1" { return .Some(true) }
+    if raw == "false" || raw == "0" { return .Some(false) }
+    .None
+}
+
+/// Parses `~/.config/osmund/current/layout.json` into a `DeclarativeLayout`, starting
+/// from the named preset (`id`/`preset`/`layout`) and applying any explicit field overrides!
+pub fn parse_layout_json(text: str) -> DeclarativeLayout {
+    let preset_name = json_find_value(text, "id")
+        ?? (json_find_value(text, "preset") ?? (json_find_value(text, "layout") ?? "osmund"))
+    let dl = DeclarativeLayout.for_preset(preset_name)
+    dl.loaded_from_file = true
+
+    if json_find_value(text, "wm_mode") is .Some(m) {
+        if m == "freedom" || m == "dwindle" || m == "master" { dl.wm_mode = m }
+    } else if json_find_value(text, "window_behavior") is .Some(m) {
+        if m == "freedom" || m == "dwindle" || m == "master" { dl.wm_mode = m }
+    } else if json_find_value(text, "tiling_mode") is .Some(m) {
+        if m == "freedom" || m == "dwindle" || m == "master" { dl.wm_mode = m }
+    }
+    if json_find_value(text, "gaps_in") is .Some(v) {
+        let n = std.num.parse_i64(v) ?? -1i64
+        if n >= 0i64 { dl.gaps_in = std.num.clamp(n, 0i64, 128i64).to_i32() }
+    }
+    if json_find_value(text, "gaps_out") is .Some(v) {
+        let n = std.num.parse_i64(v) ?? -1i64
+        if n >= 0i64 { dl.gaps_out = std.num.clamp(n, 0i64, 128i64).to_i32() }
+    }
+    if json_find_value(text, "border_size") is .Some(v) {
+        let n = std.num.parse_i64(v) ?? -1i64
+        if n >= 0i64 { dl.border_size = std.num.clamp(n, 0i64, 32i64).to_i32() }
+    }
+    if json_find_value(text, "rounding") is .Some(v) {
+        let n = std.num.parse_i64(v) ?? -1i64
+        if n >= 0i64 { dl.rounding = std.num.clamp(n, 0i64, 64i64).to_i32() }
+    }
+    if json_find_value(text, "titlebar_buttons_side") is .Some(s) {
+        if s == "left" || s == "right" { dl.titlebar_buttons_side = s }
+    }
+    if json_find_value(text, "aero_snap") is .Some(v) {
+        if parse_json_bool(v) is .Some(b) { dl.aero_snap = b }
+    }
+    if json_find_value(text, "blur_enabled") is .Some(v) {
+        if parse_json_bool(v) is .Some(b) { dl.blur_enabled = b }
+    }
+    if json_find_value(text, "shadow_enabled") is .Some(v) {
+        if parse_json_bool(v) is .Some(b) { dl.shadow_enabled = b }
+    }
+    dl
+}
+
+/// Loads `~/.config/osmund/current/layout.json` (or `/usr/share/osmund/current/layout.json`) if present.
+pub fn load_current_layout_json(home: str) -> Option<DeclarativeLayout> needs { std.sys.Fs } {
+    let candidates: [str; 2] = [
+        if !home.is_empty() { "${home}/.config/osmund/current/layout.json" } else { "" },
+        "/usr/share/osmund/current/layout.json",
+    ]
+    for i in 0..candidates.len() {
+        let p = candidates[i]
+        if p.is_empty() { continue }
+        let exists = try { std.sys.Fs.exists(p)? } catch { _ => false }
+        if !exists { continue }
+        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch { _ => .None }
+        if text_opt is .Some(text) {
+            return .Some(parse_layout_json(text))
+        }
+    }
+    .None
+}
+
+/// Applies a `DeclarativeLayout` cleanly onto a live `HyprConfig` (zero bloat, hot-reload safe!).
+pub fn apply_to_hypr_config(dl: DeclarativeLayout, mut cfg: osmund_wm_core.hypr_config.HyprConfig) {
+    cfg.layout_name = dl.wm_mode.clone()
+    cfg.palette.gaps_in = dl.gaps_in
+    cfg.palette.gaps_out = dl.gaps_out
+    cfg.palette.border_size = dl.border_size
+    cfg.palette.rounding = dl.rounding
+    cfg.blur_enabled = dl.blur_enabled
+    cfg.shadow_enabled = dl.shadow_enabled
+    cfg.layout_preset_id = dl.id.clone()
+    cfg.titlebar_buttons_side = dl.titlebar_buttons_side.clone()
+    cfg.aero_snap_enabled = dl.aero_snap
+}
+
+pub fn DeclarativeLayout.to_json(dl: DeclarativeLayout) -> str {
+    "{\"id\":\"${dl.id}\",\"wm_mode\":\"${dl.wm_mode}\",\"gaps_in\":${dl.gaps_in},\"gaps_out\":${dl.gaps_out},\"border_size\":${dl.border_size},\"rounding\":${dl.rounding},\"titlebar_buttons_side\":\"${dl.titlebar_buttons_side}\",\"aero_snap\":${dl.aero_snap},\"blur_enabled\":${dl.blur_enabled},\"shadow_enabled\":${dl.shadow_enabled},\"loaded_from_file\":${dl.loaded_from_file}}"
+}
+
+pub fn parse_aero_snap_edge(arg: str) -> Option<AeroSnapEdge> {
+    let a = arg.trim()
+    if a == "left" || a == "l" { return .Some(.Left) }
+    if a == "right" || a == "r" { return .Some(.Right) }
+    if a == "top" || a == "u" || a == "up" { return .Some(.Top) }
+    if a == "bottom" || a == "d" || a == "down" { return .Some(.Bottom) }
+    if a == "topleft" || a == "tl" { return .Some(.TopLeft) }
+    if a == "topright" || a == "tr" { return .Some(.TopRight) }
+    if a == "bottomleft" || a == "bl" { return .Some(.BottomLeft) }
+    if a == "bottomright" || a == "br" { return .Some(.BottomRight) }
+    if a == "max" || a == "maximize" { return .Some(.Maximize) }
+    if a == "restore" || a == "center" { return .Some(.Restore) }
+    .None
+}
+
+/// Zero-allocation Aero Snap geometry calculator for `freedom` / Windows 11 / Ubuntu / macOS layouts!
+@budget(max_heap_allocs: 0)
+pub fn aero_snap_rect(
+    wa: osmund_wm_core.layout.Rect,
+    edge: AeroSnapEdge,
+    gap_in: i32,
+    gap_out: i32,
+) -> osmund_wm_core.layout.Rect {
+    let x = wa.x + gap_out
+    let y = wa.y + gap_out
+    let w = std.num.max(wa.w - gap_out * 2i32, 160i32)
+    let h = std.num.max(wa.h - gap_out * 2i32, 120i32)
+    let hw = std.num.max((w - gap_in) / 2i32, 80i32)
+    let hh = std.num.max((h - gap_in) / 2i32, 80i32)
+    let rx = x + hw + gap_in
+    let rw = std.num.max(w - hw - gap_in, 80i32)
+    let by = y + hh + gap_in
+    let bh = std.num.max(h - hh - gap_in, 80i32)
+    match edge {
+        .Left => osmund_wm_core.layout.Rect { x: x, y: y, w: hw, h: h }
+        .Right => osmund_wm_core.layout.Rect { x: rx, y: y, w: rw, h: h }
+        .Top => osmund_wm_core.layout.Rect { x: x, y: y, w: w, h: hh }
+        .Bottom => osmund_wm_core.layout.Rect { x: x, y: by, w: w, h: bh }
+        .TopLeft => osmund_wm_core.layout.Rect { x: x, y: y, w: hw, h: hh }
+        .TopRight => osmund_wm_core.layout.Rect { x: rx, y: y, w: rw, h: hh }
+        .BottomLeft => osmund_wm_core.layout.Rect { x: x, y: by, w: hw, h: bh }
+        .BottomRight => osmund_wm_core.layout.Rect { x: rx, y: by, w: rw, h: bh }
+        .Maximize => osmund_wm_core.layout.Rect { x: x, y: y, w: w, h: h }
+        .Restore => {
+            let rw2 = (w * 70i32) / 100i32
+            let rh2 = (h * 72i32) / 100i32
+            osmund_wm_core.layout.Rect { x: x + (w - rw2) / 2i32, y: y + (h - rh2) / 2i32, w: rw2, h: rh2 }
+        }
+    }
+}
+
+test "Declarative layout.json supports osmund, windows-11, omarchy, ubuntu, macos presets and zero-alloc Aero Snap" {
+    let win11 = parse_layout_json("{\"id\":\"windows-11\"}")
+    assert win11.wm_mode == "freedom" && win11.gaps_in == 0i32 && win11.rounding == 8i32 && win11.titlebar_buttons_side == "right" && win11.aero_snap
+
+    let mac = parse_layout_json("{\"id\":\"macos\"}")
+    assert mac.wm_mode == "freedom" && mac.titlebar_buttons_side == "left" && mac.rounding == 12i32 && mac.blur_enabled
+
+    let omar = parse_layout_json("{\"id\":\"omarchy\",\"gaps_in\":6,\"rounding\":2}")
+    assert omar.wm_mode == "dwindle" && omar.gaps_in == 6i32 && omar.rounding == 2i32 && !omar.aero_snap
+
+    let ubu = DeclarativeLayout.for_preset("ubuntu")
+    assert ubu.wm_mode == "freedom" && ubu.rounding == 10i32 && ubu.aero_snap
+
+    let wa = osmund_wm_core.layout.Rect { x: 0i32, y: 24i32, w: 1920i32, h: 1056i32 }
+    let left_half = aero_snap_rect(wa, .Left, 0i32, 0i32)
+    let right_half = aero_snap_rect(wa, .Right, 0i32, 0i32)
+    let tl_q = aero_snap_rect(wa, .TopLeft, 0i32, 0i32)
+    let br_q = aero_snap_rect(wa, .BottomRight, 0i32, 0i32)
+    assert left_half.x == 0i32 && left_half.w == 960i32 && left_half.h == 1056i32
+    assert right_half.x == 960i32 && right_half.w == 960i32
+    assert tl_q.w == 960i32 && tl_q.h == 528i32
+    assert br_q.x == 960i32 && br_q.y == 24i32 + 528i32 && br_q.w == 960i32 && br_q.h == 528i32
+
+    // Verify canonical ~/.config/osmund/current/layout.json file loading via MemFs
+    provide { std.sys.MemFs } {
+        let json_s = "{\"id\":\"macos\",\"wm_mode\":\"freedom\",\"rounding\":14,\"aero_snap\":true}"
+        let jb: Vec<u8> = Vec.with_capacity(json_s.len())
+        let raw: [u8] = json_s
+        for i in 0..raw.len() { jb.push(raw[i]) }
+        let ok = try {
+            std.sys.Fs.make_dir_all("/home/test/.config/osmund/current")?
+            std.sys.Fs.write("/home/test/.config/osmund/current/layout.json", jb)?
+            true
+        } catch { _ => false }
+        assert ok
+        let loaded = load_current_layout_json("/home/test")
+        assert loaded is .Some(dl) && dl.id == "macos" && dl.rounding == 14i32 && dl.titlebar_buttons_side == "left" && dl.loaded_from_file
+    }
+}

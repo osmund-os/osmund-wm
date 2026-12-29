@@ -1,0 +1,677 @@
+/// Deterministic Headless Virtual-Output & Visual Compositor Test Harness for `osmund-wm`
+///
+/// Inspired by `gpui-omarchy` (`d410a986`, PRs #35-#44: `headless_app_context`,
+/// `visual_test_context`, `scene_snapshot`, `BgraImage` readback, `present_hitbox_tests`,
+/// `first_draw_tests`, and `bench_context`) in 100% pure zero-`unsafe` Bloodlang:
+///  - `BgraImage`: deterministic BGRA/ARGB framebuffer readback with pixel lookup,
+///    FNV-1a region hashing, channel-diff comparisons, and solid/gradient inspection.
+///  - `SceneSnapshot`: deterministic snapshot of multi-monitor virtual outputs, tiled &
+///    floating windows, layer-shell surfaces, z-ordered hitboxes, focus state, blur pool
+///    memory, damage rect count, and `DrawOutcome`.
+///  - `HeadlessVirtualCompositor`: runnable multi-monitor virtual compositor harness that
+///    exercises BSP/Dwindle + Master-Stack tiling, workspaces, floating occlusion,
+///    layer-shell Liquid Glass Dual-Kawase blur + 8-rect partial damage propagation +
+///    post-blur drop shadows, demand-driven `PresentGate`, lock-free `SurfaceAtlas`,
+///    and shared cross-output `SharedPipelineCache` cleanly in headless CI with zero DRM hardware!
+namespace osmund_wm_core.headless_harness
+
+/// Deterministic BGRA/ARGB framebuffer readback image (mirrors GPUI's `BgraImage`).
+pub struct BgraImage {
+    pub width: i32
+    pub height: i32
+    pub pixels: Vec<u32>
+}
+
+pub fn BgraImage.from_fb(width: i32, height: i32, fb: [u32]) -> BgraImage {
+    let px: Vec<u32> = Vec.with_capacity(fb.len())
+    for i in 0..fb.len() { px.push(fb[i]) }
+    BgraImage { width: width, height: height, pixels: px }
+}
+
+@inline
+pub fn BgraImage.pixel_at(img: BgraImage, x: i32, y: i32) -> u32 {
+    if x < 0i32 || y < 0i32 || x >= img.width || y >= img.height { return 0u32 }
+    let idx = y.to_u64() * img.width.to_u64() + x.to_u64()
+    if idx >= img.pixels.len() { return 0u32 }
+    img.pixels[idx]
+}
+
+/// Deterministic FNV-1a hash of a clipped rectangle inside the BGRA framebuffer.
+pub fn BgraImage.region_hash(img: BgraImage, r: osmund_wm_core.layout.Rect) -> u64 {
+    let x0 = std.num.max(r.x, 0i32)
+    let y0 = std.num.max(r.y, 0i32)
+    let x1 = std.num.min(r.x + r.w, img.width)
+    let y1 = std.num.min(r.y + r.h, img.height)
+    let h = osmund_wm_core.pipeline.FnvHasher.new()
+    h.write_i32(x1 - x0)
+    h.write_i32(y1 - y0)
+    let w_u = img.width.to_u64()
+    for y in y0..y1 {
+        let row = y.to_u64() * w_u
+        for x in x0..x1 {
+            h.write_u32(img.pixels[row + x.to_u64()])
+        }
+    }
+    h.state
+}
+
+pub fn BgraImage.frame_hash(img: BgraImage) -> u64 {
+    img.region_hash(osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: img.width, h: img.height })
+}
+
+@inline
+priv fn abs_diff_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { b - a }
+}
+
+/// Maximum per-channel absolute difference between two equal-sized BGRA readbacks.
+pub fn BgraImage.max_channel_diff(a: BgraImage, b: BgraImage) -> u8 {
+    if a.width != b.width || a.height != b.height || a.pixels.len() != b.pixels.len() {
+        return 255u8
+    }
+    let best = 0u32
+    for i in 0..a.pixels.len() {
+        let pa = a.pixels[i]
+        let pb = b.pixels[i]
+        if pa == pb { continue }
+        let dr = abs_diff_u32((pa >> 16u32) & 0xFFu32, (pb >> 16u32) & 0xFFu32)
+        let dg = abs_diff_u32((pa >> 8u32) & 0xFFu32, (pb >> 8u32) & 0xFFu32)
+        let db = abs_diff_u32(pa & 0xFFu32, pb & 0xFFu32)
+        let m = std.num.max(dr, std.num.max(dg, db))
+        if m > best { best = m }
+    }
+    std.num.min(best, 255u32).to_u8()
+}
+
+/// Number of pixels whose RGB channels differ by more than `tolerance`.
+pub fn BgraImage.diff_pixel_count(a: BgraImage, b: BgraImage, tolerance: u8) -> u64 {
+    if a.width != b.width || a.height != b.height || a.pixels.len() != b.pixels.len() {
+        return std.num.max(a.pixels.len(), b.pixels.len())
+    }
+    let tol = tolerance.to_u32()
+    let diff: u64 = 0u64
+    for i in 0..a.pixels.len() {
+        let pa = a.pixels[i]
+        let pb = b.pixels[i]
+        if pa == pb { continue }
+        let dr = abs_diff_u32((pa >> 16u32) & 0xFFu32, (pb >> 16u32) & 0xFFu32)
+        let dg = abs_diff_u32((pa >> 8u32) & 0xFFu32, (pb >> 8u32) & 0xFFu32)
+        let db = abs_diff_u32(pa & 0xFFu32, pb & 0xFFu32)
+        if dr > tol || dg > tol || db > tol { diff += 1u64 }
+    }
+    diff
+}
+
+@derive(Copy, Eq, Show)
+pub enum HitboxKind {
+    OverlayLayer
+    TopLayer
+    FloatingWindow
+    TiledWindow
+    BottomLayer
+    BackgroundLayer
+}
+
+/// Z-ordered interactive hitbox entry (top-to-bottom paint order).
+@derive(Copy, Eq)
+pub struct HitboxEntry {
+    pub id: u32
+    pub monitor_id: u32
+    pub kind: HitboxKind
+    pub bounds: osmund_wm_core.layout.Rect
+    pub focused: bool
+}
+
+@derive(Copy)
+pub struct WindowSnapshot {
+    pub win_id: u32
+    pub monitor_id: u32
+    pub workspace: u32
+    pub frame: osmund_wm_core.layout.Rect
+    pub content: osmund_wm_core.layout.Rect
+    pub focused: bool
+    pub floating: bool
+}
+
+pub struct VirtualOutput {
+    pub id: u32
+    pub name: str
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub active_ws: u32
+    pub fb: Vec<u32>
+    pub gate: osmund_wm_core.pipeline.PresentGate
+    pub retry: osmund_wm_core.pipeline.OutputRetryState
+    pub damage: osmund_wm_core.backdrop_blur.DamageTracker
+}
+
+@derive(Copy)
+pub struct VirtualWindow {
+    pub win_id: u32
+    pub monitor_id: u32
+    pub workspace: u32
+    pub floating: bool
+    pub float_rect: osmund_wm_core.layout.Rect
+    pub fill_argb: u32
+    pub opacity: u8
+    pub rounding: i32
+}
+
+pub struct VirtualLayer {
+    pub id: u32
+    pub monitor_id: u32
+    pub layer: u32
+    pub namespace_name: str
+    pub rect: osmund_wm_core.layout.Rect
+    pub blur_radius: f64
+    pub rounding: i32
+    pub tint_argb: u32
+    pub shadow_spread: i32
+    pub visible: bool
+}
+
+/// Deterministic scene snapshot for assertions, visual diffs, and CI telemetry.
+pub struct SceneSnapshot {
+    pub frame_index: u64
+    pub outcome: osmund_wm_core.pipeline.DrawOutcome
+    pub frame_hash: u64
+    pub atlas_glyph_gen: u64
+    pub atlas_image_gen: u64
+    pub blur_allocated_bytes: u64
+    pub blur_passes_run: u64
+    pub blur_passes_skipped: u64
+    pub damage_rect_count: u64
+    pub pipeline_builds: u64
+    pub pipeline_hits: u64
+    pub windows: Vec<WindowSnapshot>
+    pub hitboxes: Vec<HitboxEntry>
+}
+
+/// Top-most z-ordered hit-test at global virtual coordinate `(x, y)`.
+pub fn SceneSnapshot.hit_test(s: SceneSnapshot, x: i32, y: i32) -> Option<HitboxEntry> {
+    for i in 0..s.hitboxes.len() {
+        let hb = s.hitboxes[i]
+        if x >= hb.bounds.x && x < hb.bounds.x + hb.bounds.w && y >= hb.bounds.y && y < hb.bounds.y + hb.bounds.h {
+            return .Some(hb)
+        }
+    }
+    .None
+}
+
+/// Self-contained headless virtual-output compositor harness for deterministic CI testing.
+pub struct HeadlessVirtualCompositor {
+    pub outputs: Vec<VirtualOutput>
+    pub trees: Vec<osmund_wm_core.layout.DwindleTree>
+    pub windows: Vec<VirtualWindow>
+    pub layers: Vec<VirtualLayer>
+    pub focused_win: u32
+    pub palette: osmund_wm_core.theme.Palette
+    pub blur_pool: osmund_wm_core.backdrop_blur.BlurPyramidPool
+    pub atlas: osmund_wm_core.pipeline.SurfaceAtlas
+    pub pipelines: osmund_wm_core.pipeline.SharedPipelineCache
+    pub frame_index: u64
+    pub next_win_id: u32
+}
+
+pub fn HeadlessVirtualCompositor.new(
+    width: i32,
+    height: i32,
+    theme: osmund_wm_core.theme.ThemeKind,
+) -> HeadlessVirtualCompositor {
+    let outputs: Vec<VirtualOutput> = Vec.with_capacity(2u64)
+    outputs.push(VirtualOutput {
+        id: 0u32
+        name: "VIRTUAL-1"
+        x: 0i32
+        y: 0i32
+        width: width
+        height: height
+        active_ws: 1u32
+        fb: Vec.filled(width.to_u64() * height.to_u64(), 0u32)
+        gate: osmund_wm_core.pipeline.PresentGate.new()
+        retry: osmund_wm_core.pipeline.OutputRetryState.new()
+        damage: osmund_wm_core.backdrop_blur.DamageTracker.new()
+    })
+    let trees: Vec<osmund_wm_core.layout.DwindleTree> = Vec.with_capacity(11u64)
+    for _ in 0..11u64 { trees.push(osmund_wm_core.layout.DwindleTree.new()) }
+    HeadlessVirtualCompositor {
+        outputs: outputs
+        trees: trees
+        windows: Vec.new()
+        layers: Vec.new()
+        focused_win: 0u32
+        palette: osmund_wm_core.theme.palette_for(theme)
+        blur_pool: osmund_wm_core.backdrop_blur.BlurPyramidPool.new()
+        atlas: osmund_wm_core.pipeline.SurfaceAtlas.new(64u64)
+        pipelines: osmund_wm_core.pipeline.SharedPipelineCache.new()
+        frame_index: 0u64
+        next_win_id: 1u32
+    }
+}
+
+/// Adds an additional virtual monitor (for headless multi-monitor CI verification!).
+pub fn HeadlessVirtualCompositor.add_output(mut c: HeadlessVirtualCompositor, name: str, x: i32, y: i32, width: i32, height: i32, active_ws: u32) -> u32 {
+    let oid = c.outputs.len().to_u32()
+    c.outputs.push(VirtualOutput {
+        id: oid
+        name: name.clone()
+        x: x
+        y: y
+        width: width
+        height: height
+        active_ws: active_ws
+        fb: Vec.filled(width.to_u64() * height.to_u64(), 0u32)
+        gate: osmund_wm_core.pipeline.PresentGate.new()
+        retry: osmund_wm_core.pipeline.OutputRetryState.new()
+        damage: osmund_wm_core.backdrop_blur.DamageTracker.new()
+    })
+    oid
+}
+
+pub fn HeadlessVirtualCompositor.spawn_tiled(mut c: HeadlessVirtualCompositor, monitor_id: u32, ws: u32, fill_argb: u32) -> u32 {
+    let wid = c.next_win_id
+    c.next_win_id += 1u32
+    let m_idx = monitor_id.to_u64()
+    let vp = osmund_wm_core.layout.Rect {
+        x: 0i32, y: 0i32
+        w: c.outputs[m_idx].width, h: c.outputs[m_idx].height
+    }
+    let _ = c.trees[ws.to_u64()].insert_window(wid, c.focused_win, vp)
+    c.windows.push(VirtualWindow {
+        win_id: wid
+        monitor_id: monitor_id
+        workspace: ws
+        floating: false
+        float_rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+        fill_argb: fill_argb
+        opacity: 255u8
+        rounding: c.palette.rounding
+    })
+    c.focused_win = wid
+    c.outputs[m_idx].damage.mark_everything(c.outputs[m_idx].width, c.outputs[m_idx].height)
+    wid
+}
+
+pub fn HeadlessVirtualCompositor.spawn_floating(mut c: HeadlessVirtualCompositor, monitor_id: u32, ws: u32, rect: osmund_wm_core.layout.Rect, fill_argb: u32) -> u32 {
+    let wid = c.next_win_id
+    c.next_win_id += 1u32
+    c.windows.push(VirtualWindow {
+        win_id: wid
+        monitor_id: monitor_id
+        workspace: ws
+        floating: true
+        float_rect: rect
+        fill_argb: fill_argb
+        opacity: 255u8
+        rounding: c.palette.rounding
+    })
+    c.focused_win = wid
+    let m_idx = monitor_id.to_u64()
+    c.outputs[m_idx].damage.add(osmund_wm_core.backdrop_blur.DamageRect.from_rect(rect))
+    wid
+}
+
+pub fn HeadlessVirtualCompositor.add_blur_layer(
+    mut c: HeadlessVirtualCompositor,
+    monitor_id: u32,
+    layer: u32,
+    ns: str,
+    rect: osmund_wm_core.layout.Rect,
+    blur_radius: f64,
+    tint_argb: u32,
+    shadow_spread: i32,
+) -> u32 {
+    let lid = c.next_win_id
+    c.next_win_id += 1u32
+    c.layers.push(VirtualLayer {
+        id: lid
+        monitor_id: monitor_id
+        layer: layer
+        namespace_name: ns.clone()
+        rect: rect
+        blur_radius: blur_radius
+        rounding: c.palette.rounding
+        tint_argb: tint_argb
+        shadow_spread: shadow_spread
+        visible: true
+    })
+    let m_idx = monitor_id.to_u64()
+    c.outputs[m_idx].damage.mark_everything(c.outputs[m_idx].width, c.outputs[m_idx].height)
+    lid
+}
+
+pub fn HeadlessVirtualCompositor.set_layer_visible(mut c: HeadlessVirtualCompositor, lid: u32, vis: bool) {
+    for i in 0..c.layers.len() {
+        if c.layers[i].id == lid {
+            c.layers[i].visible = vis
+            let m_idx = c.layers[i].monitor_id.to_u64()
+            c.outputs[m_idx].damage.mark_everything(c.outputs[m_idx].width, c.outputs[m_idx].height)
+            break
+        }
+    }
+}
+
+pub fn HeadlessVirtualCompositor.switch_workspace(mut c: HeadlessVirtualCompositor, monitor_id: u32, ws: u32) {
+    let m_idx = monitor_id.to_u64()
+    c.outputs[m_idx].active_ws = ws
+    c.outputs[m_idx].damage.mark_everything(c.outputs[m_idx].width, c.outputs[m_idx].height)
+}
+
+/// Damages a single pixel rectangle on `monitor_id` (for partial-damage & blur-reach tests).
+pub fn HeadlessVirtualCompositor.damage_rect(mut c: HeadlessVirtualCompositor, monitor_id: u32, r: osmund_wm_core.layout.Rect) {
+    let m_idx = monitor_id.to_u64()
+    c.outputs[m_idx].damage.add(osmund_wm_core.backdrop_blur.DamageRect.from_rect(r))
+}
+
+priv fn compute_output_scene_hash(
+    c: HeadlessVirtualCompositor,
+    m_idx: u64,
+    tiled: [osmund_wm_core.layout.TiledRect],
+) -> u64 {
+    let h = osmund_wm_core.pipeline.FnvHasher.new()
+    let mon = c.outputs[m_idx]
+    h.write_u32(mon.id)
+    h.write_u32(mon.active_ws)
+    h.write_u32(c.focused_win)
+    h.write_u32(c.palette.bg)
+    for i in 0..tiled.len() {
+        let t = tiled[i]
+        h.write_u32(t.win_id)
+        h.write_i32(t.frame.x); h.write_i32(t.frame.y); h.write_i32(t.frame.w); h.write_i32(t.frame.h)
+    }
+    for i in 0..c.windows.len() {
+        let w = c.windows[i]
+        if w.monitor_id == mon.id && w.workspace == mon.active_ws {
+            h.write_u32(w.win_id); h.write_u32(w.fill_argb); h.write_u32(if w.floating { 1u32 } else { 0u32 })
+            h.write_i32(w.float_rect.x); h.write_i32(w.float_rect.y)
+        }
+    }
+    for i in 0..c.layers.len() {
+        let l = c.layers[i]
+        if l.monitor_id == mon.id && l.visible {
+            h.write_u32(l.id); h.write_u32(l.tint_argb); h.write_i32(l.rect.x); h.write_i32(l.rect.y)
+        }
+    }
+    h.state
+}
+
+/// Renders `monitor_id` deterministically (respecting demand-driven `PresentGate`,
+/// 8-rect blur damage propagation, lazy `BlurPyramidPool`, and post-blur drop shadows)
+/// and returns both a `SceneSnapshot` and a `BgraImage` readback!
+pub fn HeadlessVirtualCompositor.render_output(
+    mut c: HeadlessVirtualCompositor,
+    monitor_id: u32,
+) -> (SceneSnapshot, BgraImage) {
+    c.frame_index += 1u64
+    c.atlas.begin_frame()
+    let m_idx = monitor_id.to_u64()
+    let mw = c.outputs[m_idx].width
+    let mh = c.outputs[m_idx].height
+    let mx = c.outputs[m_idx].x
+    let my = c.outputs[m_idx].y
+    let ws = c.outputs[m_idx].active_ws
+    let b = c.palette.border_size
+
+    let tiled: Vec<osmund_wm_core.layout.TiledRect> = Vec.with_capacity(16u64)
+    let vp = osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: mw, h: mh }
+    c.trees[ws.to_u64()].recompute(vp, c.palette.gaps_in, c.palette.gaps_out, b, mut tiled)
+
+    let scene_hash = compute_output_scene_hash(c, m_idx, tiled)
+    let has_damage = c.outputs[m_idx].damage.everything || c.outputs[m_idx].damage.rects.len() > 0u64
+    let dmg_count = c.outputs[m_idx].damage.rects.len()
+
+    let will_present = c.outputs[m_idx].gate.should_present(
+        scene_hash,
+        osmund_wm_core.pipeline.PresentDemand { explicit_damage: has_damage, anim_active: false },
+    )
+    let outcome = c.outputs[m_idx].gate.last_outcome
+
+    let win_snaps: Vec<WindowSnapshot> = Vec.with_capacity(tiled.len() + 4u64)
+    let hitboxes: Vec<HitboxEntry> = Vec.with_capacity(tiled.len() + c.layers.len() + 4u64)
+
+    // Build top-to-bottom hitboxes (Overlay -> Top -> Floating -> Tiled -> Bottom/Bg)
+    for band_rev in 0..2u32 {
+        let band = 3u32 - band_rev
+        for i in 0..c.layers.len() {
+            let l = c.layers[i]
+            if l.monitor_id == monitor_id && l.visible && l.layer == band {
+                let kind = if band == 3u32 { HitboxKind.OverlayLayer } else { HitboxKind.TopLayer }
+                hitboxes.push(HitboxEntry {
+                    id: l.id, monitor_id: monitor_id, kind: kind
+                    bounds: osmund_wm_core.layout.Rect { x: mx + l.rect.x, y: my + l.rect.y, w: l.rect.w, h: l.rect.h }
+                    focused: false
+                })
+            }
+        }
+    }
+    for i in 0..c.windows.len() {
+        let w = c.windows[i]
+        if w.monitor_id == monitor_id && w.workspace == ws && w.floating {
+            let cr = osmund_wm_core.layout.Rect {
+                x: w.float_rect.x + b, y: w.float_rect.y + b
+                w: std.num.max(w.float_rect.w - b * 2i32, 1i32)
+                h: std.num.max(w.float_rect.h - b * 2i32, 1i32)
+            }
+            win_snaps.push(WindowSnapshot {
+                win_id: w.win_id, monitor_id: monitor_id, workspace: ws
+                frame: w.float_rect, content: cr
+                focused: w.win_id == c.focused_win, floating: true
+            })
+            hitboxes.push(HitboxEntry {
+                id: w.win_id, monitor_id: monitor_id, kind: .FloatingWindow
+                bounds: osmund_wm_core.layout.Rect { x: mx + w.float_rect.x, y: my + w.float_rect.y, w: w.float_rect.w, h: w.float_rect.h }
+                focused: w.win_id == c.focused_win
+            })
+        }
+    }
+    for i in 0..tiled.len() {
+        let t = tiled[i]
+        let cr = osmund_wm_core.layout.Rect {
+            x: t.frame.x + b, y: t.frame.y + b
+            w: std.num.max(t.frame.w - b * 2i32, 1i32)
+            h: std.num.max(t.frame.h - b * 2i32, 1i32)
+        }
+        win_snaps.push(WindowSnapshot {
+            win_id: t.win_id, monitor_id: monitor_id, workspace: ws
+            frame: t.frame, content: cr
+            focused: t.win_id == c.focused_win, floating: false
+        })
+        hitboxes.push(HitboxEntry {
+            id: t.win_id, monitor_id: monitor_id, kind: .TiledWindow
+            bounds: osmund_wm_core.layout.Rect { x: mx + t.frame.x, y: my + t.frame.y, w: t.frame.w, h: t.frame.h }
+            focused: t.win_id == c.focused_win
+        })
+    }
+
+    if will_present {
+        if c.outputs[m_idx].damage.everything || c.frame_index == 1u64 {
+            osmund_wm_core.render.simd_fill_u32(mut c.outputs[m_idx].fb, c.palette.bg)
+
+            // 1. Tiled windows (cached in lock-free atlas)
+            for i in 0..tiled.len() {
+                let t = tiled[i]
+                let fill = c.palette.surface
+                let rnd = c.palette.rounding
+                for wi in 0..c.windows.len() {
+                    if c.windows[wi].win_id == t.win_id {
+                        fill = c.windows[wi].fill_argb
+                        rnd = c.windows[wi].rounding
+                        break
+                    }
+                }
+                let _ = c.atlas.insert(t.win_id.to_u64(), .SurfaceImage, t.frame.w.to_u32(), t.frame.h.to_u32())
+                osmund_wm_core.render.draw_window_border(mut c.outputs[m_idx].fb, mw, mh, t.frame, b, rnd, t.win_id == c.focused_win, c.palette)
+                osmund_wm_core.render.fill_rect(
+                    mut c.outputs[m_idx].fb, mw, mh,
+                    t.frame.x + b, t.frame.y + b,
+                    std.num.max(t.frame.w - b * 2i32, 1i32),
+                    std.num.max(t.frame.h - b * 2i32, 1i32),
+                    fill,
+                )
+            }
+
+            // 2. Floating windows
+            for i in 0..c.windows.len() {
+                let w = c.windows[i]
+                if w.monitor_id == monitor_id && w.workspace == ws && w.floating {
+                    osmund_wm_core.render.draw_window_border(mut c.outputs[m_idx].fb, mw, mh, w.float_rect, b, w.rounding, w.win_id == c.focused_win, c.palette)
+                    osmund_wm_core.render.fill_rect(
+                        mut c.outputs[m_idx].fb, mw, mh,
+                        w.float_rect.x + b, w.float_rect.y + b,
+                        std.num.max(w.float_rect.w - b * 2i32, 1i32),
+                        std.num.max(w.float_rect.h - b * 2i32, 1i32),
+                        w.fill_argb,
+                    )
+                }
+            }
+        }
+
+        // 3. Liquid Glass Dual-Kawase backdrop blur layers (shared pipeline + lazy pyramid + 8-rect damage!)
+        //    Shadows are painted strictly AFTER blur -> zero black halo artifacts!
+        let had_visible_blur = false
+        for i in 0..c.layers.len() {
+            let l = c.layers[i]
+            if l.monitor_id == monitor_id && l.visible && osmund_wm_core.backdrop_blur.supports_radius(l.blur_radius) {
+                had_visible_blur = true
+                let _ = c.pipelines.blur_for_radius(l.blur_radius)
+                let spec = osmund_wm_core.backdrop_blur.BackdropBlurSpec {
+                    bounds: l.rect
+                    radius: l.blur_radius
+                    rounding: l.rounding
+                    opacity: 255u8
+                    tint_argb: l.tint_argb
+                }
+                let _ = osmund_wm_core.backdrop_blur.apply_backdrop_blur(
+                    mut c.outputs[m_idx].fb, mw, mh,
+                    spec, mut c.blur_pool, mut c.outputs[m_idx].damage,
+                )
+                if l.shadow_spread > 0i32 {
+                    osmund_wm_core.backdrop_blur.draw_drop_shadow_after_blur(
+                        mut c.outputs[m_idx].fb, mw, mh,
+                        l.rect, l.shadow_spread, 2i32, 140u8, 0x000000u32,
+                    )
+                }
+            }
+        }
+        // Check if ANY output still has a visible blur layer before releasing lazy pyramid pool
+        if !had_visible_blur {
+            for i in 0..c.layers.len() {
+                if c.layers[i].visible && osmund_wm_core.backdrop_blur.supports_radius(c.layers[i].blur_radius) {
+                    had_visible_blur = true
+                    break
+                }
+            }
+        }
+        c.blur_pool.release_if_unused(had_visible_blur)
+        c.outputs[m_idx].retry.record(.Presented, c.frame_index * 16_000_000u64)
+        c.outputs[m_idx].damage.clear()
+    }
+
+    let img = BgraImage.from_fb(mw, mh, c.outputs[m_idx].fb)
+    let snap = SceneSnapshot {
+        frame_index: c.frame_index
+        outcome: outcome
+        frame_hash: img.frame_hash()
+        atlas_glyph_gen: c.atlas.glyph_generation
+        atlas_image_gen: c.atlas.image_generation
+        blur_allocated_bytes: c.blur_pool.allocated_bytes()
+        blur_passes_run: c.blur_pool.passes_run
+        blur_passes_skipped: c.blur_pool.passes_skipped
+        damage_rect_count: dmg_count
+        pipeline_builds: c.pipelines.builds
+        pipeline_hits: c.pipelines.hits
+        windows: win_snaps
+        hitboxes: hitboxes
+    }
+    (snap, img)
+}
+
+test "Headless first_draw_tests, present_hitbox_tests, Liquid Glass blur damage/lazy-free, and multi-monitor shared pipelines" {
+    let comp = HeadlessVirtualCompositor.new(320i32, 200i32, .AdmiraltyDark)
+    // Add second virtual output positioned to the right (multi-monitor headless CI!)
+    let mon2 = comp.add_output("VIRTUAL-2", 320i32, 0i32, 320i32, 200i32, 2u32)
+    assert mon2 == 1u32
+
+    // Spawn 2 tiled windows on monitor 0 (workspace 1) with distinct colors
+    let w1 = comp.spawn_tiled(0u32, 1u32, 0xFF104080u32)
+    let w2 = comp.spawn_tiled(0u32, 1u32, 0xFFCC2244u32)
+    // Spawn a floating window occluding the center
+    let wf = comp.spawn_floating(0u32, 1u32, osmund_wm_core.layout.Rect { x: 110i32, y: 60i32, w: 100i32, h: 80i32 }, 0xFF22AA66u32)
+
+    // FIRST DRAW TEST: renders deterministically, 0 blur bytes allocated (no blur layer yet!)
+    let (s1, img1) = comp.render_output(0u32)
+    assert s1.outcome == .Presented
+    assert s1.blur_allocated_bytes == 0u64
+    assert s1.windows.len() == 3u64
+    // BGRA readback proves exact pixel colors inside left tile, right tile, and centered floating window!
+    assert img1.pixel_at(40i32, 100i32) == 0xFF104080u32
+    assert img1.pixel_at(280i32, 100i32) == 0xFFCC2244u32
+    assert img1.pixel_at(160i32, 100i32) == 0xFF22AA66u32
+
+    // DEMAND-DRIVEN IDLE PRESENT GATE: unchanged second draw skips work (`SkippedUnchanged`) with identical readback!
+    let (s2, img2) = comp.render_output(0u32)
+    assert s2.outcome == .SkippedUnchanged
+    assert s2.frame_hash == s1.frame_hash
+    assert img1.max_channel_diff(img2) == 0u8
+    assert img1.diff_pixel_count(img2, 0u8) == 0u64
+
+    // PRESENT HITBOX TESTS: floating window occludes tiled windows at center; left/right hit w1/w2!
+    let h_center = s1.hit_test(160i32, 100i32)
+    assert h_center is .Some(hc) && hc.id == wf && hc.kind == .FloatingWindow && hc.focused
+    let h_left = s1.hit_test(40i32, 100i32)
+    assert h_left is .Some(hl) && hl.id == w1 && hl.kind == .TiledWindow
+    let h_right = s1.hit_test(280i32, 100i32)
+    assert h_right is .Some(hr) && hr.id == w2 && hr.kind == .TiledWindow
+
+    // LIQUID GLASS BACKDROP BLUR + 8-RECT DAMAGE PROPAGATION + ZERO-HALO SHADOW + LAZY FREE:
+    let glass = comp.add_blur_layer(
+        0u32, 3u32, "osmund-dock",
+        osmund_wm_core.layout.Rect { x: 100i32, y: 145i32, w: 120i32, h: 42i32 },
+        8.0, 0x3006132Eu32, 6i32,
+    )
+    let (s3, img3) = comp.render_output(0u32)
+    assert s3.outcome == .Presented
+    assert s3.blur_allocated_bytes > 0u64
+    assert s3.blur_passes_run == 1u64
+    assert s3.pipeline_builds == 1u64
+    // Overlay hitbox now takes top priority over tiled windows at (160, 165)
+    let h_dock = s3.hit_test(160i32, 165i32)
+    assert h_dock is .Some(hd) && hd.id == glass && hd.kind == .OverlayLayer
+    // Frame hash changed visibly due to blurred Liquid Glass dock
+    assert s3.frame_hash != s1.frame_hash
+    assert img1.diff_pixel_count(img3, 4u8) > 100u64
+
+    // Partial damage strictly OUTSIDE blur reach (top-left corner 0..8, 0..8) must trigger ZERO blur passes!
+    comp.damage_rect(0u32, osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 8i32, h: 8i32 })
+    let (s4, _) = comp.render_output(0u32)
+    assert s4.outcome == .Presented
+    assert s4.blur_passes_run == 1u64 // unchanged!
+    assert s4.blur_passes_skipped >= 1u64
+
+    // Multi-monitor shared pipeline cache: monitor 2 with same radius reuses compiled blur pipeline (`hits >= 1`)!
+    let _ = comp.spawn_tiled(mon2, 2u32, 0xFF335577u32)
+    let _ = comp.add_blur_layer(
+        mon2, 2u32, "osmund-bar",
+        osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 320i32, h: 28i32 },
+        8.0, 0x28040B1Cu32, 4i32,
+    )
+    let (s_m2, _) = comp.render_output(mon2)
+    assert s_m2.pipeline_builds == 1u64 && s_m2.pipeline_hits >= 1u64
+    // Global virtual hitbox on monitor 2 sits at x >= 320
+    let h_m2 = s_m2.hit_test(400i32, 14i32)
+    assert h_m2 is .Some(hm2) && hm2.monitor_id == mon2 && hm2.kind == .TopLayer
+
+    // Hiding all blur layers immediately frees lazy pyramid pool back to 0 bytes!
+    comp.set_layer_visible(glass, false)
+    for i in 0..comp.layers.len() { comp.layers[i].visible = false }
+    let (s5, _) = comp.render_output(0u32)
+    assert s5.blur_allocated_bytes == 0u64
+
+    // Workspace switch to empty workspace 3 clears visible windows cleanly
+    comp.switch_workspace(0u32, 3u32)
+    let (s6, img6) = comp.render_output(0u32)
+    assert s6.windows.len() == 0u64
+    assert img6.pixel_at(40i32, 100i32) == comp.palette.bg
+}

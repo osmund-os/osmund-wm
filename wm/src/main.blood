@@ -26,6 +26,8 @@ priv struct CliConfig {
     bench_layout_iters: u64
     bench_simd_iters: u64
     bench_damage_iters: u64
+    bench_blur_iters: u64
+    virtual_outputs: u32
     render_fb: bool
     enable_ipc: bool
     run_exec_once: bool
@@ -45,6 +47,8 @@ priv fn default_cli() -> CliConfig {
         bench_layout_iters: 0u64
         bench_simd_iters: 0u64
         bench_damage_iters: 0u64
+        bench_blur_iters: 0u64
+        virtual_outputs: 1u32
         render_fb: true
         enable_ipc: true
         run_exec_once: false
@@ -91,6 +95,12 @@ priv fn parse_args(args: [str]) -> CliConfig {
         } else if a == "--bench-damage" && i + 1u64 < args.len() {
             i += 1u64
             cfg.bench_damage_iters = std.num.parse_u64(args[i]) ?? 1000u64
+        } else if a == "--bench-blur" && i + 1u64 < args.len() {
+            i += 1u64
+            cfg.bench_blur_iters = std.num.parse_u64(args[i]) ?? 100u64
+        } else if a == "--virtual-outputs" && i + 1u64 < args.len() {
+            i += 1u64
+            cfg.virtual_outputs = (std.num.parse_u64(args[i]) ?? 1u64).to_u32()
         } else if a == "--no-fb" {
             cfg.render_fb = false
         } else if a == "--no-ipc" {
@@ -188,6 +198,53 @@ priv fn run_damage_bench(iters: u64, width: i32, height: i32) needs { std.sys.St
     std.sys.Stdio.write_out("{\"bench\":\"simd_damage_blit\",\"iters\":$iters,\"line_946x24_p50_ns\":${line_samples[iters / 2u64]},\"line_946x24_p99_ns\":${line_samples[(iters * 99u64) / 100u64]},\"tile_946x1060_p50_ns\":${tile_samples[iters / 2u64]},\"tile_946x1060_p99_ns\":${tile_samples[(iters * 99u64) / 100u64]}}\n")?
 }
 
+priv fn run_blur_bench(iters: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let w = 1920i32
+    let h = 1080i32
+    let fb = Vec.filled(w.to_u64() * h.to_u64(), 0xFF040B1Cu32)
+    osmund_wm_core.render.fill_rect(mut fb, w, h, 400i32, 0i32, 800i32, 200i32, 0xFFC8102Eu32)
+    let pool = osmund_wm_core.backdrop_blur.BlurPyramidPool.new()
+    let spec = osmund_wm_core.backdrop_blur.BackdropBlurSpec {
+        bounds: osmund_wm_core.layout.Rect { x: 760i32, y: 12i32, w: 400i32, h: 64i32 }
+        radius: 8.0
+        rounding: 10i32
+        opacity: 255u8
+        tint_argb: 0x3006132Eu32
+    }
+    let dmg = osmund_wm_core.backdrop_blur.DamageTracker.new()
+    // 1. Outside-reach skip benchmark (zero blur work!)
+    let skip_samples: Vec<u64> = Vec.with_capacity(iters)
+    for _ in 0..iters {
+        dmg.clear()
+        dmg.add(osmund_wm_core.backdrop_blur.DamageRect { left: 0i32, top: 900i32, right: 120i32, bottom: 960i32 })
+        let t0 = std.perf.now_ns()
+        let _ = osmund_wm_core.backdrop_blur.apply_backdrop_blur(mut fb, w, h, spec, mut pool, mut dmg)
+        skip_samples.push(std.perf.now_ns() - t0)
+    }
+    let pre_alloc = pool.allocated_bytes()
+    skip_samples.sort()
+
+    // 2. Active Dual-Kawase blur benchmark (400x64 Liquid Glass bar, radius 8px) with warmup
+    for _ in 0..10u64 {
+        dmg.mark_everything(w, h)
+        let _ = osmund_wm_core.backdrop_blur.apply_backdrop_blur(mut fb, w, h, spec, mut pool, mut dmg)
+    }
+    let blur_samples: Vec<u64> = Vec.with_capacity(iters)
+    for _ in 0..iters {
+        dmg.mark_everything(w, h)
+        let t0 = std.perf.now_ns()
+        let _ = osmund_wm_core.backdrop_blur.apply_backdrop_blur(mut fb, w, h, spec, mut pool, mut dmg)
+        blur_samples.push(std.perf.now_ns() - t0)
+    }
+    let active_alloc = pool.allocated_bytes()
+    pool.release_if_unused(false)
+    let post_free_alloc = pool.allocated_bytes()
+    let _ = fb[12u64 * w.to_u64() + 760u64].black_box()
+    blur_samples.sort()
+
+    std.sys.Stdio.write_out("{\"bench\":\"dual_kawase_backdrop_blur\",\"panel\":\"400x64\",\"radius\":8.0,\"iters\":$iters,\"blur_p50_ns\":${blur_samples[iters / 2u64]},\"blur_p99_ns\":${blur_samples[(iters * 99u64) / 100u64]},\"outside_reach_skip_p50_ns\":${skip_samples[iters / 2u64]},\"pre_alloc_bytes\":$pre_alloc,\"active_alloc_bytes\":$active_alloc,\"post_free_bytes\":$post_free_alloc}\n")?
+}
+
 priv fn open_selected_backend(cli: CliConfig, runtime_dir: str) -> osmund_wm.backend.DisplayBackend needs { osmund_wm.os_unix.PosixScm, std.sys.Env } {
     let host_wl = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
     if cli.backend == "drm" {
@@ -229,6 +286,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
     if cli.bench_damage_iters > 0u64 {
         try { run_damage_bench(cli.bench_damage_iters, cli.width, cli.height)?; return 0u8 } catch {
             e => { std.sys.Stdio.eprintln("osmund-wm: damage bench error: $e"); return 1u8 }
+        }
+    }
+    if cli.bench_blur_iters > 0u64 {
+        try { run_blur_bench(cli.bench_blur_iters)?; return 0u8 } catch {
+            e => { std.sys.Stdio.eprintln("osmund-wm: blur bench error: $e"); return 1u8 }
         }
     }
 
@@ -331,6 +393,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 },
                 move hypr_cfg,
             )
+            if cli.virtual_outputs > 1u32 { comp.add_virtual_outputs(cli.virtual_outputs) }
             if cli.run_exec_once { comp.run_exec_once_list() }
 
             let startup_us = (std.perf.now_ns() - start_ns) / 1000u64
@@ -353,13 +416,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 }
 
                 let anim_active = comp.tick_animations()
-                let timeout_opt: Option<u64> = if comp.damage_dirty {
-                    .Some(0u64)
-                } else if anim_active {
-                    .Some(8_000_000u64) // ~120Hz smooth animation pacing
-                } else {
-                    .Some(16_000_000u64) // VFR idle sleep
-                }
+                let now_ns = std.perf.now_ns()
+                let retry_rem = comp.retry.remaining_backoff_ns(now_ns)
+                let timeout_opt = osmund_wm_core.pipeline.PresentGate.poll_timeout_ns(
+                    osmund_wm_core.pipeline.PollDemand {
+                        has_damage: comp.damage_dirty
+                        anim_active: anim_active
+                        retry_remaining_ns: retry_rem
+                        vfr_enabled: comp.config.vfr
+                    },
+                )
                 let ready_n = try { std.sys.Poll.wait(mut poller, mut events, timeout_opt)? } catch { _ => 0u64 }
 
                 let poll_backend = false
@@ -421,7 +487,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 if comp.damage_dirty {
                     comp.composite_and_present(mut srv)
                     if disp.kind != .Headless && comp.fb.len() == (comp.width.to_u64() * comp.height.to_u64()) {
-                        disp.present(comp.fb, comp.width, comp.height)
+                        let pnow = std.perf.now_ns()
+                        if comp.retry.can_attempt(pnow) {
+                            let outcome = disp.present(comp.fb, comp.width, comp.height)
+                            comp.retry.record(outcome, pnow)
+                        }
                     }
                 }
                 srv.flush_all()

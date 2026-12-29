@@ -108,6 +108,7 @@ pub struct LayerMeta {
     pub m_left: i32
     pub kb_interactivity: u32
     pub no_anim: bool
+    pub blur: bool
     pub rect: osmund_wm_core.layout.Rect
 }
 
@@ -148,6 +149,12 @@ pub struct Compositor {
     pub running: bool
     pub render_fb: bool
     pub fb: Vec<u32>
+    pub blur_pool: osmund_wm_core.backdrop_blur.BlurPyramidPool
+    pub damage: osmund_wm_core.backdrop_blur.DamageTracker
+    pub present_gate: osmund_wm_core.pipeline.PresentGate
+    pub atlas: osmund_wm_core.pipeline.SurfaceAtlas
+    pub pipelines: osmund_wm_core.pipeline.SharedPipelineCache
+    pub retry: osmund_wm_core.pipeline.OutputRetryState
     pub telemetry: FrameTelemetry
 }
 
@@ -243,7 +250,45 @@ pub fn Compositor.new(
         running: true
         render_fb: init.render_fb
         fb: Vec.new()
+        blur_pool: osmund_wm_core.backdrop_blur.BlurPyramidPool.new()
+        damage: osmund_wm_core.backdrop_blur.DamageTracker.new()
+        present_gate: osmund_wm_core.pipeline.PresentGate.new()
+        atlas: osmund_wm_core.pipeline.SurfaceAtlas.new(128u64)
+        pipelines: osmund_wm_core.pipeline.SharedPipelineCache.new()
+        retry: osmund_wm_core.pipeline.OutputRetryState.new()
         telemetry: FrameTelemetry.new()
+    }
+}
+
+/// Adds extra side-by-side virtual monitors for headless multi-monitor CI testing (`--virtual-outputs N`).
+pub fn Compositor.add_virtual_outputs(mut c: Compositor, total_count: u32) {
+    if total_count <= 1u32 { return }
+    let cap = std.num.min(total_count, 8u32)
+    let cur_x = c.width
+    for idx in 1..cap {
+        let num = idx + 1u32
+        c.monitors.push(Monitor {
+            id: idx
+            name: "VIRTUAL-$num"
+            desc: "osmund-wm-virtual-$num"
+            x: cur_x
+            y: 0i32
+            width: c.width
+            height: c.height
+            refresh_mhz: 60000i32
+            scale_120: 120u32
+            transform: 0i32
+            active_ws: std.num.min(num, 10u32)
+            special_ws_name: ""
+            reserved_l: 0i32
+            reserved_t: 0i32
+            reserved_r: 0i32
+            reserved_b: 0i32
+            dpms: true
+            vrr: c.config.vrr > 0i32
+            focused: false
+        })
+        cur_x += c.width
     }
 }
 
@@ -688,7 +733,7 @@ pub fn Compositor.handle_wl_action(
                 c.width,
                 c.height,
             )
-            let is_float = eval.floating || eval.pinned
+            let is_float = eval.floating || eval.pinned || c.config.layout_name == "freedom"
             let target_ws = c.ws_idx().to_u32()
             if !eval.workspace_spec.is_empty() {
                 if eval.workspace_spec.starts_with("special:") {
@@ -848,7 +893,7 @@ pub fn Compositor.handle_wl_action(
                 win_id: win_id, layer: layer, namespace_name: ns.clone()
                 width: w, height: h, anchor: anchor, exclusive_zone: exclusive_zone
                 m_top: m_top, m_right: m_right, m_bottom: m_bottom, m_left: m_left
-                kb_interactivity: kb_interactivity, no_anim: lrule.no_anim
+                kb_interactivity: kb_interactivity, no_anim: lrule.no_anim, blur: lrule.blur
                 rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: w.to_i32(), h: h.to_i32() }
             })
             c.recompute_layers()
@@ -976,11 +1021,33 @@ priv fn Compositor.blit_one_surface(
     }
 }
 
-priv fn Compositor.draw_layer_band(mut c: Compositor, srv: osmund_wm.wl_server.WlServer, band: u32) -> bool {
+priv fn Compositor.draw_layer_band(mut c: Compositor, srv: osmund_wm.wl_server.WlServer, band: u32, mut had_blur: bool) -> bool {
     let drew = false
+    let blur_rad = (c.config.blur_size * std.num.max(c.config.blur_passes, 1i32)).to_f64()
     for i in 0..c.layers.len() {
         if c.layers[i].layer == band {
             let lr = c.layers[i].rect
+            if c.layers[i].blur && c.config.blur_enabled && osmund_wm_core.backdrop_blur.supports_radius(blur_rad) {
+                had_blur = true
+                let _ = c.pipelines.blur_for_radius(blur_rad)
+                let spec = osmund_wm_core.backdrop_blur.BackdropBlurSpec {
+                    bounds: lr
+                    radius: blur_rad
+                    rounding: c.config.palette.rounding
+                    opacity: 255u8
+                    tint_argb: 0u32
+                }
+                let _ = osmund_wm_core.backdrop_blur.apply_backdrop_blur(
+                    mut c.fb, c.width, c.height,
+                    spec, mut c.blur_pool, mut c.damage,
+                )
+                if c.config.shadow_enabled {
+                    osmund_wm_core.backdrop_blur.draw_drop_shadow_after_blur(
+                        mut c.fb, c.width, c.height,
+                        lr, 8i32, 2i32, 120u8, 0x000000u32,
+                    )
+                }
+            }
             c.blit_one_surface(srv, c.layers[i].win_id, lr, 0i32, 0i32, lr.w, lr.h, false, 255u8, false)
             drew = true
         }
@@ -1022,10 +1089,13 @@ pub fn Compositor.composite_and_present(
         }
         if need_full {
             c.telemetry.full_frames += 1u64
+            c.atlas.begin_frame()
+            c.damage.mark_everything(c.width, c.height)
+            let had_blur = false
             osmund_wm_core.render.simd_fill_u32(mut c.fb, pal.bg)
 
             // 1. Background & Bottom Layer-Shell surfaces (wallpaper, desktop widgets)
-            let has_bg_layer = c.draw_layer_band(srv, 0u32) || c.draw_layer_band(srv, 1u32)
+            let has_bg_layer = c.draw_layer_band(srv, 0u32, mut had_blur) || c.draw_layer_band(srv, 1u32, mut had_blur)
 
             // 2. Tiled Windows (with rounded borders, groupbars, and bezier animation interpolation)
             let tiled_over_bg = !has_bg_layer
@@ -1077,8 +1147,11 @@ pub fn Compositor.composite_and_present(
             }
 
             // 4. Top & Overlay Layer-Shell surfaces (Quickshell bar, dock, mako notifications, fuzzel)
-            let _ = c.draw_layer_band(srv, 2u32)
-            let _ = c.draw_layer_band(srv, 3u32)
+            let _ = c.draw_layer_band(srv, 2u32, mut had_blur)
+            let _ = c.draw_layer_band(srv, 3u32, mut had_blur)
+            // Lazy blur pyramid eviction: 0 bytes retained when no blurred layer is visible!
+            c.blur_pool.release_if_unused(had_blur)
+            c.damage.clear()
 
             // 5. Software Cursor Sprite (for nested Wayland & bare-metal DRM/KMS)
             if c.draw_cursor_enabled {
@@ -1333,7 +1406,60 @@ priv fn Compositor.handle_single_ipc(
     if cmd == "telemetry" {
         let avg_l = if c.telemetry.layout_runs > 0u64 { c.telemetry.layout_total_ns / c.telemetry.layout_runs } else { 0u64 }
         let avg_f = if c.telemetry.frames_rendered > 0u64 { c.telemetry.frame_total_ns / c.telemetry.frames_rendered } else { 0u64 }
-        return "{\"frames\":${c.telemetry.frames_rendered},\"full_frames\":${c.telemetry.full_frames},\"partial_frames\":${c.telemetry.partial_frames},\"commits\":${c.telemetry.commits_handled},\"windows\":${c.windows.len()},\"layers\":${c.layers.len()},\"groups\":${c.groups.len()},\"screencopies\":${c.telemetry.screencopies},\"peak_windows\":${c.telemetry.peak_windows},\"layout_avg_ns\":$avg_l,\"frame_avg_ns\":$avg_f,\"ipc_commands\":${c.telemetry.ipc_commands}}"
+        return "{\"frames\":${c.telemetry.frames_rendered},\"full_frames\":${c.telemetry.full_frames},\"partial_frames\":${c.telemetry.partial_frames},\"commits\":${c.telemetry.commits_handled},\"windows\":${c.windows.len()},\"layers\":${c.layers.len()},\"groups\":${c.groups.len()},\"screencopies\":${c.telemetry.screencopies},\"peak_windows\":${c.telemetry.peak_windows},\"layout_avg_ns\":$avg_l,\"frame_avg_ns\":$avg_f,\"ipc_commands\":${c.telemetry.ipc_commands},\"idle_skips\":${c.present_gate.idle_skips},\"blur_allocated_bytes\":${c.blur_pool.allocated_bytes()},\"blur_passes_run\":${c.blur_pool.passes_run},\"blur_passes_skipped\":${c.blur_pool.passes_skipped},\"atlas_glyph_gen\":${c.atlas.glyph_generation},\"pipeline_hits\":${c.pipelines.hits}}"
+    }
+
+    if cmd == "snapshot" || cmd == "readback" {
+        if c.render_fb {
+            c.ensure_fb()
+            if c.bg_dirty || c.telemetry.frames_rendered == 0u64 {
+                c.bg_dirty = true
+                c.composite_and_present(mut srv)
+            }
+        }
+        let img = osmund_wm_core.headless_harness.BgraImage.from_fb(c.width, c.height, c.fb)
+        let fhash = img.frame_hash()
+        let center_px = img.pixel_at(c.width / 2i32, c.height / 2i32)
+        let tl_px = img.pixel_at(0i32, 0i32)
+        if cmd == "readback" {
+            return "{\"width\":${c.width},\"height\":${c.height},\"frame_hash\":$fhash,\"center_argb\":$center_px,\"top_left_argb\":$tl_px,\"blur_allocated_bytes\":${c.blur_pool.allocated_bytes()}}"
+        }
+        return "{\"frame_index\":${c.telemetry.frames_rendered},\"width\":${c.width},\"height\":${c.height},\"monitors\":${c.monitors.len()},\"windows\":${c.windows.len()},\"tiled\":${c.tiled.len()},\"layers\":${c.layers.len()},\"focused\":${c.focused_win},\"active_workspace\":${c.active_workspace},\"frame_hash\":$fhash,\"center_argb\":$center_px,\"blur_allocated_bytes\":${c.blur_pool.allocated_bytes()},\"blur_passes_run\":${c.blur_pool.passes_run},\"blur_passes_skipped\":${c.blur_pool.passes_skipped},\"atlas_glyph_gen\":${c.atlas.glyph_generation},\"atlas_image_gen\":${c.atlas.image_generation},\"pipeline_builds\":${c.pipelines.builds},\"pipeline_hits\":${c.pipelines.hits}}"
+    }
+
+    if cmd.starts_with("hitbox ") {
+        let parts = cmd[7u64..cmd.len()].trim().split(" ")
+        let hx = if parts.len() >= 1u64 { (std.num.parse_i64(parts[0u64].trim()) ?? 0i64).to_i32() } else { 0i32 }
+        let hy = if parts.len() >= 2u64 { (std.num.parse_i64(parts[1u64].trim()) ?? 0i64).to_i32() } else { 0i32 }
+        // Top-to-bottom z-order: Overlay -> Top -> Floating -> Tiled
+        for band_rev in 0..2u32 {
+            let band = 3u32 - band_rev
+            for i in 0..c.layers.len() {
+                let l = c.layers[i]
+                if l.layer == band && hx >= l.rect.x && hx < l.rect.x + l.rect.w && hy >= l.rect.y && hy < l.rect.y + l.rect.h {
+                    let kind = if band == 3u32 { "overlay" } else { "top" }
+                    return "{\"hit\":true,\"kind\":\"$kind\",\"id\":${l.win_id},\"namespace\":\"${json_esc(l.namespace_name)}\",\"x\":${l.rect.x},\"y\":${l.rect.y},\"w\":${l.rect.w},\"h\":${l.rect.h}}"
+                }
+            }
+        }
+        let cur_ws = c.ws_idx().to_u32()
+        for i in 0..c.windows.len() {
+            let w = c.windows[i]
+            if w.floating && (w.workspace == cur_ws || w.pinned) {
+                let r = w.float_rect
+                if hx >= r.x && hx < r.x + r.w && hy >= r.y && hy < r.y + r.h {
+                    return "{\"hit\":true,\"kind\":\"floating\",\"id\":${w.win_id},\"focused\":${w.win_id == c.focused_win},\"x\":${r.x},\"y\":${r.y},\"w\":${r.w},\"h\":${r.h}}"
+                }
+            }
+        }
+        for i in 0..c.tiled.len() {
+            let t = c.tiled[i]
+            let r = t.frame
+            if hx >= r.x && hx < r.x + r.w && hy >= r.y && hy < r.y + r.h {
+                return "{\"hit\":true,\"kind\":\"tiled\",\"id\":${t.win_id},\"focused\":${t.win_id == c.focused_win},\"x\":${r.x},\"y\":${r.y},\"w\":${r.w},\"h\":${r.h}}"
+            }
+        }
+        return "{\"hit\":false,\"kind\":\"background\",\"id\":0}"
     }
 
     if cmd.starts_with("getoption ") {
@@ -1341,15 +1467,22 @@ priv fn Compositor.handle_single_ipc(
         return osmund_wm_core.hypr_config.get_option_json(c.config, opt)
     }
 
+    if cmd == "layoutpreset" {
+        return "{\"id\":\"${c.config.layout_preset_id}\",\"wm_mode\":\"${c.config.layout_name}\",\"gaps_in\":${c.config.palette.gaps_in},\"gaps_out\":${c.config.palette.gaps_out},\"border_size\":${c.config.palette.border_size},\"rounding\":${c.config.palette.rounding},\"titlebar_buttons_side\":\"${c.config.titlebar_buttons_side}\",\"aero_snap\":${c.config.aero_snap_enabled},\"blur_enabled\":${c.config.blur_enabled},\"shadow_enabled\":${c.config.shadow_enabled}}"
+    }
+
     if cmd == "reload" {
+        let fresh = osmund_wm_core.hypr_config.HyprConfig.default_osmund(c.config.palette.kind)
         if !c.config_path.is_empty() {
-            let fresh = osmund_wm_core.hypr_config.HyprConfig.default_osmund(c.config.palette.kind)
             osmund_wm_core.hypr_config.load_hyprland_config(mut fresh, c.config_path, c.home_dir)
-            c.config = move fresh
-            c.anim.enabled = c.config.animations_enabled && c.mods.animations_mod_enabled
-            c.apply_layout_to_clients(mut srv)
-            ipc.broadcast_event("configreloaded>>")
         }
+        if osmund_wm_core.layout_preset.load_current_layout_json(c.home_dir) is .Some(dl) {
+            osmund_wm_core.layout_preset.apply_to_hypr_config(dl, mut fresh)
+        }
+        c.config = move fresh
+        c.anim.enabled = c.config.animations_enabled && c.mods.animations_mod_enabled
+        c.apply_layout_to_clients(mut srv)
+        ipc.broadcast_event("configreloaded>>")
         return "ok"
     }
 
@@ -1655,6 +1788,31 @@ pub fn Compositor.run_dispatcher(
         }
         return "ok"
     }
+    if disp == "layoutpreset" {
+        let dl = osmund_wm_core.layout_preset.DeclarativeLayout.for_preset(arg)
+        osmund_wm_core.layout_preset.apply_to_hypr_config(dl, mut c.config)
+        c.apply_layout_to_clients(mut srv)
+        ipc.broadcast_event("configreloaded>>")
+        return "ok"
+    }
+    if disp == "aerosnap" {
+        if c.config.aero_snap_enabled && c.focused_win != 0u32 {
+            if osmund_wm_core.layout_preset.parse_aero_snap_edge(arg) is .Some(edge) {
+                if c.find_window_meta(c.focused_win) is .Some(mi) {
+                    let snapped = osmund_wm_core.layout_preset.aero_snap_rect(
+                        c.work_area(), edge, c.config.palette.gaps_in, c.config.palette.gaps_out,
+                    )
+                    if !c.windows[mi].floating {
+                        c.remove_from_ws(wi, c.focused_win)
+                        c.windows[mi].floating = true
+                    }
+                    c.windows[mi].float_rect = snapped
+                    c.apply_layout_to_clients(mut srv)
+                }
+            }
+        }
+        return "ok"
+    }
     // Window Group / Tabbed Container Dispatchers
     if disp == "togglegroup" {
         if c.focused_win != 0u32 {
@@ -1891,14 +2049,14 @@ test "Compositor handles layer exclusive zones, Master+Dwindle layouts, and name
         win_id: 100u32, layer: 2u32, namespace_name: "osmund-bar"
         width: 1920u32, height: 24u32, anchor: 13u32, exclusive_zone: 24i32
         m_top: 0i32, m_right: 0i32, m_bottom: 0i32, m_left: 0i32
-        kb_interactivity: 0u32, no_anim: false
+        kb_interactivity: 0u32, no_anim: false, blur: true
         rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 24i32 }
     })
     comp.layers.push(LayerMeta {
         win_id: 101u32, layer: 2u32, namespace_name: "osmund-dock"
         width: 800u32, height: 48u32, anchor: 2u32, exclusive_zone: 48i32
         m_top: 0i32, m_right: 0i32, m_bottom: 0i32, m_left: 0i32
-        kb_interactivity: 0u32, no_anim: false
+        kb_interactivity: 0u32, no_anim: false, blur: true
         rect: osmund_wm_core.layout.Rect { x: 560i32, y: 1152i32, w: 800i32, h: 48i32 }
     })
     comp.recompute_layers()

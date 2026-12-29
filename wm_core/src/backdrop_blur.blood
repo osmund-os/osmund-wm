@@ -1,0 +1,906 @@
+/// Zero-Unsafe Dual-Kawase Backdrop Blur, 8-Rect Partial Damage Propagation,
+/// Lazy Pyramid Pool, and Post-Blur Shadow Renderer for `osmund-wm`
+///
+/// Faithfully implements the Wave 3B-2 Dual-Kawase backdrop blur & damage architecture
+/// from `gpui-omarchy` (`d410a986`, PRs #35-#44) in 100% pure, zero-`unsafe` Bloodlang:
+///  - `BackdropBlurKernel`: exact 13-tap downsample / 9-tap tent upsample variance math
+///    (`levels in 1..=8`, `tap_offset >= 0.5`, `strength <= 1.0`, `reach()` in device px,
+///    input guard rejecting `radius <= 0`, `NaN`, or `radius > 256.0`).
+///  - `DamageTracker`: bounded 8-rect damage region with greedy minimal-waste coalescing
+///    and exact `blurred_into(blur_rect, reach)` propagation. Changes outside `reach` or
+///    painted in front of the blur trigger ZERO blur work!
+///  - `BlurPyramidPool`: 100% lazy allocation (`0 bytes` until a visible blur exists;
+///    released immediately on the first frame with zero visible blurs).
+///  - `apply_backdrop_blur`: rounded-corner SDF coverage + optional Liquid Glass tint.
+///  - `draw_drop_shadow_after_blur`: shadows painted strictly AFTER blur -> zero black halos!
+namespace osmund_wm_core.backdrop_blur
+
+pub const MAX_BLUR_RADIUS: f64 = 256.0
+pub const MAX_BLUR_LEVELS: u32 = 8u32
+pub const MIN_TAP_OFFSET: f64 = 0.5
+pub const MAX_DAMAGE_RECTS: u64 = 8u64
+
+/// Pure-Bloodlang IEEE-754 Newton-Raphson square root (zero `libm.so` dependency).
+@inline
+pub fn sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 || x != x { return 0.0 }
+    let g = if x >= 1.0 { x * 0.5 } else { 1.0 }
+    for _ in 0..16u32 {
+        let next = 0.5 * (g + x / g)
+        if next == g { return g }
+        g = next
+    }
+    g
+}
+
+@inline
+pub fn ceil_i32(x: f64) -> i32 {
+    if x <= 0.0 { return 0i32 }
+    let t = x.to_i32()
+    if t.to_f64() < x { t + 1i32 } else { t }
+}
+
+@inline @overflow(wrap)
+pub fn floor_i32(x: f64) -> i32 {
+    let t = x.to_i32()
+    if t.to_f64() > x { t - 1i32 } else { t }
+}
+
+/// Validates a blur radius in device pixels (rejects non-positive, NaN, or > 256 px).
+@inline
+pub fn supports_radius(radius: f64) -> bool {
+    !(radius != radius) && radius > 0.0 && radius <= MAX_BLUR_RADIUS
+}
+
+/// Dual-Kawase filter parameters approximating a Gaussian blur of standard deviation `radius`.
+@derive(Copy)
+pub struct BackdropBlurKernel {
+    pub levels: u32
+    pub tap_offset: f64
+    pub strength: f64
+}
+
+@inline
+priv fn level_variance(tap_offset: f64) -> f64 {
+    3.5 * tap_offset * tap_offset + 1.0
+}
+
+@inline
+priv fn total_texel_area(levels: u32) -> f64 {
+    let sh = levels * 2u32
+    let p4 = 1u64 << sh.to_u64()
+    (p4 - 1u64).to_f64() / 3.0
+}
+
+pub fn BackdropBlurKernel.new(radius: f64) -> BackdropBlurKernel {
+    let clamped = if radius != radius || radius < 0.0 {
+        0.0
+    } else if radius > MAX_BLUR_RADIUS {
+        MAX_BLUR_RADIUS
+    } else {
+        radius
+    }
+    let variance = clamped * clamped
+    let min_var = level_variance(MIN_TAP_OFFSET) // 1.875
+    let levels = 1u32
+    for cand in 2..=MAX_BLUR_LEVELS {
+        if variance / total_texel_area(cand) >= min_var {
+            levels = cand
+        } else {
+            break
+        }
+    }
+    let lv = variance / total_texel_area(levels)
+    let raw_tap = sqrt_f64(if lv > 1.0 { (lv - 1.0) / 3.5 } else { 0.0 })
+    let tap = if raw_tap < MIN_TAP_OFFSET { MIN_TAP_OFFSET } else { raw_tap }
+    let str_raw = lv / min_var
+    let strength = if str_raw > 1.0 { 1.0 } else if str_raw < 0.0 { 0.0 } else { str_raw }
+    BackdropBlurKernel {
+        levels: levels
+        tap_offset: tap
+        strength: strength
+    }
+}
+
+/// How far outside the blur bounds a changed pixel can still affect the blurred result (device px).
+pub fn BackdropBlurKernel.reach(k: BackdropBlurKernel) -> i32 {
+    let texels = ((1u32 << k.levels) - 1u32).to_f64()
+    ceil_i32(texels * (4.0 * k.tap_offset + 3.0))
+}
+
+/// Whole-pixel damage rectangle (`[left, right) x [top, bottom)`).
+@derive(Copy, Eq)
+pub struct DamageRect {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+pub fn DamageRect.from_rect(r: osmund_wm_core.layout.Rect) -> DamageRect {
+    DamageRect {
+        left: r.x
+        top: r.y
+        right: r.x + r.w
+        bottom: r.y + r.h
+    }
+}
+
+pub fn DamageRect.viewport(w: i32, h: i32) -> DamageRect {
+    DamageRect { left: 0i32, top: 0i32, right: w, bottom: h }
+}
+
+@inline
+pub fn DamageRect.is_empty(r: DamageRect) -> bool {
+    r.left >= r.right || r.top >= r.bottom
+}
+
+@inline
+pub fn DamageRect.area(r: DamageRect) -> i64 {
+    if r.is_empty() { return 0i64 }
+    (r.right - r.left).to_i64() * (r.bottom - r.top).to_i64()
+}
+
+@inline
+pub fn DamageRect.union(a: DamageRect, b: DamageRect) -> DamageRect {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    DamageRect {
+        left: std.num.min(a.left, b.left)
+        top: std.num.min(a.top, b.top)
+        right: std.num.max(a.right, b.right)
+        bottom: std.num.max(a.bottom, b.bottom)
+    }
+}
+
+@inline
+pub fn DamageRect.intersect(a: DamageRect, b: DamageRect) -> DamageRect {
+    DamageRect {
+        left: std.num.max(a.left, b.left)
+        top: std.num.max(a.top, b.top)
+        right: std.num.min(a.right, b.right)
+        bottom: std.num.min(a.bottom, b.bottom)
+    }
+}
+
+@inline
+pub fn DamageRect.clamp_to(r: DamageRect, w: i32, h: i32) -> DamageRect {
+    DamageRect {
+        left: std.num.clamp(r.left, 0i32, w)
+        top: std.num.clamp(r.top, 0i32, h)
+        right: std.num.clamp(r.right, 0i32, w)
+        bottom: std.num.clamp(r.bottom, 0i32, h)
+    }
+}
+
+/// The sub-region of `blur` affected by changes inside `self`, expanded by `reach`.
+@inline
+pub fn DamageRect.blurred_into(r: DamageRect, blur: DamageRect, reach: i32) -> DamageRect {
+    if r.is_empty() || blur.is_empty() {
+        return DamageRect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    }
+    DamageRect {
+        left: std.num.max(r.left - reach, blur.left)
+        top: std.num.max(r.top - reach, blur.top)
+        right: std.num.min(r.right + reach, blur.right)
+        bottom: std.num.min(r.bottom + reach, blur.bottom)
+    }
+}
+
+/// Bounded 8-rect damage region matching `gpui-omarchy`'s `Damage` accumulator.
+pub struct DamageTracker {
+    pub everything: bool
+    pub rects: Vec<DamageRect>
+    pub blur_checks: u64
+    pub blur_skips: u64
+}
+
+pub fn DamageTracker.new() -> DamageTracker {
+    DamageTracker {
+        everything: false
+        rects: Vec.with_capacity(MAX_DAMAGE_RECTS)
+        blur_checks: 0u64
+        blur_skips: 0u64
+    }
+}
+
+pub fn DamageTracker.clear(mut d: DamageTracker) {
+    d.everything = false
+    d.rects.clear()
+}
+
+pub fn DamageTracker.mark_everything(mut d: DamageTracker, w: i32, h: i32) {
+    d.everything = true
+    d.rects.clear()
+    d.rects.push(DamageRect.viewport(w, h))
+}
+
+/// Adds a damage rect, coalescing with the least-waste existing rect if adjacent/overlapping
+/// or if the 8-rect budget is full.
+pub fn DamageTracker.add(mut d: DamageTracker, rect: DamageRect) {
+    if rect.is_empty() || d.everything { return }
+    let cur = rect
+    loop () {
+        // Already covered by an existing rect?
+        for i in 0..d.rects.len() {
+            if d.rects[i].union(cur) == d.rects[i] { return }
+        }
+        // Find best merge candidate minimizing wasted area `union - a - b`
+        let best_idx: u64 = d.rects.len()
+        let best_extra: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
+        for i in 0..d.rects.len() {
+            let held = d.rects[i]
+            let extra = held.union(cur).area() - held.area() - cur.area()
+            if extra < best_extra {
+                best_extra = extra
+                best_idx = i
+            }
+        }
+        if best_idx < d.rects.len() && (best_extra <= 0i64 || d.rects.len() >= MAX_DAMAGE_RECTS) {
+            let old = d.rects[best_idx]
+            let last_idx = d.rects.len() - 1u64
+            if best_idx != last_idx {
+                d.rects[best_idx] = d.rects[last_idx]
+            }
+            let _ = try { let _ = d.rects.pop()?; true } catch { _ => false }
+            cur = old.union(cur)
+            continue()
+        }
+        d.rects.push(cur)
+        break
+    }
+}
+
+/// Propagates current behind-blur damage through `blur_rect` with radius `reach`.
+/// Returns the bounding damaged sub-region inside `blur_rect` that must be re-blurred.
+/// If empty, changes were strictly outside `reach` -> ZERO blur work!
+pub fn DamageTracker.propagate_blur(mut d: DamageTracker, blur_rect: DamageRect, reach: i32) -> DamageRect {
+    d.blur_checks += 1u64
+    if blur_rect.is_empty() {
+        d.blur_skips += 1u64
+        return DamageRect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    }
+    if d.everything {
+        return blur_rect
+    }
+    let affected = DamageRect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+    let orig_len = d.rects.len()
+    let prop: Vec<DamageRect> = Vec.with_capacity(orig_len)
+    for i in 0..orig_len {
+        let sub = d.rects[i].blurred_into(blur_rect, reach)
+        if !sub.is_empty() {
+            affected = affected.union(sub)
+            prop.push(sub)
+        }
+    }
+    if affected.is_empty() {
+        d.blur_skips += 1u64
+        return affected
+    }
+    for i in 0..prop.len() {
+        d.add(prop[i])
+    }
+    affected
+}
+
+/// One power-of-two downsampled level in the lazy Dual-Kawase pyramid.
+pub struct BlurLevel {
+    pub width: i32
+    pub height: i32
+    pub pixels: Vec<u32>
+}
+
+/// Shared lazy-allocated power-of-two pyramid pool.
+/// Allocates 0 bytes until a visible blur exists, and frees immediately when no blur is visible!
+pub struct BlurPyramidPool {
+    pub levels: Vec<BlurLevel>
+    pub scratch: Vec<u32>
+    pub base_w: i32
+    pub base_h: i32
+    pub active_frames: u64
+    pub alloc_count: u64
+    pub free_count: u64
+    pub passes_run: u64
+    pub passes_skipped: u64
+}
+
+pub fn BlurPyramidPool.new() -> BlurPyramidPool {
+    BlurPyramidPool {
+        levels: Vec.new()
+        scratch: Vec.new()
+        base_w: 0i32
+        base_h: 0i32
+        active_frames: 0u64
+        alloc_count: 0u64
+        free_count: 0u64
+        passes_run: 0u64
+        passes_skipped: 0u64
+    }
+}
+
+pub fn BlurPyramidPool.allocated_bytes(p: BlurPyramidPool) -> u64 {
+    let total: u64 = p.scratch.len() * 4u64
+    for i in 0..p.levels.len() {
+        total += p.levels[i].pixels.len() * 4u64
+    }
+    total
+}
+
+pub fn BlurPyramidPool.is_allocated(p: BlurPyramidPool) -> bool {
+    p.levels.len() > 0u64
+}
+
+/// Ensures at least `num_levels` pyramid levels exist for a source crop of `(src_w, src_h)`.
+/// Uses power-of-two bucketed dimensions so small changes don't thrash allocations.
+priv fn next_pow2_min(v: i32, lo: i32) -> i32 {
+    let cur = lo
+    while cur < v && cur < 4096i32 { cur = cur * 2i32 }
+    cur
+}
+
+pub fn BlurPyramidPool.ensure_levels(mut p: BlurPyramidPool, src_w: i32, src_h: i32, num_levels: u32) {
+    let req_w = next_pow2_min(std.num.max(src_w, 16i32), 64i32)
+    let req_h = next_pow2_min(std.num.max(src_h, 16i32), 64i32)
+    let need_n = std.num.clamp(num_levels, 1u32, MAX_BLUR_LEVELS).to_u64()
+    if p.base_w >= req_w && p.base_h >= req_h && p.levels.len() >= need_n {
+        return
+    }
+    let bw = std.num.max(p.base_w, req_w)
+    let bh = std.num.max(p.base_h, req_h)
+    p.levels.clear()
+    let lw = bw
+    let lh = bh
+    let max_lv_px: u64 = 0u64
+    for _ in 0..need_n {
+        lw = std.num.max((lw + 1i32) / 2i32, 1i32)
+        lh = std.num.max((lh + 1i32) / 2i32, 1i32)
+        let n_px = lw.to_u64() * lh.to_u64()
+        if n_px > max_lv_px { max_lv_px = n_px }
+        p.levels.push(BlurLevel {
+            width: lw
+            height: lh
+            pixels: Vec.filled(n_px, 0u32)
+        })
+    }
+    p.scratch = Vec.filled(max_lv_px, 0u32)
+    p.base_w = bw
+    p.base_h = bh
+    p.alloc_count += 1u64
+}
+
+/// Immediately releases all pyramid memory on the first frame with zero visible blurs!
+pub fn BlurPyramidPool.release_if_unused(mut p: BlurPyramidPool, had_blur_this_frame: bool) {
+    if had_blur_this_frame {
+        p.active_frames += 1u64
+    } else if p.levels.len() > 0u64 {
+        p.levels = Vec.new()
+        p.scratch = Vec.new()
+        p.base_w = 0i32
+        p.base_h = 0i32
+        p.free_count += 1u64
+    }
+}
+
+/// Ultra-fast pure-integer Q8 fixed-point packed RB+G bilinear sample (ZERO float math!).
+/// Returns packed `(rb, g)` where `rb = (R << 16) | B` and `g = G` in `0..=255`.
+@inline @overflow(wrap)
+priv fn sample_bilinear_q8_packed(
+    src: [u32],
+    stride_u: u64,
+    fx_q8: i32,
+    fy_q8: i32,
+    min_x_q8: i32,
+    min_y_q8: i32,
+    max_x_q8: i32,
+    max_y_q8: i32,
+    max_x: i32,
+    max_y: i32,
+) -> (u32, u32) {
+    let cx = std.num.clamp(fx_q8, min_x_q8, max_x_q8)
+    let cy = std.num.clamp(fy_q8, min_y_q8, max_y_q8)
+    let ix0 = cx >> 8i32
+    let iy0 = cy >> 8i32
+    let ix1 = if ix0 < max_x { ix0 + 1i32 } else { max_x }
+    let iy1 = if iy0 < max_y { iy0 + 1i32 } else { max_y }
+    let tx = (cx & 255i32).to_u32()
+    let ty = (cy & 255i32).to_u32()
+
+    let idx0 = iy0.to_u64() * stride_u + ix0.to_u64()
+    let p00 = src[idx0]
+    if tx == 0u32 && ty == 0u32 {
+        return (p00 & 0x00FF_00FFu32, (p00 >> 8u32) & 0xFFu32)
+    }
+    let dx = (ix1 - ix0).to_u64()
+    let idx1 = iy1.to_u64() * stride_u + ix0.to_u64()
+    let p10 = src[idx0 + dx]
+    let p01 = src[idx1]
+    let p11 = src[idx1 + dx]
+
+    let itx = 256u32 - tx
+    let ity = 256u32 - ty
+    let w00 = (itx * ity) >> 8u32
+    let w10 = (tx * ity) >> 8u32
+    let w01 = (itx * ty) >> 8u32
+    let w11 = 256u32 - w00 - w10 - w01
+
+    let rb = ((((p00 & 0x00FF_00FFu32) * w00) + ((p10 & 0x00FF_00FFu32) * w10) + ((p01 & 0x00FF_00FFu32) * w01) + ((p11 & 0x00FF_00FFu32) * w11)) >> 8u32) & 0x00FF_00FFu32
+    let g = ((((p00 >> 8u32) & 0xFFu32) * w00) + (((p10 >> 8u32) & 0xFFu32) * w10) + (((p01 >> 8u32) & 0xFFu32) * w01) + (((p11 >> 8u32) & 0xFFu32) * w11)) >> 8u32
+    (rb, g)
+}
+
+/// 13-tap Dual-Kawase downsample (exact GPUI-Omarchy WGSL weights) in pure Q8 fixed-point packed RB+G:
+///   `out = (middle4 + center) * 0.125 + edges4 * 0.0625 + corners4 * 0.03125`
+/// Zero float instructions inside pixel loops!
+@overflow(wrap)
+pub fn downsample_13tap(
+    src: [u32],
+    src_stride: i32,
+    src_x0: i32,
+    src_y0: i32,
+    src_w: i32,
+    src_h: i32,
+    mut dst: [u32],
+    dst_stride: i32,
+    dst_w: i32,
+    dst_h: i32,
+    tap_offset: f64,
+) {
+    if src_w <= 0i32 || src_h <= 0i32 || dst_w <= 0i32 || dst_h <= 0i32 { return }
+    let max_x = src_x0 + src_w - 1i32
+    let max_y = src_y0 + src_h - 1i32
+    let min_x_q8 = src_x0 << 8i32
+    let min_y_q8 = src_y0 << 8i32
+    let max_x_q8 = max_x << 8i32
+    let max_y_q8 = max_y << 8i32
+    let s_st = src_stride.to_u64()
+    let d_st = dst_stride.to_u64()
+    let t1 = (tap_offset * 256.0 + 0.5).to_i32()
+    let t2 = t1 * 2i32
+
+    for y in 0..dst_h {
+        let cy = min_y_q8 + (y << 9i32) + 128i32
+        let row_off = y.to_u64() * d_st
+        for x in 0..dst_w {
+            let cx = min_x_q8 + (x << 9i32) + 128i32
+
+            let (crb, cg) = sample_bilinear_q8_packed(src, s_st, cx, cy, min_x_q8, min_y_q8, max_x_q8, max_y_q8, max_x, max_y)
+            let (m0rb, m0g) = sample_bilinear_q8_packed(src, s_st, cx - t1, cy - t1, min_x_q8, min_y_q8, max_x_q8, max_y_q8, max_x, max_y)
+            let (m1rb, m1g) = sample_bilinear_q8_packed(src, s_st, cx + t1, cy - t1, min_x_q8, min_y_q8, max_x_q8, max_y_q8, max_x, max_y)
+            let (m2rb, m2g) = sample_bilinear_q8_packed(src, s_st, cx - t1, cy + t1, min_x_q8, min_y_q8, max_x_q8, max_y_q8, max_x, max_y)
+            let (m3rb, m3g) = sample_bilinear_q8_packed(src, s_st, cx + t1, cy + t1, min_x_q8, min_y_q8, max_x_q8, max_y_q8, max_x, max_y)
+
+            let (e0rb, e0g) = sample_bilinear_q8_packed(src, s_st, cx, cy - t2, min_x_q8, min_y_q8, max_x_q8, max_y_q8, max_x, max_y)
+            let (e1rb, e1g) = sample_bilinear_q8_packed(src, s_st, cx - t2, cy, min_x_q8, min_y_q8, max_x_q8, max_y_q8, max_x, max_y)
+            let (e2rb, e2g) = sample_bilinear_q8_packed(src, s_st, cx + t2, cy, min_x_q8, min_y_q8, max_x_q8, max_y_q8, max_x, max_y)
+            let (e3rb, e3g) = sample_bilinear_q8_packed(src, s_st, cx, cy + t2, min_x_q8, min_y_q8, max_x_q8, max_y_q8, max_x, max_y)
+
+            let (k0rb, k0g) = sample_bilinear_q8_packed(src, s_st, cx - t2, cy - t2, min_x_q8, min_y_q8, max_x_q8, max_y_q8, max_x, max_y)
+            let (k1rb, k1g) = sample_bilinear_q8_packed(src, s_st, cx + t2, cy - t2, min_x_q8, min_y_q8, max_x_q8, max_y_q8, max_x, max_y)
+            let (k2rb, k2g) = sample_bilinear_q8_packed(src, s_st, cx - t2, cy + t2, min_x_q8, min_y_q8, max_x_q8, max_y_q8, max_x, max_y)
+            let (k3rb, k3g) = sample_bilinear_q8_packed(src, s_st, cx + t2, cy + t2, min_x_q8, min_y_q8, max_x_q8, max_y_q8, max_x, max_y)
+
+            let sum_rb = (crb + m0rb + m1rb + m2rb + m3rb) * 4u32 + (e0rb + e1rb + e2rb + e3rb) * 2u32 + (k0rb + k1rb + k2rb + k3rb) + 0x0010_0010u32
+            let rb_out = (sum_rb >> 5u32) & 0x00FF_00FFu32
+            let g_out = ((cg + m0g + m1g + m2g + m3g) * 4u32 + (e0g + e1g + e2g + e3g) * 2u32 + (k0g + k1g + k2g + k3g) + 16u32) >> 5u32
+            dst[row_off + x.to_u64()] = 0xFF00_0000u32 | rb_out | ((g_out & 0xFFu32) << 8u32)
+        }
+    }
+}
+
+/// 9-tap Dual-Kawase tent upsample (exact GPUI-Omarchy WGSL weights) in pure Q8 fixed-point packed RB+G:
+///   `out = center * 0.25 + edges4 * 0.125 + corners4 * 0.0625`
+@overflow(wrap)
+pub fn upsample_9tap(
+    src: [u32],
+    src_stride: i32,
+    src_w: i32,
+    src_h: i32,
+    mut dst: [u32],
+    dst_stride: i32,
+    dst_w: i32,
+    dst_h: i32,
+    tap_offset: f64,
+) {
+    if src_w <= 0i32 || src_h <= 0i32 || dst_w <= 0i32 || dst_h <= 0i32 { return }
+    let max_x = src_w - 1i32
+    let max_y = src_h - 1i32
+    let max_x_q8 = max_x << 8i32
+    let max_y_q8 = max_y << 8i32
+    let s_st = src_stride.to_u64()
+    let d_st = dst_stride.to_u64()
+    let t = (tap_offset * 256.0 + 0.5).to_i32()
+
+    for y in 0..dst_h {
+        let cy = (y << 7i32) - 64i32
+        let row_off = y.to_u64() * d_st
+        for x in 0..dst_w {
+            let cx = (x << 7i32) - 64i32
+            let (crb, cg) = sample_bilinear_q8_packed(src, s_st, cx, cy, 0i32, 0i32, max_x_q8, max_y_q8, max_x, max_y)
+            let (e0rb, e0g) = sample_bilinear_q8_packed(src, s_st, cx, cy - t, 0i32, 0i32, max_x_q8, max_y_q8, max_x, max_y)
+            let (e1rb, e1g) = sample_bilinear_q8_packed(src, s_st, cx - t, cy, 0i32, 0i32, max_x_q8, max_y_q8, max_x, max_y)
+            let (e2rb, e2g) = sample_bilinear_q8_packed(src, s_st, cx + t, cy, 0i32, 0i32, max_x_q8, max_y_q8, max_x, max_y)
+            let (e3rb, e3g) = sample_bilinear_q8_packed(src, s_st, cx, cy + t, 0i32, 0i32, max_x_q8, max_y_q8, max_x, max_y)
+
+            let (k0rb, k0g) = sample_bilinear_q8_packed(src, s_st, cx - t, cy - t, 0i32, 0i32, max_x_q8, max_y_q8, max_x, max_y)
+            let (k1rb, k1g) = sample_bilinear_q8_packed(src, s_st, cx + t, cy - t, 0i32, 0i32, max_x_q8, max_y_q8, max_x, max_y)
+            let (k2rb, k2g) = sample_bilinear_q8_packed(src, s_st, cx - t, cy + t, 0i32, 0i32, max_x_q8, max_y_q8, max_x, max_y)
+            let (k3rb, k3g) = sample_bilinear_q8_packed(src, s_st, cx + t, cy + t, 0i32, 0i32, max_x_q8, max_y_q8, max_x, max_y)
+
+            let sum_rb = crb * 4u32 + (e0rb + e1rb + e2rb + e3rb) * 2u32 + (k0rb + k1rb + k2rb + k3rb) + 0x0008_0008u32
+            let rb_out = (sum_rb >> 4u32) & 0x00FF_00FFu32
+            let g_out = (cg * 4u32 + (e0g + e1g + e2g + e3g) * 2u32 + (k0g + k1g + k2g + k3g) + 8u32) >> 4u32
+            dst[row_off + x.to_u64()] = 0xFF00_0000u32 | rb_out | ((g_out & 0xFFu32) << 8u32)
+        }
+    }
+}
+
+/// Exact rounded-rectangle SDF coverage in `[0..=255]` matching `shaders_backdrop_blur.wgsl`.
+@inline
+priv fn rounded_coverage_u8(lx: i32, ly: i32, w: i32, h: i32, rounding: i32) -> u32 {
+    if rounding <= 0i32 { return 255u32 }
+    let r = std.num.min(rounding, std.num.min(w, h) / 2i32).to_f64()
+    let hx = w.to_f64() * 0.5
+    let hy = h.to_f64() * 0.5
+    let px = (lx.to_f64() + 0.5) - hx
+    let py = (ly.to_f64() + 0.5) - hy
+    let ax = if px < 0.0 { -px } else { px }
+    let ay = if py < 0.0 { -py } else { py }
+    let qx = ax - hx + r
+    let qy = ay - hy + r
+    let ox = if qx > 0.0 { qx } else { 0.0 }
+    let oy = if qy > 0.0 { qy } else { 0.0 }
+    let inner = if qx > qy { qx } else { qy }
+    let dist = sqrt_f64(ox * ox + oy * oy) + (if inner < 0.0 { inner } else { 0.0 }) - r
+    let cov = 0.5 - dist
+    if cov <= 0.0 { return 0u32 }
+    if cov >= 1.0 { return 255u32 }
+    std.num.clamp((cov * 255.0 + 0.5).to_i32(), 0i32, 255i32).to_u32()
+}
+
+/// Specification for a single Liquid Glass / Hyprland backdrop blur region.
+@derive(Copy)
+pub struct BackdropBlurSpec {
+    pub bounds: osmund_wm_core.layout.Rect
+    pub radius: f64
+    pub rounding: i32
+    pub opacity: u8
+    pub tint_argb: u32
+}
+
+/// Applies Dual-Kawase backdrop blur to `fb` inside `spec.bounds`, gated by `damage`.
+/// Returns `true` if blur work was executed, or `false` if skipped (invalid radius or damage outside `reach`).
+@overflow(wrap)
+pub fn apply_backdrop_blur(
+    mut fb: [u32],
+    fb_w: i32,
+    fb_h: i32,
+    spec: BackdropBlurSpec,
+    mut pool: BlurPyramidPool,
+    mut damage: DamageTracker,
+) -> bool {
+    if !supports_radius(spec.radius) || spec.opacity == 0u8 || fb_w <= 0i32 || fb_h <= 0i32 {
+        pool.passes_skipped += 1u64
+        return false
+    }
+    let blur_dr = DamageRect.from_rect(spec.bounds).clamp_to(fb_w, fb_h)
+    if blur_dr.is_empty() {
+        pool.passes_skipped += 1u64
+        return false
+    }
+
+    let kernel = BackdropBlurKernel.new(spec.radius)
+    let reach = kernel.reach()
+    let affected = damage.propagate_blur(blur_dr, reach)
+    if affected.is_empty() {
+        pool.passes_skipped += 1u64
+        return false
+    }
+
+    // Source crop is `affected` expanded by `reach`, clamped to framebuffer bounds.
+    let src_x0 = std.num.max(affected.left - reach, 0i32)
+    let src_y0 = std.num.max(affected.top - reach, 0i32)
+    let src_x1 = std.num.min(affected.right + reach, fb_w)
+    let src_y1 = std.num.min(affected.bottom + reach, fb_h)
+    let src_w = src_x1 - src_x0
+    let src_h = src_y1 - src_y0
+    if src_w <= 0i32 || src_h <= 0i32 {
+        pool.passes_skipped += 1u64
+        return false
+    }
+
+    // Cap active pyramid depth to what actually fits the crop dimensions (>= 1x1)
+    let lv_n = kernel.levels
+    let max_dim = std.num.max(src_w, src_h)
+    while lv_n > 1u32 && (max_dim >> lv_n.to_i32()) < 1i32 {
+        lv_n -= 1u32
+    }
+
+    pool.ensure_levels(src_w, src_h, lv_n)
+
+    // Track per-level active sub-dimensions inside the shared power-of-two level buffers
+    let lw: [i32; 8] = [0i32; 8]
+    let lh: [i32; 8] = [0i32; 8]
+    let cur_w = src_w
+    let cur_h = src_h
+    for li in 0..lv_n.to_u64() {
+        cur_w = std.num.max((cur_w + 1i32) / 2i32, 1i32)
+        cur_h = std.num.max((cur_h + 1i32) / 2i32, 1i32)
+        lw[li] = cur_w
+        lh[li] = cur_h
+    }
+
+    // 1. Downsample chain (zero per-frame heap allocations using pool.scratch!)
+    downsample_13tap(
+        fb, fb_w, src_x0, src_y0, src_w, src_h,
+        mut pool.levels[0u64].pixels, pool.levels[0u64].width,
+        lw[0u64], lh[0u64], kernel.tap_offset,
+    )
+    for li in 1..lv_n.to_u64() {
+        let prev = li - 1u64
+        let prev_stride = pool.levels[prev].width
+        let prev_len = lh[prev].to_u64() * prev_stride.to_u64()
+        for k in 0..prev_len { pool.scratch[k] = pool.levels[prev].pixels[k] }
+        downsample_13tap(
+            pool.scratch, prev_stride, 0i32, 0i32, lw[prev], lh[prev],
+            mut pool.levels[li].pixels, pool.levels[li].width,
+            lw[li], lh[li], kernel.tap_offset,
+        )
+    }
+
+    // 2. Upsample chain (zero per-frame heap allocations using pool.scratch!)
+    if lv_n > 1u32 {
+        let li = lv_n.to_u64() - 1u64
+        while li > 0u64 {
+            let dst_i = li - 1u64
+            let src_stride = pool.levels[li].width
+            let src_len = lh[li].to_u64() * src_stride.to_u64()
+            for k in 0..src_len { pool.scratch[k] = pool.levels[li].pixels[k] }
+            upsample_9tap(
+                pool.scratch, src_stride, lw[li], lh[li],
+                mut pool.levels[dst_i].pixels, pool.levels[dst_i].width,
+                lw[dst_i], lh[dst_i], kernel.tap_offset,
+            )
+            li -= 1u64
+        }
+    }
+
+    // 2b. For 1-level blur (where step 2 didn't run), apply 9-tap tent at half-res into `pool.scratch`.
+    //     For >= 2 levels, `pool.levels[0]` is already 9-tap tent upsampled by step 2 -> direct bilinear composite!
+    let lv0_stride = pool.levels[0u64].width
+    let lv0_w = lw[0u64]
+    let lv0_h = lh[0u64]
+    let lv0_st = lv0_stride.to_u64()
+    let lv0_max_x = lv0_w - 1i32
+    let lv0_max_y = lv0_h - 1i32
+    let lv0_max_x_q8 = lv0_max_x << 8i32
+    let lv0_max_y_q8 = lv0_max_y << 8i32
+    if lv_n == 1u32 {
+        let t_q8 = (kernel.tap_offset * 256.0 + 0.5).to_i32()
+        for y in 0..lv0_h {
+            let cy = y << 8i32
+            let row_off = y.to_u64() * lv0_st
+            for x in 0..lv0_w {
+                let cx = x << 8i32
+                let (crb, cg) = sample_bilinear_q8_packed(pool.levels[0u64].pixels, lv0_st, cx, cy, 0i32, 0i32, lv0_max_x_q8, lv0_max_y_q8, lv0_max_x, lv0_max_y)
+                let (e0rb, e0g) = sample_bilinear_q8_packed(pool.levels[0u64].pixels, lv0_st, cx, cy - t_q8, 0i32, 0i32, lv0_max_x_q8, lv0_max_y_q8, lv0_max_x, lv0_max_y)
+                let (e1rb, e1g) = sample_bilinear_q8_packed(pool.levels[0u64].pixels, lv0_st, cx - t_q8, cy, 0i32, 0i32, lv0_max_x_q8, lv0_max_y_q8, lv0_max_x, lv0_max_y)
+                let (e2rb, e2g) = sample_bilinear_q8_packed(pool.levels[0u64].pixels, lv0_st, cx + t_q8, cy, 0i32, 0i32, lv0_max_x_q8, lv0_max_y_q8, lv0_max_x, lv0_max_y)
+                let (e3rb, e3g) = sample_bilinear_q8_packed(pool.levels[0u64].pixels, lv0_st, cx, cy + t_q8, 0i32, 0i32, lv0_max_x_q8, lv0_max_y_q8, lv0_max_x, lv0_max_y)
+                let (k0rb, k0g) = sample_bilinear_q8_packed(pool.levels[0u64].pixels, lv0_st, cx - t_q8, cy - t_q8, 0i32, 0i32, lv0_max_x_q8, lv0_max_y_q8, lv0_max_x, lv0_max_y)
+                let (k1rb, k1g) = sample_bilinear_q8_packed(pool.levels[0u64].pixels, lv0_st, cx + t_q8, cy - t_q8, 0i32, 0i32, lv0_max_x_q8, lv0_max_y_q8, lv0_max_x, lv0_max_y)
+                let (k2rb, k2g) = sample_bilinear_q8_packed(pool.levels[0u64].pixels, lv0_st, cx - t_q8, cy + t_q8, 0i32, 0i32, lv0_max_x_q8, lv0_max_y_q8, lv0_max_x, lv0_max_y)
+                let (k3rb, k3g) = sample_bilinear_q8_packed(pool.levels[0u64].pixels, lv0_st, cx + t_q8, cy + t_q8, 0i32, 0i32, lv0_max_x_q8, lv0_max_y_q8, lv0_max_x, lv0_max_y)
+                let sum_rb = crb * 4u32 + (e0rb + e1rb + e2rb + e3rb) * 2u32 + (k0rb + k1rb + k2rb + k3rb) + 0x0008_0008u32
+                let rb_out = (sum_rb >> 4u32) & 0x00FF_00FFu32
+                let g_out = (cg * 4u32 + (e0g + e1g + e2g + e3g) * 2u32 + (k0g + k1g + k2g + k3g) + 8u32) >> 4u32
+                pool.scratch[row_off + x.to_u64()] = 0xFF00_0000u32 | rb_out | ((g_out & 0xFFu32) << 8u32)
+            }
+        }
+    }
+
+    // 3. Final full-res bilinear composite from filtered half-res buffer into `fb`
+    //    (9x fewer taps at full resolution + fast interior SDF skip + optional Liquid Glass tint!)
+    let eff_opa = std.num.clamp(((spec.opacity.to_f64() * kernel.strength) + 0.5).to_i32(), 0i32, 255i32).to_u32()
+    let tint_a = (spec.tint_argb >> 24u32) & 0xFFu32
+    let fb_w_u = fb_w.to_u64()
+    let rad_i = std.num.max(spec.rounding, 0i32)
+    let use_scratch = lv_n == 1u32
+
+    for py in affected.top..affected.bottom {
+        let ly = py - spec.bounds.y
+        let in_y_corner = rad_i > 0i32 && (ly < rad_i || ly >= spec.bounds.h - rad_i)
+        let cy = ((py - src_y0) << 7i32) - 64i32
+        let row_off = py.to_u64() * fb_w_u
+        for px in affected.left..affected.right {
+            let lx = px - spec.bounds.x
+            let cov = if in_y_corner && (lx < rad_i || lx >= spec.bounds.w - rad_i) {
+                rounded_coverage_u8(lx, ly, spec.bounds.w, spec.bounds.h, spec.rounding)
+            } else {
+                255u32
+            }
+            if cov == 0u32 { continue }
+            let alpha = if cov == 255u32 { eff_opa } else { (cov * eff_opa + 127u32) / 255u32 }
+            if alpha == 0u32 { continue }
+
+            let cx = ((px - src_x0) << 7i32) - 64i32
+            let (rb_out, g_out) = if use_scratch {
+                sample_bilinear_q8_packed(pool.scratch, lv0_st, cx, cy, 0i32, 0i32, lv0_max_x_q8, lv0_max_y_q8, lv0_max_x, lv0_max_y)
+            } else {
+                sample_bilinear_q8_packed(pool.levels[0u64].pixels, lv0_st, cx, cy, 0i32, 0i32, lv0_max_x_q8, lv0_max_y_q8, lv0_max_x, lv0_max_y)
+            }
+            let blur_px = 0xFF00_0000u32 | rb_out | ((g_out & 0xFFu32) << 8u32)
+            if tint_a > 0u32 {
+                blur_px = osmund_wm_core.render.blend_src_over(blur_px, spec.tint_argb, 255u32)
+            }
+            let idx = row_off + px.to_u64()
+            if alpha >= 255u32 {
+                fb[idx] = blur_px
+            } else {
+                let dst_px = fb[idx]
+                let inv = 255u32 - alpha
+                let m_rb = ((blur_px & 0x00FF_00FFu32) * alpha + (dst_px & 0x00FF_00FFu32) * inv + 0x0080_0080u32)
+                let out_rb = ((m_rb + ((m_rb >> 8u32) & 0x00FF_00FFu32)) >> 8u32) & 0x00FF_00FFu32
+                let m_g = ((blur_px >> 8u32) & 0xFFu32) * alpha + ((dst_px >> 8u32) & 0xFFu32) * inv + 128u32
+                let out_g = ((m_g + (m_g >> 8u32)) >> 8u32) & 0xFFu32
+                fb[idx] = 0xFF00_0000u32 | out_rb | (out_g << 8u32)
+            }
+        }
+    }
+
+    pool.passes_run += 1u64
+    true
+}
+
+/// Paints a soft outer drop shadow strictly OUTSIDE `panel` (and strictly AFTER backdrop blur!),
+/// preventing any dark shadow pixels from bleeding into the blurred glass panel (zero black halo!).
+@overflow(wrap)
+pub fn draw_drop_shadow_after_blur(
+    mut fb: [u32],
+    fb_w: i32,
+    fb_h: i32,
+    panel: osmund_wm_core.layout.Rect,
+    spread: i32,
+    offset_y: i32,
+    max_alpha: u8,
+    shadow_rgb: u32,
+) {
+    if spread <= 0i32 || max_alpha == 0u8 || fb_w <= 0i32 || fb_h <= 0i32 { return }
+    let sx0 = std.num.max(panel.x - spread, 0i32)
+    let sy0 = std.num.max(panel.y - spread + offset_y, 0i32)
+    let sx1 = std.num.min(panel.x + panel.w + spread, fb_w)
+    let sy1 = std.num.min(panel.y + panel.h + spread + offset_y, fb_h)
+    let w_u = fb_w.to_u64()
+    let sr = (shadow_rgb >> 16u32) & 0xFFu32
+    let sg = (shadow_rgb >> 8u32) & 0xFFu32
+    let sb = shadow_rgb & 0xFFu32
+    let sp_f = spread.to_f64()
+
+    for py in sy0..sy1 {
+        let row_off = py.to_u64() * w_u
+        let inside_y = py >= panel.y && py < panel.y + panel.h
+        let dy = if py < panel.y + offset_y {
+            (panel.y + offset_y - py).to_f64()
+        } else if py >= panel.y + panel.h + offset_y {
+            (py - (panel.y + panel.h + offset_y) + 1i32).to_f64()
+        } else {
+            0.0
+        }
+        for px in sx0..sx1 {
+            // Strictly skip panel interior -> NEVER darkens the blurred glass!
+            if inside_y && px >= panel.x && px < panel.x + panel.w { continue }
+            let dx = if px < panel.x {
+                (panel.x - px).to_f64()
+            } else if px >= panel.x + panel.w {
+                (px - (panel.x + panel.w) + 1i32).to_f64()
+            } else {
+                0.0
+            }
+            let dist = sqrt_f64(dx * dx + dy * dy)
+            if dist >= sp_f { continue }
+            let t = 1.0 - (dist / sp_f)
+            let a = std.num.clamp((t * t * max_alpha.to_f64() + 0.5).to_i32(), 0i32, 255i32).to_u32()
+            if a == 0u32 { continue }
+            let inv = 255u32 - a
+            let idx = row_off + px.to_u64()
+            let dst = fb[idx]
+            let nr = (sr * a + ((dst >> 16u32) & 0xFFu32) * inv + 127u32) / 255u32
+            let ng = (sg * a + ((dst >> 8u32) & 0xFFu32) * inv + 127u32) / 255u32
+            let nb = (sb * a + (dst & 0xFFu32) * inv + 127u32) / 255u32
+            fb[idx] = 0xFF00_0000u32 | (nr << 16u32) | (ng << 8u32) | nb
+        }
+    }
+}
+
+test "Dual-Kawase BackdropBlurKernel math, guards, 8-rect damage propagation, lazy allocation, and zero-halo shadow" {
+    // 1. Radius guards (GPUI-Omarchy row 44)
+    assert !supports_radius(0.0)
+    assert !supports_radius(-4.0)
+    assert !supports_radius(257.0)
+    assert supports_radius(0.5)
+    assert supports_radius(16.0)
+    assert supports_radius(256.0)
+
+    // 2. Kernel levels, tap_offset, strength, and reach monotonicity
+    let k1 = BackdropBlurKernel.new(1.0)
+    let k8 = BackdropBlurKernel.new(8.0)
+    let k32 = BackdropBlurKernel.new(32.0)
+    assert k1.levels == 1u32 && k1.strength < 1.0 && k1.tap_offset >= 0.5
+    assert k8.levels >= 2u32 && k8.strength == 1.0
+    assert k32.levels > k8.levels && k32.reach() > k8.reach()
+
+    // 3. 8-rect DamageTracker coalescing & outside-reach ZERO blur work
+    let dmg = DamageTracker.new()
+    let blur_box = DamageRect { left: 200i32, top: 200i32, right: 320i32, bottom: 280i32 }
+    // Damage far away at (0,0)-(40,40) is strictly outside reach of blur_box (reach ~20)
+    dmg.add(DamageRect { left: 0i32, top: 0i32, right: 40i32, bottom: 40i32 })
+    let aff_far = dmg.propagate_blur(blur_box, 20i32)
+    assert aff_far.is_empty()
+    assert dmg.blur_skips == 1u64
+
+    // Damage within reach at (185,220)-(195,240) propagates cleanly into left strip of blur_box!
+    dmg.add(DamageRect { left: 185i32, top: 220i32, right: 195i32, bottom: 240i32 })
+    let aff_near = dmg.propagate_blur(blur_box, 20i32)
+    assert !aff_near.is_empty()
+    assert aff_near.left == 200i32 && aff_near.right == 215i32
+
+    // Adding 16 disjoint rects never exceeds MAX_DAMAGE_RECTS (8)
+    let cap_dmg = DamageTracker.new()
+    for i in 0..16i32 {
+        cap_dmg.add(DamageRect { left: i * 50i32, top: 0i32, right: i * 50i32 + 10i32, bottom: 10i32 })
+    }
+    assert cap_dmg.rects.len() <= MAX_DAMAGE_RECTS
+
+    // 4. Lazy BlurPyramidPool allocation & immediate free on non-blur frame
+    let pool = BlurPyramidPool.new()
+    assert !pool.is_allocated() && pool.allocated_bytes() == 0u64
+
+    // Paint a sharp black/white vertical step edge at x=64 on a 128x64 canvas
+    let w = 128i32
+    let h = 64i32
+    let fb: Vec<u32> = Vec.filled(w.to_u64() * h.to_u64(), 0xFF000000u32)
+    for y in 0..h {
+        for x in 64..w {
+            fb[y.to_u64() * w.to_u64() + x.to_u64()] = 0xFFFFFFFFu32
+        }
+    }
+
+    let spec = BackdropBlurSpec {
+        bounds: osmund_wm_core.layout.Rect { x: 32i32, y: 8i32, w: 64i32, h: 48i32 }
+        radius: 6.0
+        rounding: 6i32
+        opacity: 255u8
+        tint_argb: 0u32
+    }
+
+    // Outside-reach damage must skip blur AND leave pool completely unallocated (0 bytes!)
+    let skip_dmg = DamageTracker.new()
+    skip_dmg.add(DamageRect { left: 0i32, top: 0i32, right: 2i32, bottom: 2i32 })
+    let ran_skip = apply_backdrop_blur(mut fb, w, h, spec, mut pool, mut skip_dmg)
+    assert !ran_skip
+    assert pool.allocated_bytes() == 0u64
+    assert pool.passes_skipped == 1u64
+
+    // Full damage runs Dual-Kawase blur, smoothly transitions the step edge around x=64, and allocates pyramid lazily
+    let full_dmg = DamageTracker.new()
+    full_dmg.mark_everything(w, h)
+    let ran = apply_backdrop_blur(mut fb, w, h, spec, mut pool, mut full_dmg)
+    assert ran
+    assert pool.is_allocated() && pool.allocated_bytes() > 0u64
+    // Center row (y=32) right next to the edge (x=63) must now be smoothed mid-grey (not 0 or 255)
+    let mid_l = fb[32u64 * w.to_u64() + 62u64] & 0xFFu32
+    let mid_r = fb[32u64 * w.to_u64() + 65u64] & 0xFFu32
+    assert mid_l > 40u32 && mid_l < 200u32
+    assert mid_r > mid_l && mid_r < 245u32
+
+    // Post-blur shadow must NOT darken the blurred interior (zero black halo!)
+    let interior_before = fb[32u64 * w.to_u64() + 64u64]
+    draw_drop_shadow_after_blur(mut fb, w, h, spec.bounds, 8i32, 2i32, 160u8, 0x000000u32)
+    assert fb[32u64 * w.to_u64() + 64u64] == interior_before
+    // Pixel strictly outside right edge (x=97, y=32, originally white) IS softly shadowed
+    let outside_shadow = fb[32u64 * w.to_u64() + 97u64] & 0xFFu32
+    assert outside_shadow < 255u32
+
+    // First frame without blur frees pyramid immediately back to 0 bytes!
+    pool.release_if_unused(false)
+    assert !pool.is_allocated() && pool.allocated_bytes() == 0u64 && pool.free_count == 1u64
+}

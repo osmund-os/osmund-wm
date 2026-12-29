@@ -497,6 +497,35 @@ def bench_real_hyprland_ecosystem() -> dict:
                     "nested_ready": nready,
                 }
 
+            # 6b. Headless virtual-output snapshot, BGRA readback, hitbox, & declarative layout.json presets
+            if ipc_sock_eco:
+                snap_j = json.loads(ipc_send(ipc_sock_eco, "j/snapshot"))
+                rb_j = json.loads(ipc_send(ipc_sock_eco, "j/readback"))
+                hb_j = json.loads(ipc_send(ipc_sock_eco, "j/hitbox 100 100"))
+                ipc_send(ipc_sock_eco, "dispatch layoutpreset windows-11")
+                lp_win = json.loads(ipc_send(ipc_sock_eco, "j/layoutpreset"))
+                ipc_send(ipc_sock_eco, "dispatch layoutpreset macos")
+                lp_mac = json.loads(ipc_send(ipc_sock_eco, "j/layoutpreset"))
+                ipc_send(ipc_sock_eco, "dispatch layoutpreset osmund")
+                lp_osm = json.loads(ipc_send(ipc_sock_eco, "j/layoutpreset"))
+                out["headless_snapshot_and_presets"] = {
+                    "ok": (
+                        snap_j.get("frame_hash", 0) != 0
+                        and rb_j.get("frame_hash") == snap_j.get("frame_hash")
+                        and snap_j.get("blur_allocated_bytes") == 0
+                        and "hit" in hb_j
+                        and lp_win.get("wm_mode") == "freedom"
+                        and lp_win.get("aero_snap") is True
+                        and lp_mac.get("titlebar_buttons_side") == "left"
+                        and lp_mac.get("rounding") == 12
+                        and lp_osm.get("wm_mode") == "dwindle"
+                    ),
+                    "frame_hash": snap_j.get("frame_hash"),
+                    "blur_allocated_bytes": snap_j.get("blur_allocated_bytes"),
+                    "win11_mode": lp_win.get("wm_mode"),
+                    "macos_buttons": lp_mac.get("titlebar_buttons_side"),
+                }
+
             # 6. Socket2 event stream check
             ev_lines = []
             try:
@@ -548,9 +577,10 @@ def main():
     print("[3/9] Pure-Blood BSP/Dwindle layout microbench (10,000 iters)...")
     data["layout_microbench"] = json.loads(subprocess.run([str(WM_BIN), "--bench-layout", "10000"], capture_output=True, text=True, check=True).stdout)
 
-    print("[4/9] Pure-Blood 4x-unrolled AVX2 SIMD clear & partial-damage blit microbenches...")
+    print("[4/9] Pure-Blood 4x-unrolled AVX2 SIMD clear, partial-damage blit & Dual-Kawase blur microbenches...")
     data["simd_microbench"] = json.loads(subprocess.run([str(WM_BIN), "--bench-simd", "500"], capture_output=True, text=True, check=True).stdout)
     data["damage_microbench"] = json.loads(subprocess.run([str(WM_BIN), "--bench-damage", "1000"], capture_output=True, text=True, check=True).stdout)
+    data["blur_microbench"] = json.loads(subprocess.run([str(WM_BIN), "--bench-blur", "100"], capture_output=True, text=True, check=True).stdout)
 
     print("[5/9] 5 & 10 real Wayland SHM clients + Hyprland parity IPC + Bloodlang MCP E2E...")
     ppm_path = str(ROOT / "build" / "verify-5clients-simd.ppm")

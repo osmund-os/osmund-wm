@@ -150,6 +150,9 @@ pub struct WorkspaceRule {
 pub struct HyprConfig {
     pub palette: osmund_wm_core.theme.Palette
     pub layout_name: str
+    pub layout_preset_id: str
+    pub titlebar_buttons_side: str
+    pub aero_snap_enabled: bool
     pub kb_layout: str
     pub kb_variant: str
     pub kb_options: str
@@ -214,6 +217,9 @@ pub fn HyprConfig.default_osmund(kind: osmund_wm_core.theme.ThemeKind) -> HyprCo
     let cfg = HyprConfig {
         palette: pal
         layout_name: "dwindle"
+        layout_preset_id: "osmund"
+        titlebar_buttons_side: "right"
+        aero_snap_enabled: true
         kb_layout: "gb"
         kb_variant: ""
         kb_options: ""
@@ -875,25 +881,31 @@ pub fn resolve_config_path(root_path: str, home: str) -> str needs { std.sys.Fs 
 
 pub fn load_hyprland_config(mut cfg: HyprConfig, root_path: str, home: str) needs { std.sys.Fs } {
     let resolved = resolve_config_path(root_path, home)
-    if resolved.is_empty() { return }
-    let queue: Vec<str> = [resolved]
-    let visited: Set<str> = Set.new()
-    let cursor: u64 = 0u64
+    if !resolved.is_empty() {
+        let queue: Vec<str> = [resolved]
+        let visited: Set<str> = Set.new()
+        let cursor: u64 = 0u64
 
-    while cursor < queue.len() && cfg.sources_loaded < 32u32 {
-        let p = queue[cursor].clone()
-        cursor += 1u64
-        if visited.contains(p) { continue }
-        let _ = visited.insert(p.clone())
+        while cursor < queue.len() && cfg.sources_loaded < 32u32 {
+            let p = queue[cursor].clone()
+            cursor += 1u64
+            if visited.contains(p) { continue }
+            let _ = visited.insert(p.clone())
 
-        let exists = try { std.sys.Fs.exists(p)? } catch { _ => false }
-        if !exists { continue }
-        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch { _ => .None }
-        if text_opt is .Some(text) {
-            cfg.sources_loaded += 1u32
-            let sub: Vec<str> = []
-            parse_config_text(mut cfg, text, home, mut sub)
-            for j in 0..sub.len() { queue.push(sub[j].clone()) }
+            let exists = try { std.sys.Fs.exists(p)? } catch { _ => false }
+            if !exists { continue }
+            let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch { _ => .None }
+            if text_opt is .Some(text) {
+                cfg.sources_loaded += 1u32
+                let sub: Vec<str> = []
+                parse_config_text(mut cfg, text, home, mut sub)
+                for j in 0..sub.len() { queue.push(sub[j].clone()) }
+            }
+        }
+    }
+    if root_path == "auto" {
+        if osmund_wm_core.layout_preset.load_current_layout_json(home) is .Some(dl) {
+            osmund_wm_core.layout_preset.apply_to_hypr_config(dl, mut cfg)
         }
     }
 }
@@ -910,6 +922,12 @@ pub fn get_option_json(cfg: HyprConfig, opt: str) -> str {
     if opt == "general:gaps_out" { return "{\"option\":\"general:gaps_out\",\"int\":${cfg.palette.gaps_out},\"set\":true}" }
     if opt == "general:border_size" { return "{\"option\":\"general:border_size\",\"int\":${cfg.palette.border_size},\"set\":true}" }
     if opt == "general:layout" { return "{\"option\":\"general:layout\",\"str\":\"${cfg.layout_name}\",\"set\":true}" }
+    if opt == "general:layout_preset" { return "{\"option\":\"general:layout_preset\",\"str\":\"${cfg.layout_preset_id}\",\"set\":true}" }
+    if opt == "general:titlebar_buttons_side" { return "{\"option\":\"general:titlebar_buttons_side\",\"str\":\"${cfg.titlebar_buttons_side}\",\"set\":true}" }
+    if opt == "general:aero_snap" {
+        let v = if cfg.aero_snap_enabled { 1i32 } else { 0i32 }
+        return "{\"option\":\"general:aero_snap\",\"int\":$v,\"set\":true}"
+    }
     if opt == "decoration:rounding" { return "{\"option\":\"decoration:rounding\",\"int\":${cfg.palette.rounding},\"set\":true}" }
     if opt == "animations:enabled" {
         let v = if cfg.animations_enabled { 1i32 } else { 0i32 }

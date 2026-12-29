@@ -259,7 +259,7 @@ priv fn WinCompositor.sync_live_windows(mut c: WinCompositor) needs { Win32Platf
                 w: rects[rb + 2u64]
                 h: rects[rb + 3u64]
             }
-            let is_float = eval.floating || eval.pinned
+            let is_float = eval.floating || eval.pinned || c.config.layout_name == "freedom"
             c.windows.push(ManagedWin {
                 win_id: wid
                 hwnd: h
@@ -496,13 +496,19 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
     if cmd.starts_with("getoption ") {
         return osmund_wm_core.hypr_config.get_option_json(c.config, cmd[10u64..cmd.len()].trim())
     }
+    if cmd == "layoutpreset" {
+        return "{\"id\":\"${c.config.layout_preset_id}\",\"wm_mode\":\"${c.config.layout_name}\",\"gaps_in\":${c.config.palette.gaps_in},\"gaps_out\":${c.config.palette.gaps_out},\"border_size\":${c.config.palette.border_size},\"rounding\":${c.config.palette.rounding},\"titlebar_buttons_side\":\"${c.config.titlebar_buttons_side}\",\"aero_snap\":${c.config.aero_snap_enabled},\"blur_enabled\":${c.config.blur_enabled},\"shadow_enabled\":${c.config.shadow_enabled}}"
+    }
     if cmd == "reload" {
+        let fresh = osmund_wm_core.hypr_config.HyprConfig.default_osmund(c.config.palette.kind)
         if !c.config_path.is_empty() {
-            let fresh = osmund_wm_core.hypr_config.HyprConfig.default_osmund(c.config.palette.kind)
             osmund_wm_core.hypr_config.load_hyprland_config(mut fresh, c.config_path, c.home_dir)
-            c.config = move fresh
-            c.recompute_and_apply()
         }
+        if osmund_wm_core.layout_preset.load_current_layout_json(c.home_dir) is .Some(dl) {
+            osmund_wm_core.layout_preset.apply_to_hypr_config(dl, mut fresh)
+        }
+        c.config = move fresh
+        c.recompute_and_apply()
         return "ok"
     }
     if cmd.starts_with("keyword ") {
@@ -537,6 +543,29 @@ priv fn WinCompositor.run_dispatcher(mut c: WinCompositor, disp: str, arg: str) 
     if disp == "killactive" {
         if !c.dry_run {
             if c.find_by_id(c.focused_win) is .Some(mi) { Win32Platform.close_window(c.windows[mi].hwnd) }
+        }
+        return "ok"
+    }
+    if disp == "layoutpreset" {
+        let dl = osmund_wm_core.layout_preset.DeclarativeLayout.for_preset(arg)
+        osmund_wm_core.layout_preset.apply_to_hypr_config(dl, mut c.config)
+        c.recompute_and_apply()
+        return "ok"
+    }
+    if disp == "aerosnap" {
+        if c.config.aero_snap_enabled && c.focused_win != 0u32 {
+            if osmund_wm_core.layout_preset.parse_aero_snap_edge(arg) is .Some(edge) {
+                if c.find_by_id(c.focused_win) is .Some(mi) {
+                    let snapped = osmund_wm_core.layout_preset.aero_snap_rect(
+                        c.primary_work_area(), edge, c.config.palette.gaps_in, c.config.palette.gaps_out,
+                    )
+                    c.windows[mi].floating = true
+                    c.windows[mi].rect = snapped
+                    if !c.dry_run {
+                        Win32Platform.set_window_rect(c.windows[mi].hwnd, snapped.x, snapped.y, snapped.w, snapped.h)
+                    }
+                }
+            }
         }
         return "ok"
     }
@@ -1079,6 +1108,12 @@ test "WinCompositor executes shared Dwindle/Master tiling, Hyprland batch IPC, a
             assert b.contains("ok")
             assert comp.config.layout_name == "master"
             assert comp.active_ws == 2u32
+            let _ = comp.handle_ipc("dispatch layoutpreset windows-11")
+            assert comp.config.layout_name == "freedom" && comp.config.aero_snap_enabled && comp.config.titlebar_buttons_side == "right"
+            let _ = comp.handle_ipc("dispatch layoutpreset macos")
+            assert comp.config.layout_preset_id == "macos" && comp.config.titlebar_buttons_side == "left" && comp.config.palette.rounding == 12i32
+            let lp = comp.handle_ipc("j/layoutpreset")
+            assert lp.contains("\"id\":\"macos\"") && lp.contains("\"wm_mode\":\"freedom\"")
         }
     }
 }
