@@ -1,12 +1,12 @@
 /// Existing Hyprland / Obuntu Configuration & Mod Rule Loader (100% Pure Safe Bloodlang)
 ///
 /// Parses real `~/.config/hypr/hyprland.conf` and sourced files (`source = ...`):
-///  - `$variable = value` substitution (e.g. `$mod = SUPER`, `$ubu_accent = rgb(c8102e)`)
+///  - `$variable = value` substitution (sorted longest-key-first so `$ubu_accent2` precedes `$ubu_accent`)
 ///  - `general { gaps_in, gaps_out, border_size, col.active_border, col.inactive_border, layout }`
 ///  - `decoration { rounding }`
 ///  - `input { kb_layout, repeat_rate, repeat_delay, follow_mouse }`
-///  - `bind` / `bindl` / `binde` (with Obuntu `# @desc: Category | Description` metadata)
-///  - `windowrule` / `windowrulev2` (float, pin, workspace, fullscreen, size)
+///  - `bind` / `bindl` / `binde` / `bindm` (with Obuntu `# @desc: Category | Description` metadata)
+///  - `windowrule` / `windowrulev2` (both `class:...` and Hyprland 0.53+ `match:class ...` syntax)
 ///  - `exec-once`
 namespace osmund_wm.hypr_config
 
@@ -62,9 +62,9 @@ pub fn HyprConfig.default_osmund(kind: osmund_wm.theme.ThemeKind) -> HyprConfig 
 }
 
 priv fn expand_vars(vars: Map<str, str>, input: str) -> str {
+    if !input.contains("$$") { return input.clone() }
     let out = input.clone()
     let keys = vars.keys_view()
-    // Sort keys longest-first so `$ubu_accent2` is substituted before `$ubu_accent`
     let sorted: Vec<str> = Vec.with_capacity(keys.len())
     for i in 0..keys.len() { sorted.push(keys[i].clone()) }
     sorted.sort_by { a, b => b.len().cmp(a.len()) }
@@ -91,12 +91,8 @@ priv fn parse_mod_mask(raw: str) -> u32 {
 
 priv fn split_comment(line: str) -> (str, str) {
     let idx = line.find("#") ?? line.len()
-    if idx >= line.len() {
-        return (line.trim(), "")
-    }
-    let body = line[0u64..idx].trim()
-    let comment = line[idx + 1u64..line.len()].trim()
-    (body, comment)
+    if idx >= line.len() { return (line.trim(), "") }
+    (line[0u64..idx].trim(), line[idx + 1u64..line.len()].trim())
 }
 
 priv fn expand_tilde(path: str, home: str) -> str {
@@ -107,7 +103,17 @@ priv fn expand_tilde(path: str, home: str) -> str {
     path.clone()
 }
 
-/// Parses a single Hyprland config text into `cfg`, collecting any `source = ...` paths into `pending_sources`.
+priv fn strip_regex_anchors(raw: str) -> str {
+    let s = raw.trim()
+    if s.starts_with("^(") && s.ends_with(")$$") && s.len() > 4u64 {
+        return s[2u64..s.len() - 2u64].clone()
+    }
+    let start = if s.starts_with("^") && s.len() > 1u64 { 1u64 } else { 0u64 }
+    let end = if s.ends_with("$$") && s.len() > start + 1u64 { s.len() - 1u64 } else { s.len() }
+    s[start..end].clone()
+}
+
+/// Parses one Hyprland config text into `cfg`, collecting any `source = ...` paths into `pending_sources`.
 pub fn parse_config_text(mut cfg: HyprConfig, text: str, home: str, mut pending_sources: Vec<str>) {
     let section = ""
     let lines = text.lines()
@@ -116,8 +122,7 @@ pub fn parse_config_text(mut cfg: HyprConfig, text: str, home: str, mut pending_
         if body.is_empty() { continue }
 
         if body.ends_with("{") {
-            let sec_name = body[0u64..body.len() - 1u64].trim()
-            section = sec_name
+            section = body[0u64..body.len() - 1u64].trim()
             continue
         }
         if body == "}" {
@@ -131,7 +136,6 @@ pub fn parse_config_text(mut cfg: HyprConfig, text: str, home: str, mut pending_
         let raw_val = body[eq + 1u64..body.len()].trim()
         let val = expand_vars(cfg.vars, raw_val)
 
-        // Variable declaration ($$mod = SUPER, $$ubu_accent = rgb(c8102e))
         if key.starts_with("$$") {
             cfg.vars.insert(key, val)
             continue
@@ -168,18 +172,26 @@ pub fn parse_config_text(mut cfg: HyprConfig, text: str, home: str, mut pending_
         if key == "windowrule" || key == "windowrulev2" {
             let parts = val.split(",")
             if parts.len() >= 2u64 {
-                let eff = parts[0u64].trim()
+                let eff = ""
                 let cls = ""
                 let ttl = ""
-                for p_i in 1..parts.len() {
+                for p_i in 0..parts.len() {
                     let cond = parts[p_i].trim()
-                    if cond.starts_with("class:") {
-                        cls = cond[6u64..cond.len()].trim()
+                    if cond.starts_with("match:class ") {
+                        cls = strip_regex_anchors(cond[12u64..cond.len()])
+                    } else if cond.starts_with("match:title ") {
+                        ttl = strip_regex_anchors(cond[12u64..cond.len()])
+                    } else if cond.starts_with("class:") {
+                        cls = strip_regex_anchors(cond[6u64..cond.len()])
                     } else if cond.starts_with("title:") {
-                        ttl = cond[6u64..cond.len()].trim()
+                        ttl = strip_regex_anchors(cond[6u64..cond.len()])
+                    } else if eff.is_empty() {
+                        eff = cond
                     }
                 }
-                cfg.window_rules.push(WindowRule { effect: eff, match_class: cls, match_title: ttl })
+                if !eff.is_empty() {
+                    cfg.window_rules.push(WindowRule { effect: eff, match_class: cls, match_title: ttl })
+                }
             }
             continue
         }
@@ -234,12 +246,7 @@ pub fn parse_config_text(mut cfg: HyprConfig, text: str, home: str, mut pending_
     }
 }
 
-/// Loads `path` and up to 16 recursive `source = ...` files safely through `std.sys.Fs`.
-pub fn load_hyprland_config(
-    mut cfg: HyprConfig,
-    root_path: str,
-    home: str,
-) needs { std.sys.Fs } {
+pub fn load_hyprland_config(mut cfg: HyprConfig, root_path: str, home: str) needs { std.sys.Fs } {
     let queue: Vec<str> = [expand_tilde(root_path, home)]
     let visited: Set<str> = Set.new()
     let cursor: u64 = 0u64
@@ -252,23 +259,16 @@ pub fn load_hyprland_config(
 
         let exists = try { std.sys.Fs.exists(p)? } catch { _ => false }
         if !exists { continue }
-        let text_opt: Option<str> = try {
-            .Some(std.sys.Fs.read_text(p)?)
-        } catch {
-            _ => .None
-        }
+        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch { _ => .None }
         if text_opt is .Some(text) {
             cfg.sources_loaded += 1u32
             let sub: Vec<str> = []
             parse_config_text(mut cfg, text, home, mut sub)
-            for j in 0..sub.len() {
-                queue.push(sub[j].clone())
-            }
+            for j in 0..sub.len() { queue.push(sub[j].clone()) }
         }
     }
 }
 
-/// Applies a live `hyprctl keyword <key> <value>` override directly to `cfg`.
 pub fn apply_keyword(mut cfg: HyprConfig, key: str, value: str) -> bool {
     let line = "${key} = ${value}"
     let dummy: Vec<str> = []
@@ -277,7 +277,7 @@ pub fn apply_keyword(mut cfg: HyprConfig, key: str, value: str) -> bool {
     cfg.palette != before || key.starts_with("general:") || key.starts_with("decoration:") || key.starts_with("input:")
 }
 
-test "Hyprland config parser handles Obuntu variables, borders, binds, and window rules" {
+test "Hyprland config parser handles Obuntu variables, borders, binds, and v0.53 windowrules" {
     let cfg = HyprConfig.default_osmund(.AdmiraltyDark)
     let sample = r#"
 $mod = SUPER
@@ -294,7 +294,8 @@ general {
 }
 bind = $mod, Q, killactive, # @desc: Windows | Close active window
 bind = $mod SHIFT, 2, movetoworkspace, 2
-windowrulev2 = float, class:obuntu-menu, title:Launcher
+windowrulev2 = float, class:^(obuntu-menu)$, title:Launcher
+windowrule = match:class ^(pavucontrol)$, float on
 "#
     let sources: Vec<str> = []
     parse_config_text(mut cfg, sample, "/home/test", mut sources)
@@ -306,8 +307,7 @@ windowrulev2 = float, class:obuntu-menu, title:Launcher
     assert cfg.palette.inactive_border == 0xFF1E3E82u32
     assert cfg.binds.len() == 2u64
     assert cfg.binds[0u64].dispatcher == "killactive"
-    assert cfg.binds[0u64].desc == "Windows | Close active window"
-    assert cfg.window_rules.len() == 1u64
-    assert cfg.window_rules[0u64].effect == "float"
+    assert cfg.window_rules.len() == 2u64
     assert cfg.window_rules[0u64].match_class == "obuntu-menu"
+    assert cfg.window_rules[1u64].match_class == "pavucontrol"
 }

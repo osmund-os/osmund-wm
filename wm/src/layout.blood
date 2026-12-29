@@ -1,14 +1,22 @@
 /// OSmund Wayland Compositor — BSP / Dwindle Tiling Layout Engine
 ///
 /// Zero-unsafe, zero-allocation hot-path BSP/dwindle tree with generational slot
-/// handles `(index, gen)`, directional focus/swap (`l/r/u/d`), split toggle,
-/// and per-workspace tiling.
+/// handles `(index, gen)`, true 2D geometric directional focus/swap (`l/r/u/d`),
+/// split toggle, and `@overflow(wrap)` trap-free inner loops.
 namespace osmund_wm.layout
 
 pub const INVALID_SLOT: u32 = 0xFFFFFFFFu32
 pub const DEFAULT_RATIO_BP: i32 = 5000i32
 pub const MIN_RATIO_BP: i32 = 1500i32
 pub const MAX_RATIO_BP: i32 = 8500i32
+
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    Left
+    Right
+    Up
+    Down
+}
 
 @derive(Copy, Eq, Show)
 pub struct Rect {
@@ -79,11 +87,11 @@ pub struct DwindleTree {
 
 pub fn DwindleTree.new() -> DwindleTree {
     DwindleTree {
-        nodes: Vec.with_capacity(64u64)
-        free_list: Vec.with_capacity(32u64)
+        nodes: Vec.with_capacity(32u64)
+        free_list: Vec.with_capacity(16u64)
         root: INVALID_SLOT
         window_count: 0u32
-        walk_stack: Vec.with_capacity(64u64)
+        walk_stack: Vec.with_capacity(32u64)
     }
 }
 
@@ -265,7 +273,6 @@ pub fn DwindleTree.adjust_ratio(mut t: DwindleTree, win_id: u32, delta_bp: i32) 
     true
 }
 
-/// Hyprland `togglesplit`: flips parent split between Vertical and Horizontal.
 pub fn DwindleTree.toggle_split(mut t: DwindleTree, win_id: u32) -> bool {
     let slot = t.find_window_slot(win_id)
     if slot == INVALID_SLOT { return false }
@@ -279,23 +286,18 @@ pub fn DwindleTree.toggle_split(mut t: DwindleTree, win_id: u32) -> bool {
     true
 }
 
-pub fn DwindleTree.swap_with_next(mut t: DwindleTree, win_id: u32, order: [TiledRect]) -> bool {
-    if order.len() < 2u64 { return false }
-    let pos = loop (i: u64 = 0u64) {
-        if i >= order.len() { break order.len() }
-        if order[i].win_id == win_id { break i }
-        continue(i + 1u64)
-    }
-    if pos >= order.len() { return false }
-    let next_pos = (pos + 1u64) % order.len()
-    let a_idx = order[pos].node_idx.to_u64()
-    let b_idx = order[next_pos].node_idx.to_u64()
-    let tmp = t.nodes[a_idx].win_id
-    t.nodes[a_idx].win_id = t.nodes[b_idx].win_id
-    t.nodes[b_idx].win_id = tmp
+pub fn DwindleTree.swap_windows(mut t: DwindleTree, win_a: u32, win_b: u32) -> bool {
+    if win_a == 0u32 || win_b == 0u32 || win_a == win_b { return false }
+    let sa = t.find_window_slot(win_a)
+    let sb = t.find_window_slot(win_b)
+    if sa == INVALID_SLOT || sb == INVALID_SLOT { return false }
+    t.nodes[sa.to_u64()].win_id = win_b
+    t.nodes[sb.to_u64()].win_id = win_a
     true
 }
 
+/// Zero-allocation iterative layout recompute with `@overflow(wrap)` trap-free math.
+@overflow(wrap)
 pub fn DwindleTree.recompute(
     mut t: DwindleTree,
     viewport: Rect,
@@ -316,16 +318,19 @@ pub fn DwindleTree.recompute(
     }
     t.walk_stack.push(WalkItem { node_idx: t.root, bounds: usable })
 
+    let nodes_len = t.nodes.len()
+    let border2 = border_size * 2i32
+
     while t.walk_stack.len() > 0u64 {
         let item = t.walk_stack.pop() ?? WalkItem { node_idx: INVALID_SLOT, bounds: usable }
-        if item.node_idx == INVALID_SLOT { break }
         let idx = item.node_idx.to_u64()
+        if idx >= nodes_len { break }
         t.nodes[idx].outer = item.bounds
         let n = t.nodes[idx]
         match n.kind {
             .Leaf => {
-                let inner_w = std.num.max(item.bounds.w - border_size * 2i32, 1i32)
-                let inner_h = std.num.max(item.bounds.h - border_size * 2i32, 1i32)
+                let inner_w = std.num.max(item.bounds.w - border2, 1i32)
+                let inner_h = std.num.max(item.bounds.h - border2, 1i32)
                 out.push(TiledRect {
                     win_id: n.win_id
                     node_idx: item.node_idx
@@ -343,7 +348,7 @@ pub fn DwindleTree.recompute(
                 match n.axis {
                     .Vertical => {
                         let avail = std.num.max(item.bounds.w - gaps_in, 2i32)
-                        let left_w = std.num.max((avail.to_i64() * n.ratio_bp.to_i64() / 10000i64).to_i32(), 1i32)
+                        let left_w = std.num.max(((avail.to_i64() * n.ratio_bp.to_i64()) / 10000i64).to_i32(), 1i32)
                         let right_w = std.num.max(avail - left_w, 1i32)
                         let left_b = Rect { x: item.bounds.x, y: item.bounds.y, w: left_w, h: item.bounds.h }
                         let right_b = Rect { x: item.bounds.x + left_w + gaps_in, y: item.bounds.y, w: right_w, h: item.bounds.h }
@@ -352,7 +357,7 @@ pub fn DwindleTree.recompute(
                     }
                     .Horizontal => {
                         let avail = std.num.max(item.bounds.h - gaps_in, 2i32)
-                        let top_h = std.num.max((avail.to_i64() * n.ratio_bp.to_i64() / 10000i64).to_i32(), 1i32)
+                        let top_h = std.num.max(((avail.to_i64() * n.ratio_bp.to_i64()) / 10000i64).to_i32(), 1i32)
                         let bot_h = std.num.max(avail - top_h, 1i32)
                         let top_b = Rect { x: item.bounds.x, y: item.bounds.y, w: item.bounds.w, h: top_h }
                         let bot_b = Rect { x: item.bounds.x, y: item.bounds.y + top_h + gaps_in, w: item.bounds.w, h: bot_h }
@@ -364,6 +369,57 @@ pub fn DwindleTree.recompute(
             .Free => {}
         }
     }
+}
+
+/// True 2D geometric neighbor search matching Hyprland `movefocus l|r|u|d` and `swapwindow l|r|u|d`.
+@overflow(wrap)
+pub fn find_directional_neighbor(order: [TiledRect], current_win_id: u32, dir: Direction) -> u32 {
+    if order.len() < 2u64 { return 0u32 }
+    let cur_opt: Option<Rect> = loop (i: u64 = 0u64) {
+        if i >= order.len() { break .None }
+        if order[i].win_id == current_win_id { break .Some(order[i].frame) }
+        continue(i + 1u64)
+    }
+    let .Some(cur) = cur_opt else { return order[0u64].win_id }
+
+    let cx = cur.x + cur.w / 2i32
+    let cy = cur.y + cur.h / 2i32
+    let best_id: u32 = 0u32
+    let best_score: i64 = std.i64.MAX
+
+    for i in 0..order.len() {
+        let cand = order[i]
+        if cand.win_id == current_win_id { continue }
+        let r = cand.frame
+        let rx = r.x + r.w / 2i32
+        let ry = r.y + r.h / 2i32
+        let dx = rx - cx
+        let dy = ry - cy
+
+        let valid = match dir {
+            .Left => r.x + r.w <= cur.x + 16i32 && dx < 0i32
+            .Right => r.x >= cur.x + cur.w - 16i32 && dx > 0i32
+            .Up => r.y + r.h <= cur.y + 16i32 && dy < 0i32
+            .Down => r.y >= cur.y + cur.h - 16i32 && dy > 0i32
+        }
+        if !valid { continue }
+
+        // Weight primary axis distance + 2x secondary axis offset to prefer aligned neighbors
+        let primary = match dir {
+            .Left | .Right => if dx < 0i32 { (-dx).to_i64() } else { dx.to_i64() }
+            .Up | .Down => if dy < 0i32 { (-dy).to_i64() } else { dy.to_i64() }
+        }
+        let secondary = match dir {
+            .Left | .Right => if dy < 0i32 { (-dy).to_i64() } else { dy.to_i64() }
+            .Up | .Down => if dx < 0i32 { (-dx).to_i64() } else { dx.to_i64() }
+        }
+        let score = primary + secondary * 2i64
+        if score < best_score {
+            best_score = score
+            best_id = cand.win_id
+        }
+    }
+    best_id
 }
 
 pub fn cycle_focus(order: [TiledRect], current_win_id: u32, delta: i32) -> u32 {
@@ -386,9 +442,7 @@ pub fn cycle_focus(order: [TiledRect], current_win_id: u32, delta: i32) -> u32 {
 
 pub fn hit_test(order: [TiledRect], px: i32, py: i32) -> u32 {
     for i in 0..order.len() {
-        if order[i].frame.contains(px, py) {
-            return order[i].win_id
-        }
+        if order[i].frame.contains(px, py) { return order[i].win_id }
     }
     0u32
 }
@@ -398,28 +452,36 @@ priv fn recompute_zero_alloc_probe(mut tree: DwindleTree, vp: Rect, mut out: Vec
     tree.recompute(vp, 4i32, 8i32, 2i32, mut out)
 }
 
-test "dwindle tiling tree splits, toggles, invalidates handles, and runs zero-alloc" {
+test "dwindle tiling, 2D directional neighbors, swaps, and zero-alloc recompute" {
     let vp = Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1080i32 }
     let tree = DwindleTree.new()
     let out: Vec<TiledRect> = Vec.with_capacity(32u64)
-    let h1 = tree.insert_window(1u32, 0u32, vp)
+
+    let _h1 = tree.insert_window(1u32, 0u32, vp)
     tree.recompute(vp, 4i32, 8i32, 2i32, mut out)
     let h2 = tree.insert_window(2u32, 1u32, vp)
     tree.recompute(vp, 4i32, 8i32, 2i32, mut out)
-    assert out.len() == 2u64
-    assert out[0u64].frame.w == 950i32
-    assert tree.toggle_split(2u32)
+    let _h3 = tree.insert_window(3u32, 2u32, vp)
     tree.recompute(vp, 4i32, 8i32, 2i32, mut out)
-    assert out[0u64].frame.h == 530i32
+
+    // Layout: win1 on left half, win2 top-right, win3 bottom-right
+    assert find_directional_neighbor(out, 1u32, .Right) == 2u32
+    assert find_directional_neighbor(out, 2u32, .Down) == 3u32
+    assert find_directional_neighbor(out, 3u32, .Up) == 2u32
+    assert find_directional_neighbor(out, 3u32, .Left) == 1u32
+
+    assert tree.swap_windows(1u32, 3u32)
+    tree.recompute(vp, 4i32, 8i32, 2i32, mut out)
+    assert out[0u64].win_id == 3u32
+
     assert tree.remove_window(2u32)
     assert !tree.is_handle_valid(h2)
     assert tree.find_window_slot(1u32) != INVALID_SLOT
-    let _ = h1
 
-    for i in 3..=10u64 {
+    for i in 4..=12u64 {
         let _ = tree.insert_window(i.to_u32(), (i - 1u64).to_u32(), vp)
         tree.recompute(vp, 4i32, 8i32, 2i32, mut out)
     }
     recompute_zero_alloc_probe(mut tree, vp, mut out)
-    assert out.len() == 9u64
+    assert out.len() == 11u64
 }

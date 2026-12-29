@@ -1,9 +1,7 @@
 /// OSmund Wayland Compositor — Safe Bloodlang Mod / Plugin System
 ///
-/// Supports BOTH:
-///  1. Existing Hyprland/Obuntu mods (`windowrulev2`, `bind`, `source`, `$ubu_*` themes, `hyprctl`).
-///  2. Native safe Bloodlang mods implemented as zero-unsafe, composable hooks that can react
-///     to window open/close/focus/layout/theme events without C++ ABI fragility.
+/// Supports BOTH existing Hyprland/Obuntu mods (`windowrulev2`, `windowrule`, `bind`,
+/// `source`, `$ubu_*` themes, `hyprctl`) AND composable safe Bloodlang mods.
 namespace osmund_wm.mods
 
 @derive(Copy, Eq, Show)
@@ -11,15 +9,8 @@ pub enum WindowPlacement {
     Tiled
     Floating
     Fullscreen
+    Pinned
     Workspace { id: u32 }
-}
-
-pub struct ModInfo {
-    pub name: str
-    pub version: str
-    pub description: str
-    pub enabled: bool
-    pub hits: u64
 }
 
 pub struct ModEngine {
@@ -46,7 +37,6 @@ pub fn ModEngine.new() -> ModEngine {
     }
 }
 
-/// Evaluates existing Hyprland `windowrule` / `windowrulev2` mods on window open.
 pub fn ModEngine.on_window_open(
     mut m: ModEngine,
     rules: [osmund_wm.hypr_config.WindowRule],
@@ -60,8 +50,9 @@ pub fn ModEngine.on_window_open(
         let title_ok = r.match_title.is_empty() || title.contains(r.match_title)
         if class_ok && title_ok && (!r.match_class.is_empty() || !r.match_title.is_empty()) {
             m.rule_hits += 1u64
-            if r.effect == "float" { return .Floating }
-            if r.effect == "fullscreen" { return .Fullscreen }
+            if r.effect == "float" || r.effect == "float on" { return .Floating }
+            if r.effect == "pin" || r.effect == "pin on" { return .Pinned }
+            if r.effect == "fullscreen" || r.effect == "fullscreen on" { return .Fullscreen }
             if r.effect.starts_with("workspace ") {
                 let ws_str = r.effect[10u64..r.effect.len()].trim()
                 let ws = (std.num.parse_u64(ws_str) ?? 1u64).to_u32()
@@ -72,8 +63,6 @@ pub fn ModEngine.on_window_open(
     .Tiled
 }
 
-/// SmartGaps mod: when enabled and only 1 window is tiled, drops outer/inner gaps to 0
-/// for maximum screen real estate (classic Hyprland `no_gaps_when_only` mod!).
 pub fn ModEngine.effective_gaps(
     mut m: ModEngine,
     base_in: i32,
@@ -87,8 +76,6 @@ pub fn ModEngine.effective_gaps(
     (base_in, base_out)
 }
 
-/// FocusHistory mod: tracks MRU window focus order for `hyprctl clients` `focusHistoryID`
-/// and Alt-Tab / previous-window switching.
 pub fn ModEngine.on_focus(mut m: ModEngine, win_id: u32) {
     if !m.focus_history_enabled || win_id == 0u32 { return }
     m.focus_events += 1u64
@@ -114,23 +101,22 @@ pub fn ModEngine.on_close(mut m: ModEngine, win_id: u32) {
     }
 }
 
+/// Returns Hyprland-compatible `focusHistoryID` (0 = most recently focused).
+pub fn ModEngine.focus_history_id(m: ModEngine, win_id: u32) -> i32 {
+    let n = m.focus_history.len()
+    for i in 0..n {
+        if m.focus_history[i] == win_id {
+            return (n - 1u64 - i).to_i32()
+        }
+    }
+    -1i32
+}
+
 pub fn ModEngine.toggle_mod(mut m: ModEngine, name: str) -> bool {
-    if name == "smart-gaps" {
-        m.smart_gaps_enabled = !m.smart_gaps_enabled
-        return true
-    }
-    if name == "window-rules" {
-        m.window_rules_enabled = !m.window_rules_enabled
-        return true
-    }
-    if name == "auto-ssd" {
-        m.auto_ssd_enabled = !m.auto_ssd_enabled
-        return true
-    }
-    if name == "focus-history" {
-        m.focus_history_enabled = !m.focus_history_enabled
-        return true
-    }
+    if name == "smart-gaps" { m.smart_gaps_enabled = !m.smart_gaps_enabled; return true }
+    if name == "window-rules" { m.window_rules_enabled = !m.window_rules_enabled; return true }
+    if name == "auto-ssd" { m.auto_ssd_enabled = !m.auto_ssd_enabled; return true }
+    if name == "focus-history" { m.focus_history_enabled = !m.focus_history_enabled; return true }
     false
 }
 
@@ -142,13 +128,17 @@ pub fn ModEngine.list_json(m: ModEngine) -> str {
     "[{\"name\":\"hypr-window-rules\",\"enabled\":$wr,\"hits\":${m.rule_hits}},{\"name\":\"smart-gaps\",\"enabled\":$sg,\"hits\":${m.smart_gap_hits}},{\"name\":\"auto-ssd\",\"enabled\":$ssd,\"hits\":0},{\"name\":\"focus-history\",\"enabled\":$fh,\"hits\":${m.focus_events}}]"
 }
 
-test "ModEngine evaluates Hyprland windowrulev2 and SmartGaps zero-unsafe" {
+test "ModEngine evaluates Hyprland window rules, focusHistoryID, and SmartGaps" {
     let m = ModEngine.new()
     let rules: Vec<osmund_wm.hypr_config.WindowRule> = [
-        osmund_wm.hypr_config.WindowRule { effect: "float", match_class: "obuntu-menu", match_title: "" }
+        osmund_wm.hypr_config.WindowRule { effect: "float on", match_class: "obuntu-menu", match_title: "" }
     ]
     assert m.on_window_open(rules, "obuntu-menu", "Menu") == .Floating
     assert m.on_window_open(rules, "foot", "Terminal") == .Tiled
+    m.on_focus(1u32)
+    m.on_focus(2u32)
+    assert m.focus_history_id(2u32) == 0i32
+    assert m.focus_history_id(1u32) == 1i32
     assert m.toggle_mod("smart-gaps")
     assert m.effective_gaps(4i32, 8i32, 1u32) == (0i32, 0i32)
     assert m.effective_gaps(4i32, 8i32, 2u32) == (4i32, 8i32)

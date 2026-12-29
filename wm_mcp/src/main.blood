@@ -1,14 +1,18 @@
-/// `osmund-wm-mcp` — First-Party Bloodlang MCP Server for `osmund-wm`
+/// `osmund-wm-mcp` — First-Party Bloodlang MCP Server for `osmund-wm` (v0.3)
 ///
 /// Built on `https://blood-lang.org/`'s zero-unsafe `mcp` + `mcp.stdio` packages
-/// (dual-era MCP `2025-11-25` & `2026-07-28`), connecting directly to `osmund-wm`'s
-/// Hyprland-compatible Unix IPC socket (`$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock`).
+/// (dual-era MCP `2025-11-25` & `2026-07-28`), exposing 15 live tools and 5 resources.
 namespace osmund_wm_mcp
 
 @derive(std.Json)
 priv struct DispatchArgs {
     command: str
     arg: str = ""
+}
+
+@derive(std.Json)
+priv struct BatchArgs {
+    commands: str
 }
 
 @derive(std.Json)
@@ -31,7 +35,6 @@ priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.os.Libc } {
     try { std.os.close(move fd)? } catch { _ => {} }
 }
 
-/// Sends one Hyprland-compatible IPC command over Unix socket using safe `std.os`.
 priv fn ipc_query(sock_path: str, cmd: str) -> str needs { std.os.Libc } {
     if sock_path.is_empty() {
         return "{\"error\":\"OSmund WM IPC socket not configured (set OSMUND_WM_IPC or HYPRLAND_INSTANCE_SIGNATURE)\"}"
@@ -68,9 +71,7 @@ priv fn resolve_ipc_socket() -> str needs { std.sys.Env } {
     }
     let rt = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
     if std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") is .Some(sig) {
-        if !sig.is_empty() {
-            return "${rt}/hypr/${sig}/.socket.sock"
-        }
+        if !sig.is_empty() { return "${rt}/hypr/${sig}/.socket.sock" }
     }
     ""
 }
@@ -78,26 +79,33 @@ priv fn resolve_ipc_socket() -> str needs { std.sys.Env } {
 priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
     let empty_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{}}")?
     let dispatch_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"arg\":{\"type\":\"string\"}},\"required\":[\"command\"]}")?
+    let batch_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"commands\":{\"type\":\"string\"}},\"required\":[\"commands\"]}")?
     let theme_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"theme\":{\"type\":\"string\",\"enum\":[\"admiralty\",\"dover\",\"toggle\"]}},\"required\":[\"theme\"]}")?
     let mod_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"mod_name\":{\"type\":\"string\"}},\"required\":[\"mod_name\"]}")?
     let kw_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}},\"required\":[\"key\",\"value\"]}")?
 
     let tools: Vec<mcp.Tool> = [
-        mcp.Tool.new("wm_list_windows", "List all tiled and floating windows managed by osmund-wm", empty_schema.clone()),
+        mcp.Tool.new("wm_list_windows", "List all tiled, floating, and fullscreen windows with focusHistoryID", empty_schema.clone()),
         mcp.Tool.new("wm_active_window", "Get the currently focused window metadata", empty_schema.clone()),
-        mcp.Tool.new("wm_list_workspaces", "List active workspaces and window counts", empty_schema.clone()),
+        mcp.Tool.new("wm_list_workspaces", "List active workspaces (1..10 + special scratchpad) and window counts", empty_schema.clone()),
+        mcp.Tool.new("wm_active_workspace", "Get the currently active workspace JSON", empty_schema.clone()),
         mcp.Tool.new("wm_list_monitors", "List active Wayland outputs / monitors", empty_schema.clone()),
+        mcp.Tool.new("wm_list_binds", "List parsed Hyprland/Obuntu keybindings", empty_schema.clone()),
+        mcp.Tool.new("wm_list_layers", "List active zwlr_layer_shell_v1 surfaces (Quickshell/bars/overlays)", empty_schema.clone()),
         mcp.Tool.new("wm_list_mods", "List active Hyprland/Bloodlang compositor mods and hit counters", empty_schema.clone()),
-        mcp.Tool.new("wm_telemetry", "Get live nanosecond layout & SIMD frame telemetry", empty_schema.clone()),
+        mcp.Tool.new("wm_telemetry", "Get live nanosecond layout & damage-tracked SIMD frame telemetry", empty_schema.clone()),
         mcp.Tool.new("wm_reload_config", "Reload Hyprland/Obuntu configuration files live", empty_schema),
-        mcp.Tool.new("wm_dispatch", "Run any Hyprland-compatible dispatcher (killactive, togglesplit, movefocus, swapwindow, splitratio, workspace, exit)", dispatch_schema),
+        mcp.Tool.new("wm_dispatch", "Run any Hyprland-compatible dispatcher (killactive, togglesplit, togglefloating, fullscreen, pin, movefocus, swapwindow, splitratio, workspace, movetoworkspace, togglespecialworkspace, exit)", dispatch_schema),
+        mcp.Tool.new("wm_batch_dispatch", "Run semicolon-separated Hyprland IPC batch commands atomically", batch_schema),
         mcp.Tool.new("wm_set_theme", "Switch OSmund theme live (admiralty, dover, or toggle)", theme_schema),
         mcp.Tool.new("wm_toggle_mod", "Toggle a built-in Bloodlang mod (smart-gaps, window-rules, auto-ssd, focus-history)", mod_schema),
         mcp.Tool.new("wm_set_keyword", "Live-update a Hyprland config keyword (e.g. general:gaps_in)", kw_schema),
     ]
 
     let resources: Vec<mcp.Resource> = [
-        mcp.Resource { uri: "wm://state/clients", name: "clients", description: .Some("Live tiled window tree JSON"), mime_type: .Some("application/json") },
+        mcp.Resource { uri: "wm://state/clients", name: "clients", description: .Some("Live window tree JSON"), mime_type: .Some("application/json") },
+        mcp.Resource { uri: "wm://state/workspaces", name: "workspaces", description: .Some("Active workspaces JSON"), mime_type: .Some("application/json") },
+        mcp.Resource { uri: "wm://state/binds", name: "binds", description: .Some("Parsed Hyprland/Obuntu keybindings JSON"), mime_type: .Some("application/json") },
         mcp.Resource { uri: "wm://state/mods", name: "mods", description: .Some("Loaded compositor mods JSON"), mime_type: .Some("application/json") },
         mcp.Resource { uri: "wm://state/telemetry", name: "telemetry", description: .Some("Compositor frame & layout telemetry JSON"), mime_type: .Some("application/json") },
     ]
@@ -107,33 +115,28 @@ priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
 
 priv fn handle_tool_call(sock_path: str, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.os.Libc } {
     let name = call.name
-    if name == "wm_list_windows" {
-        return mcp.Tool.Result.text(ipc_query(sock_path, "j/clients"))
-    }
-    if name == "wm_active_window" {
-        return mcp.Tool.Result.text(ipc_query(sock_path, "j/activewindow"))
-    }
-    if name == "wm_list_workspaces" {
-        return mcp.Tool.Result.text(ipc_query(sock_path, "j/workspaces"))
-    }
-    if name == "wm_list_monitors" {
-        return mcp.Tool.Result.text(ipc_query(sock_path, "j/monitors"))
-    }
-    if name == "wm_list_mods" {
-        return mcp.Tool.Result.text(ipc_query(sock_path, "j/mods"))
-    }
-    if name == "wm_telemetry" {
-        return mcp.Tool.Result.text(ipc_query(sock_path, "j/telemetry"))
-    }
-    if name == "wm_reload_config" {
-        return mcp.Tool.Result.text(ipc_query(sock_path, "reload"))
-    }
+    if name == "wm_list_windows" { return mcp.Tool.Result.text(ipc_query(sock_path, "j/clients")) }
+    if name == "wm_active_window" { return mcp.Tool.Result.text(ipc_query(sock_path, "j/activewindow")) }
+    if name == "wm_list_workspaces" { return mcp.Tool.Result.text(ipc_query(sock_path, "j/workspaces")) }
+    if name == "wm_active_workspace" { return mcp.Tool.Result.text(ipc_query(sock_path, "j/activeworkspace")) }
+    if name == "wm_list_monitors" { return mcp.Tool.Result.text(ipc_query(sock_path, "j/monitors")) }
+    if name == "wm_list_binds" { return mcp.Tool.Result.text(ipc_query(sock_path, "j/binds")) }
+    if name == "wm_list_layers" { return mcp.Tool.Result.text(ipc_query(sock_path, "j/layers")) }
+    if name == "wm_list_mods" { return mcp.Tool.Result.text(ipc_query(sock_path, "j/mods")) }
+    if name == "wm_telemetry" { return mcp.Tool.Result.text(ipc_query(sock_path, "j/telemetry")) }
+    if name == "wm_reload_config" { return mcp.Tool.Result.text(ipc_query(sock_path, "reload")) }
     if name == "wm_dispatch" {
         let args: DispatchArgs = try { call.decode<DispatchArgs>()? } catch {
             e => { return mcp.Tool.Result.error("invalid args: $e") }
         }
         let line = if args.arg.is_empty() { "dispatch ${args.command}" } else { "dispatch ${args.command} ${args.arg}" }
         return mcp.Tool.Result.text(ipc_query(sock_path, line))
+    }
+    if name == "wm_batch_dispatch" {
+        let args: BatchArgs = try { call.decode<BatchArgs>()? } catch {
+            e => { return mcp.Tool.Result.error("invalid args: $e") }
+        }
+        return mcp.Tool.Result.text(ipc_query(sock_path, "[[BATCH]]${args.commands}"))
     }
     if name == "wm_set_theme" {
         let args: ThemeArgs = try { call.decode<ThemeArgs>()? } catch {
@@ -161,7 +164,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     provide { std.os.Libc } {
         let session_opt: Option<mcp.Session> = try {
             let cat = build_catalog()?
-            let cfg = mcp.Session.Config.new("osmund-wm-mcp", "0.2.0")
+            let cfg = mcp.Session.Config.new("osmund-wm-mcp", "0.3.0")
             .Some(mcp.Session.new(move cfg, move cat)?)
         } catch {
             e => {
@@ -173,9 +176,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
         let runner = mcp.stdio.Runner.new()
 
         loop () {
-            let ev_opt: Option<mcp.Event> = try {
-                runner.next(mut session)?
-            } catch {
+            let ev_opt: Option<mcp.Event> = try { runner.next(mut session)? } catch {
                 e => {
                     std.sys.Stdio.eprintln("osmund-wm-mcp: transport error: $e")
                     break
@@ -192,6 +193,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
                     let uri = request.uri
                     let body = if uri == "wm://state/clients" {
                         ipc_query(sock_path, "j/clients")
+                    } else if uri == "wm://state/workspaces" {
+                        ipc_query(sock_path, "j/workspaces")
+                    } else if uri == "wm://state/binds" {
+                        ipc_query(sock_path, "j/binds")
                     } else if uri == "wm://state/mods" {
                         ipc_query(sock_path, "j/mods")
                     } else if uri == "wm://state/telemetry" {
@@ -212,8 +217,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     0u8
 }
 
-test "MCP catalog validates all 11 osmund-wm tools and 3 resources" {
+test "MCP catalog validates all 15 osmund-wm tools and 5 resources" {
     let cat = build_catalog()?
-    let cfg = mcp.Session.Config.new("osmund-wm-mcp", "0.2.0")
+    let cfg = mcp.Session.Config.new("osmund-wm-mcp", "0.3.0")
     let _s = mcp.Session.new(move cfg, move cat)?
 }

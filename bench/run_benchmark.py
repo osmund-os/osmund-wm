@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 """
-osmund-wm Benchmark & End-to-End Verification Suite
+osmund-wm Benchmark, Parity & Stress Verification Suite (v0.3)
 
-Verifies and benchmarks the zero-unsafe pure-Bloodlang Wayland compositor
-(`osmund-wm`) and first-party Bloodlang MCP server (`osmund-wm-mcp`) head-to-head
-against live Ubuntu 26.04 Hyprland 0.53.3 in isolated temporary XDG_RUNTIME_DIRs.
+Measures and verifies:
+  1. Binary size (--opt 3, --opt z, MCP) & ldd shared library count vs Hyprland 0.53.3
+  2. Cold startup (--no-fb and lazy-FB 1080p AVX2 mode, 10 runs each)
+  3. Pure-Blood BSP/dwindle layout microbench (10,000 iters x 5 sizes)
+  4. Pure-Blood 4x-unrolled AVX2 SIMD 1080p clear & partial-damage blit microbenches
+  5. 5 & 10 real Wayland SHM clients: RSS, PSS, Private Dirty, damage-tracked frame pacing
+  6. Full Hyprland IPC parity (--batch, workspaces 1..10 + special, floating, fullscreen,
+     2D movefocus/swapwindow, focusHistoryID, binds, layers, mods) + Bloodlang MCP E2E (15 tools)
+  7. 20-client rapid open/close churn stress test (leak & stability check)
+  8. Real /usr/bin/foot E2E + live ~/.config/hypr/hyprland.conf recursive loader
 """
 
 import json
@@ -44,6 +51,10 @@ def read_proc_mem(pid: int) -> dict:
                     if line.startswith(key + ":"):
                         out[f"smaps_{key}_kb"] = int(line.split()[1])
     except (FileNotFoundError, PermissionError):
+        pass
+    try:
+        out["open_fds"] = len(os.listdir(f"/proc/{pid}/fd"))
+    except OSError:
         pass
     rss_kb = out.get("smaps_Rss_kb", out.get("VmRSS", 0))
     pss_kb = out.get("smaps_Pss_kb", rss_kb)
@@ -126,7 +137,7 @@ def bench_cold_startup(extra_args: list[str], runs: int = 10) -> dict:
     }
 
 
-def bench_clients(num_clients: int, extra_args: list[str], dump_ppm: str | None = None, test_ipc_mcp: bool = False) -> dict:
+def bench_clients(num_clients: int, extra_args: list[str], dump_ppm: str | None = None, test_parity: bool = False) -> dict:
     with tempfile.TemporaryDirectory(prefix="owm-cli-") as rdir:
         os.chmod(rdir, 0o700)
         env = os.environ.copy()
@@ -152,25 +163,44 @@ def bench_clients(num_clients: int, extra_args: list[str], dump_ppm: str | None 
             colors = ["FF06132E", "FF0A1E44", "FF0E295A", "FF123470", "FF163F86", "FF1A2A4A", "FF0C1F3D", "FF142D52", "FF1C3B68", "FF091833"]
             for i in range(num_clients):
                 cp = subprocess.Popen(
-                    [str(CLIENT_BIN), "--wait", "--frames", "5", "--title", f"client-{i+1}", "--color", colors[i % len(colors)]],
+                    [str(CLIENT_BIN), "--wait", "--frames", "12", "--title", f"client-{i+1}", "--color", colors[i % len(colors)]],
                     env=cenv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 )
                 clients.append(cp)
             for cp in clients:
                 geoms.append(cp.stdout.readline().strip())
 
-            time.sleep(0.25)
+            time.sleep(0.30)
             mem_loaded = read_proc_mem(comp.pid)
 
-            if test_ipc_mcp and ipc_sock:
-                ipc_res["clients_json"] = json.loads(ipc_send(ipc_sock, "j/clients"))
-                ipc_res["version_json"] = json.loads(ipc_send(ipc_sock, "j/version"))
-                ipc_res["mods_before"] = json.loads(ipc_send(ipc_sock, "j/mods"))
-                ipc_res["toggle_mod"] = ipc_send(ipc_sock, "dispatch togglemod smart-gaps")
-                ipc_res["togglesplit"] = ipc_send(ipc_sock, "dispatch togglesplit")
-                ipc_res["keyword_gaps"] = ipc_send(ipc_sock, "keyword general:gaps_in 6")
+            if test_parity and ipc_sock:
+                clients_j = json.loads(ipc_send(ipc_sock, "j/clients"))
+                assert len(clients_j) == num_clients
+                assert all("focusHistoryID" in w for w in clients_j)
 
-                # Exercise live first-party Bloodlang MCP server over stdio!
+                # Exercise Hyprland batch, workspaces, floating, fullscreen, directional focus/swap
+                batch_reply = ipc_send(
+                    ipc_sock,
+                    "[[BATCH]]dispatch movefocus l ; dispatch swapwindow r ; dispatch togglefloating ; dispatch togglefloating ; dispatch fullscreen ; dispatch fullscreen ; dispatch movetoworkspace 3 ; dispatch workspace 3 ; dispatch movetoworkspace 1 ; dispatch togglespecialworkspace ; dispatch togglespecialworkspace ; dispatch togglemod smart-gaps ; keyword general:gaps_in 6",
+                )
+                ws_j = json.loads(ipc_send(ipc_sock, "j/workspaces"))
+                aws_j = json.loads(ipc_send(ipc_sock, "j/activeworkspace"))
+                ver_j = json.loads(ipc_send(ipc_sock, "j/version"))
+                mods_j = json.loads(ipc_send(ipc_sock, "j/mods"))
+                tel_j = json.loads(ipc_send(ipc_sock, "j/telemetry"))
+
+                ipc_res = {
+                    "clients_count": len(clients_j),
+                    "batch_all_ok": all(part.strip() == "ok" for part in batch_reply.split("\n\n\n")),
+                    "active_workspace": aws_j,
+                    "workspaces_count": len(ws_j),
+                    "version": ver_j.get("version"),
+                    "unsafe_blocks": ver_j.get("unsafe_blocks"),
+                    "mods": mods_j,
+                    "telemetry_snapshot": tel_j,
+                }
+
+                # Exercise first-party Bloodlang MCP server (15 tools + 5 resources)
                 if MCP_BIN.exists():
                     menv = env.copy()
                     menv["OSMUND_WM_IPC"] = ipc_sock
@@ -178,17 +208,20 @@ def bench_clients(num_clients: int, extra_args: list[str], dump_ppm: str | None 
                         json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "bench", "version": "1.0"}}}),
                         json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
                         json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-                        json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "wm_list_windows", "arguments": {}}}),
-                        json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "wm_list_mods", "arguments": {}}}),
+                        json.dumps({"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}}),
+                        json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "wm_list_windows", "arguments": {}}}),
+                        json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "wm_active_workspace", "arguments": {}}}),
+                        json.dumps({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "wm_batch_dispatch", "arguments": {"commands": "dispatch workspace 2 ; dispatch workspace 1"}}}),
                     ]) + "\n"
                     mp = subprocess.run([str(MCP_BIN)], input=reqs, env=menv, capture_output=True, text=True, timeout=5)
                     replies = [json.loads(l) for l in mp.stdout.splitlines() if l.strip()]
                     mcp_res = {
                         "rc": mp.returncode,
-                        "reply_count": len(replies),
-                        "tool_count": len(replies[1]["result"]["tools"]) if len(replies) > 1 and "result" in replies[1] else 0,
-                        "windows_reply_ok": len(replies) > 2 and "result" in replies[2] and not replies[2]["result"].get("isError", False),
-                        "mods_reply_ok": len(replies) > 3 and "result" in replies[3] and not replies[3]["result"].get("isError", False),
+                        "tool_count": len(replies[1]["result"]["tools"]) if len(replies) > 1 else 0,
+                        "resource_count": len(replies[2]["result"]["resources"]) if len(replies) > 2 else 0,
+                        "windows_ok": len(replies) > 3 and not replies[3]["result"].get("isError", False),
+                        "active_ws_ok": len(replies) > 4 and not replies[4]["result"].get("isError", False),
+                        "batch_ok": len(replies) > 5 and not replies[5]["result"].get("isError", False),
                     }
         finally:
             comp.send_signal(signal.SIGTERM)
@@ -216,6 +249,41 @@ def bench_clients(num_clients: int, extra_args: list[str], dump_ppm: str | None 
             "telemetry": stats,
             "ipc_verified": ipc_res if ipc_res else None,
             "mcp_verified": mcp_res if mcp_res else None,
+        }
+
+
+def bench_churn_stress(rounds: int = 20) -> dict:
+    """Rapidly open and close 20 real Wayland SHM clients to verify zero FD/SHM/memory leaks."""
+    with tempfile.TemporaryDirectory(prefix="owm-churn-") as rdir:
+        os.chmod(rdir, 0o700)
+        env = os.environ.copy()
+        env["XDG_RUNTIME_DIR"] = rdir
+        env.pop("WAYLAND_DISPLAY", None)
+        comp = subprocess.Popen([str(WM_BIN), "--no-fb", "--stats-json"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            ready = comp.stdout.readline().strip()
+            sock = re.search(r"socket=(\S+)", ready).group(1)
+            time.sleep(0.05)
+            before = read_proc_mem(comp.pid)
+            cenv = env.copy()
+            cenv["WAYLAND_DISPLAY"] = sock
+            for i in range(rounds):
+                cp = subprocess.Popen([str(CLIENT_BIN), "--frames", "2", "--title", f"churn-{i}"], env=cenv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                cp.wait(timeout=5)
+                assert cp.returncode == 0
+            time.sleep(0.1)
+            after = read_proc_mem(comp.pid)
+        finally:
+            comp.send_signal(signal.SIGTERM)
+            cout, _ = comp.communicate(timeout=5)
+        return {
+            "rounds": rounds,
+            "fds_before": before.get("open_fds"),
+            "fds_after": after.get("open_fds"),
+            "fd_leak": (after.get("open_fds", 0) - before.get("open_fds", 0)) > 0,
+            "priv_dirty_before_mb": before.get("private_dirty_mb"),
+            "priv_dirty_after_mb": after.get("private_dirty_mb"),
+            "priv_dirty_delta_kb": round((after.get("private_dirty_mb", 0) - before.get("private_dirty_mb", 0)) * 1024, 1),
         }
 
 
@@ -276,7 +344,7 @@ def inspect_live_hyprland() -> dict:
 
 
 def main():
-    print("[1/7] Binary sizes & shared library dependencies...")
+    print("[1/8] Binary sizes & shared library dependencies...")
     data = {
         "osmund_wm_opt3": measure_binary(WM_BIN),
         "osmund_wm_optz": measure_binary(WM_OPTZ_BIN),
@@ -284,27 +352,31 @@ def main():
         "live_hyprland": inspect_live_hyprland(),
     }
 
-    print("[2/7] Cold startup (10 runs each: --no-fb and 1080p AVX2 FB)...")
+    print("[2/8] Cold startup (10 runs each: --no-fb and lazy-FB 1080p AVX2)...")
     data["startup_nofb"] = bench_cold_startup(["--no-fb"], runs=10)
     data["startup_fb"] = bench_cold_startup([], runs=10)
 
-    print("[3/7] Pure-Blood BSP/Dwindle layout microbench (10,000 iters)...")
+    print("[3/8] Pure-Blood BSP/Dwindle layout microbench (10,000 iters)...")
     data["layout_microbench"] = json.loads(subprocess.run([str(WM_BIN), "--bench-layout", "10000"], capture_output=True, text=True, check=True).stdout)
 
-    print("[4/7] Pure-Blood AVX2 SIMD 1080p clear microbench (500 iters)...")
+    print("[4/8] Pure-Blood 4x-unrolled AVX2 SIMD clear & partial-damage blit microbenches...")
     data["simd_microbench"] = json.loads(subprocess.run([str(WM_BIN), "--bench-simd", "500"], capture_output=True, text=True, check=True).stdout)
+    data["damage_microbench"] = json.loads(subprocess.run([str(WM_BIN), "--bench-damage", "1000"], capture_output=True, text=True, check=True).stdout)
 
-    print("[5/7] 5 & 10 real Wayland SHM clients + Hyprland IPC + Bloodlang MCP E2E...")
+    print("[5/8] 5 & 10 real Wayland SHM clients + Hyprland parity IPC + Bloodlang MCP E2E...")
     ppm_path = str(ROOT / "build" / "verify-5clients-simd.ppm")
-    data["clients_fb_5_ipc_mcp"] = bench_clients(5, [], dump_ppm=ppm_path, test_ipc_mcp=True)
+    data["clients_fb_5_parity_mcp"] = bench_clients(5, [], dump_ppm=ppm_path, test_parity=True)
     data["clients_fb_10"] = bench_clients(10, [])
     data["clients_nofb_5"] = bench_clients(5, ["--no-fb"])
     data["clients_nofb_10"] = bench_clients(10, ["--no-fb"])
 
-    print("[6/7] Real /usr/bin/foot E2E + Jordan's live ~/.config/hypr/hyprland.conf loader...")
+    print("[6/8] 20-client rapid open/close churn stress test (FD & memory leak check)...")
+    data["churn_stress_20"] = bench_churn_stress(20)
+
+    print("[7/8] Real /usr/bin/foot E2E + live ~/.config/hypr/hyprland.conf loader...")
     data["real_foot_with_hypr_config"] = bench_real_foot()
 
-    print("[7/7] Saving build/benchmark-results.json...")
+    print("[8/8] Saving build/benchmark-results.json...")
     (ROOT / "build" / "benchmark-results.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(data, indent=2))
 
