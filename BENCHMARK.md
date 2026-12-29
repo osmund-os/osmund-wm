@@ -44,9 +44,37 @@ Every test executed live against `build/osmund-wm` in an isolated `XDG_RUNTIME_D
 
 ---
 
-## 3. Reproducing Locally
+## 3. Native Windows 11 Verification & Benchmarks (`osmund-wm-win.exe` + `osmund-wm-mcp.exe`)
+
+Measured natively on **Windows 11 (`10.0.26300`, AMD64, `DESKTOP-C3CGFUR`)** using [`bench/run_windows_benchmark.py`](bench/run_windows_benchmark.py) in non-destructive `--dry-run` mode:
+
+| Metric | `osmund-wm-win.exe` (Native Win32 / DWM, Bloodlang `v0.0.26`) | Notes |
+| --- | ---: | --- |
+| **Unsafe code (`std.Unsafe`)** | **0** | 100% pure safe Bloodlang (`wm_core` + `wm_win` + `wm_mcp`) |
+| **Third-party DLLs (`llvm-objdump -p`)** | **0** | Built-in Windows OS & CRT DLLs only (`user32`, `dwmapi`, `gdi32`, `shell32`, `ws2_32`) |
+| **Binary size** | **346.5 KB** (`--opt z`) / **478.5 KB** (`--opt 3`) | Includes PE `VERSIONINFO` |
+| **MCP server binary (`osmund-wm-mcp.exe`)** | **594.0 KB** (`--opt 3`) | 21 tools, 7 resources over TCP loopback |
+| **Cold startup (10 runs)** | **4.71 ms internal median** (min **4.42 ms**) / **35.3 ms wall** | Live Win32 monitor & window enumeration |
+| **Live Memory (`--dry-run`)** | **2.67 MB Private Bytes** (`2,732 KB`) / **6.44 MB Working Set** | 4 threads, 95 handles |
+| **BSP/Dwindle layout p50 (10,000 iters)** | **100 ns** (1w) / **200 ns** (5w) / **300 ns** (10w) / **600 ns** (20w) / **1,400 ns** (50w) | 0 heap allocations (`@budget`) |
+| **AVX2 1080p clear / damage line / half-tile p50** | **935.2 µs** / **5.40 µs** / **656.7 µs** | Native `x86_64-pc-windows-msvc` AVX2 |
+| **Real Win32 E2E (`--dry-run`)** | **PASS** (`DISPLAY-1` `1920×1080` `workArea [0,30,1920,997]`, 3 live windows, `batch_all_ok: true`, MCP 21 tools / 7 resources `rc: 0`) | 12/12 unit tests, 0 lint findings |
+
+---
+
+## 4. Reproducing Locally
 
 ```bash
+# Linux
 make check lint test build build-optz build-mcp
 python3 bench/run_benchmark.py
+
+# Windows (PowerShell)
+blood check wm_core wm_win wm_mcp
+blood lint wm_core wm_win wm_mcp
+blood test wm_core wm_win wm_mcp
+blood build osmund_wm_win.main --release --opt 3 -o build\osmund-wm-win.exe
+blood build osmund_wm_win.main --release --opt z -o build\osmund-wm-win-optz.exe
+blood build osmund_wm_mcp.main --release --opt 3 -o build\osmund-wm-mcp.exe
+python bench\run_windows_benchmark.py
 ```

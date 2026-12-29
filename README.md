@@ -1,12 +1,11 @@
-# `osmund-wm` — Full Hyprland Port in Pure Zero-Unsafe Bloodlang
+# `osmund-wm` — Full Cross-Platform Hyprland Port in Pure Zero-Unsafe Bloodlang (Linux & Windows)
 
-**`osmund-wm`** is a standalone, zero-`unsafe`, pure **[Bloodlang](https://blood-lang.org/)** (`v0.0.26`) Wayland compositor implementing Hyprland 0.53.x — complete with 39 Wayland protocols, BSP/Dwindle & Master-Stack layouts, tabbed window groups, cubic-bezier animations, AVX2 alpha/rounded compositing, headless/nested-Wayland/bare-metal-DRM+evdev backends, real `/usr/bin/hyprctl` & `.socket2.sock` compatibility, existing `~/.config/hypr/hyprland.conf` + Obuntu mod support, and a first-party Bloodlang MCP server (`osmund-wm-mcp`).
+**`osmund-wm`** is a standalone, zero-`unsafe`, pure **[Bloodlang](https://blood-lang.org/)** (`v0.0.26`) Hyprland 0.53.x tiling window manager running natively on **BOTH Linux AND Windows 10/11** from a single shared pure-Bloodlang core (`wm_core`):
 
-- **Zero `std.Unsafe`** across 100% of Bloodlang source code (CI-enforced).
-- **Zero third-party shared libraries** (`ldd` links **only `libc.so.6` and `ld-linux-x86-64.so.2`** — 2 libraries vs Hyprland's 135; no `libwayland`, `wlroots`, `aquamarine`, `libdrm`, `libinput`, `libxkbcommon`, or `pcre2`).
-- **686 KB (`--opt z`) / 1.04 MB (`--opt 3`)** binary size vs Hyprland's **9.97 MB** (**9.5×–14.9× smaller**).
-- **2.20 ms cold startup** (446 µs internal), **1.16 MB idle PSS** (252 KB private dirty), **58–1,275 ns zero-allocation layout recompute**, **5.16 µs AVX2 partial-damage blit**, and **0 FD leaks** on 20-client churn.
-- Verified live with real **`/usr/bin/hyprctl`**, **`/usr/bin/foot`**, **`/usr/bin/grim`**, **`/usr/bin/wl-copy` / `/usr/bin/wl-paste`**, **`/usr/bin/fuzzel`**, nested **`osmund-wm --backend wayland`**, and **`~/.config/hypr/hyprland.conf`**.
+- **Linux (`osmund-wm`)**: Full 39-protocol Wayland compositor (headless, nested Wayland, bare-metal DRM/KMS + evdev), zero third-party shared libraries (`libc.so.6` + `ld-linux` only), **698 KB (`--opt z`)**, **1.10 ms cold start**, **1.20 MB idle PSS**, **0.98 ms 5-client 1080p AVX2 frame**, **537 µs 13-file `hyprland.conf` load**, verified live with `/usr/bin/hyprctl`, `/usr/bin/foot`, `/usr/bin/grim`, `/usr/bin/wl-copy`/`wl-paste`, `/usr/bin/fuzzel`, and nested `osmund-wm`.
+- **Windows (`osmund-wm-win.exe`)**: Native Win32 + DWM tiling window manager (`user32`, `dwmapi`, `gdi32`, `shell32`, `ws2_32` only — zero third-party DLLs), **346.5 KB (`--opt z`) / 478.5 KB (`--opt 3`)**, **2.67 MB Private Bytes**, **4.71 ms internal startup**, **100–1,400 ns zero-alloc layout**, native Windows 11 DWM Admiralty Dark / Dover Chalk border colors & rounded corners, multi-monitor `rcWork`, global hotkeys, 16 workspaces, and loopback TCP Hyprland IPC.
+- **Cross-Platform MCP (`osmund-wm-mcp` / `osmund-wm-mcp.exe`)**: First-party Bloodlang `mcp` + `mcp.stdio` server (**21 tools, 7 resources**) supporting both Linux `AF_UNIX` sockets and Windows/Linux TCP loopback (`594 KB` on Windows, `706 KB` on Linux).
+- **Zero `std.Unsafe`** across 100% of Bloodlang source code (`wm_core`, `wm`, `wm_win`, `wm_mcp`), CI-enforced on both `ubuntu-latest` and `windows-latest`.
 
 ---
 

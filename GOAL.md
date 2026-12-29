@@ -40,4 +40,11 @@
 - [x] First-party Bloodlang `osmund-wm-mcp` server upgraded to **21 tools & 7 resources**.
 
 ### Milestone 7 — Full Real-App Test Suite, Optimization & Benchmarks
-- [x] 12/12 unit tests (`@budget(max_heap_allocs: 0)` proven), 0 lint findings, real `/usr/bin/hyprctl`, `/usr/bin/foot`, `/usr/bin/grim`, `/usr/bin/wl-copy`/`/usr/bin/wl-paste`, `/usr/bin/fuzzel`, nested `osmund-wm --backend wayland`, `osmund-wm-mcp`, live `~/.config/hypr/hyprland.conf` (13 configs / 226 binds / 21 block rules / 4 layerrules), and 20-client churn (`0` FD leaks) all passing!
+- [x] 13/13 Linux & 12/12 Windows unit tests (`@budget(max_heap_allocs: 0)` proven), 0 lint findings, real `/usr/bin/hyprctl`, `/usr/bin/foot`, `/usr/bin/grim`, `/usr/bin/wl-copy`/`/usr/bin/wl-paste`, `/usr/bin/fuzzel`, nested `osmund-wm --backend wayland`, `osmund-wm-mcp`, live `~/.config/hypr/hyprland.conf` (13 configs / 226 binds / 21 block rules / 4 layerrules), and 20-client churn (`0` FD leaks) all passing!
+
+### Milestone 8 — Cross-Platform Native Windows 10/11 Port (`v1.1`) — COMPLETE
+- [x] Extracted 100% pure zero-`unsafe` shared core (`wm_core`: `layout`, `regex`, `hypr_config`, `mods`, `theme`, `anim`, `input`, `render`).
+- [x] Built native Windows 10/11 Win32 + DWM + Winsock2 tiling compositor (`wm_win` → `osmund-wm-win.exe`, `346.5 KB` `--opt z` / `478.5 KB` `--opt 3`, zero third-party DLLs).
+- [x] Made first-party Bloodlang `osmund-wm-mcp` cross-platform (Linux `AF_UNIX` + Windows/Linux TCP loopback, `594 KB` on Windows).
+- [x] Verified natively on Windows 11 (`DESKTOP-C3CGFUR`): `blood check` / `blood lint` (0 findings) / `blood test` (12/12 passed), live `--dry-run` Win32 monitor + window discovery, TCP Hyprland `[[BATCH]]` IPC, 21-tool MCP over TCP, and microbenchmarks (`100–1,400 ns` layout, `5.40 µs` AVX2 damage blit, `2.67 MB` private memory).
+- [x] Dual-OS GitHub Actions CI matrix (`ubuntu-latest` + `windows-latest`).
