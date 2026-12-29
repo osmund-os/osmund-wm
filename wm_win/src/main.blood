@@ -484,7 +484,7 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
     if cmd == "animations" { return "[[],[]]" }
     if cmd == "mods" { return c.mods.list_json() }
     if cmd == "version" {
-        return "{\"name\":\"osmund-wm\",\"platform\":\"windows-win32\",\"version\":\"1.1.0\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"layout\":\"${c.config.layout_name}\",\"workspaces\":16,\"dwm_theming\":true,\"hotkeys_registered\":${c.hotkeys_registered}}"
+        return "{\"name\":\"osmund-wm\",\"platform\":\"windows-win32\",\"version\":\"1.2.0\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"layout\":\"${c.config.layout_name}\",\"workspaces\":16,\"dwm_theming\":true,\"hotkeys_registered\":${c.hotkeys_registered}}"
     }
     if cmd == "submap" {
         return if c.active_submap.is_empty() { "default" } else { c.active_submap.clone() }

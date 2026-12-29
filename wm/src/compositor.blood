@@ -1325,7 +1325,7 @@ priv fn Compositor.handle_single_ipc(
     }
 
     if cmd == "version" {
-        return "{\"name\":\"osmund-wm\",\"branch\":\"main\",\"version\":\"1.0.0\",\"tag\":\"v1.0.0\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"layout\":\"${c.config.layout_name}\",\"workspaces\":16,\"protocols\":39,\"damage_tracking\":true,\"simd\":\"avx2-u32x8\",\"backends\":[\"headless\",\"wayland\",\"drm\"]}"
+        return "{\"name\":\"osmund-wm\",\"branch\":\"main\",\"version\":\"1.2.0\",\"tag\":\"v1.2.0\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"layout\":\"${c.config.layout_name}\",\"workspaces\":16,\"protocols\":39,\"damage_tracking\":true,\"simd\":\"avx2-u32x8\",\"backends\":[\"headless\",\"wayland\",\"drm\"]}"
     }
 
     if cmd == "mods" { return c.mods.list_json() }

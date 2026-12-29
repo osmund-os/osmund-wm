@@ -81,5 +81,5 @@ jobs:
         run: |
           cd dist
           sha256sum osmund-wm-linux-x86_64.tar.gz osmund-wm-windows-x86_64.zip > SHA256SUMS.txt
-          gh release create "${GITHUB_REF_NAME}" --generate-notes --title "osmund-wm ${GITHUB_REF_NAME} (Linux & Windows)" * || \
-          gh release upload "${GITHUB_REF_NAME}" --clobber *
+          gh release create "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" --generate-notes --title "osmund-wm ${GITHUB_REF_NAME} (Linux & Windows)" * || \
+          gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" --clobber *
