@@ -45,6 +45,13 @@
 ### Milestone 8 — Cross-Platform Native Windows 10/11 Port (`v1.1`) — COMPLETE
 - [x] Extracted 100% pure zero-`unsafe` shared core (`wm_core`: `layout`, `regex`, `hypr_config`, `mods`, `theme`, `anim`, `input`, `render`).
 - [x] Built native Windows 10/11 Win32 + DWM + Winsock2 tiling compositor (`wm_win` → `osmund-wm-win.exe`, `346.5 KB` `--opt z` / `478.5 KB` `--opt 3`, zero third-party DLLs).
+- [x] 1-to-1 Hyprland dispatcher parity on Windows (`pin`, `fullscreen`, `pseudo`, `swapsplit`, `togglegroup`, `changegroupactive`, `moveoutofgroup`, `movetoworkspace`, `togglespecialworkspace`, `centerwindow`, `moveactive`, `resizeactive`, `submap`, `layoutmsg`) + Windows Super/Win-key (`MOD_WIN`) global hotkey registration (`RegisterHotKey`) + zero-CPU-waste event-driven `select()` wait (`0.00%` idle CPU).
 - [x] Made first-party Bloodlang `osmund-wm-mcp` cross-platform (Linux `AF_UNIX` + Windows/Linux TCP loopback, `594 KB` on Windows).
 - [x] Verified natively on Windows 11 (`DESKTOP-C3CGFUR`): `blood check` / `blood lint` (0 findings) / `blood test` (12/12 passed), live `--dry-run` Win32 monitor + window discovery, TCP Hyprland `[[BATCH]]` IPC, 21-tool MCP over TCP, and microbenchmarks (`100–1,400 ns` layout, `5.40 µs` AVX2 damage blit, `2.67 MB` private memory).
-- [x] Dual-OS GitHub Actions CI matrix (`ubuntu-latest` + `windows-latest`).
+
+### Milestone 9 — World-Class Dual-OS CI/CD, Per-Change Benchmark Commenting & Release Automation — COMPLETE
+- [x] Idle CPU %, Active CPU %, Idle/Loaded RAM, Startup Time, Layout Latency, Frame/SIMD Speed, and Binary Size measured automatically on **both Linux & Windows**.
+- [x] Automated `bench/ci_report.py` comparing every change against `bench/baseline.json`, posting live dual-OS benchmark tables to `$GITHUB_STEP_SUMMARY` AND sticky PR / commit comments on every push & pull request.
+- [x] Dual-OS CI matrix (`ubuntu-latest` + `windows-latest`) enforcing zero `std.Unsafe`, zero third-party shared libs/DLLs, `<2.0%` idle CPU gate, `0` FD leaks, `--release --guard` tests, and full real-app E2E.
+- [x] Automated cross-platform GitHub Release workflow (`.github/workflows/release.yml`) publishing SHA-256 checksummed Linux `.tar.gz` + Windows `.zip` binaries on `v*` tags.
+- [x] Full dual-OS benchmark comparison & 1-to-1 Hyprland compatibility matrix published prominently in `README.md`.

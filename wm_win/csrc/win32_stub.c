@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -122,6 +123,15 @@ void osw_win_ipc_reply_close(int64_t client_sock, const uint8_t *data, size_t le
 
 void osw_win_ipc_close(int64_t sock) {
     if (sock >= 0) close((int)sock);
+}
+
+void osw_win_wait_ipc(int64_t listen_sock, uint32_t timeout_ms) {
+    if (listen_sock < 0) { usleep(timeout_ms * 1000u); return; }
+    struct pollfd pfd;
+    pfd.fd = (int)listen_sock;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    poll(&pfd, 1, (int)timeout_ms);
 }
 
 #endif

@@ -1,0 +1,85 @@
+name: Release (Linux & Windows)
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang & Bloodlang v0.0.26
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+          mkdir -p "$HOME/.local/opt/blood-0.0.26"
+          cd "$HOME/.local/opt/blood-0.0.26"
+          curl -fsSL -O https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
+          curl -fsSL -O https://github.com/anomalyco/blood/releases/download/v0.0.26/SHA256SUMS.txt
+          grep blood-0.0.26-linux-x86_64.tar.gz SHA256SUMS.txt | sha256sum -c -
+          tar -xzf blood-0.0.26-linux-x86_64.tar.gz
+          chmod -R go-w "$HOME/.local/opt/blood-0.0.26"
+          echo "$HOME/.local/opt/blood-0.0.26" >> "$GITHUB_PATH"
+      - name: Build Linux Release Tarball
+        run: |
+          make build build-optz build-mcp
+          mkdir -p dist
+          tar -czf dist/osmund-wm-linux-x86_64.tar.gz -C build osmund-wm osmund-wm-optz osmund-wm-mcp
+          cp osmund-wm.desktop dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/*
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Bloodlang v0.0.26
+        shell: pwsh
+        run: |
+          $dir = "$env:LOCALAPPDATA\blood-0.0.26"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Set-Location $dir
+          curl.exe -fsSL -O https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip
+          curl.exe -fsSL -O https://github.com/anomalyco/blood/releases/download/v0.0.26/SHA256SUMS.txt
+          $expected = (Select-String -Path SHA256SUMS.txt -Pattern 'blood-0.0.26-windows-x86_64.zip').Line.Split()[0].ToLower()
+          $actual = (Get-FileHash blood-0.0.26-windows-x86_64.zip -Algorithm SHA256).Hash.ToLower()
+          if ($expected -ne $actual) { throw "SHA256 mismatch" }
+          Expand-Archive -Force blood-0.0.26-windows-x86_64.zip -DestinationPath $dir
+          $bloodExe = Get-ChildItem -Path $dir -Filter blood.exe -Recurse | Select-Object -First 1
+          Add-Content -Path $env:GITHUB_PATH -Value $bloodExe.DirectoryName
+          if (Test-Path "C:\Program Files\LLVM\bin") { Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\LLVM\bin" }
+      - name: Build Windows Release Zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build, dist | Out-Null
+          blood build osmund_wm_win.main --release --opt 3 -o build/osmund-wm-win.exe
+          blood build osmund_wm_win.main --release --opt z -o build/osmund-wm-win-optz.exe
+          blood build osmund_wm_mcp.main --release --opt 3 -o build/osmund-wm-mcp.exe
+          Compress-Archive -Force -Path build/osmund-wm-win.exe, build/osmund-wm-win-optz.exe, build/osmund-wm-mcp.exe -DestinationPath dist/osmund-wm-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/*
+
+  publish:
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS & Publish Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd dist
+          sha256sum osmund-wm-linux-x86_64.tar.gz osmund-wm-windows-x86_64.zip > SHA256SUMS.txt
+          gh release create "${GITHUB_REF_NAME}" --generate-notes --title "osmund-wm ${GITHUB_REF_NAME} (Linux & Windows)" * || \
+          gh release upload "${GITHUB_REF_NAME}" --clobber *

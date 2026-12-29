@@ -1,0 +1,23 @@
+{
+  "linux": {
+    "idle_cpu_pct": 0.0,
+    "active_cpu_pct": 13.0,
+    "idle_pss_mb": 1.20,
+    "loaded_10_pss_mb": 1.35,
+    "startup_wall_ms": 1.15,
+    "layout_5w_ns": 85,
+    "layout_50w_ns": 510,
+    "frame_5c_ms": 1.15,
+    "dmg_line_us": 2.35,
+    "optz_kb": 700.0
+  },
+  "windows": {
+    "idle_cpu_pct": 0.0,
+    "priv_mb": 2.75,
+    "startup_internal_ms": 4.80,
+    "layout_5w_ns": 200,
+    "layout_50w_ns": 1400,
+    "dmg_line_us": 5.50,
+    "optz_kb": 360.0
+  }
+}

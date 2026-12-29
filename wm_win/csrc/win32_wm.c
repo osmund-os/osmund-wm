@@ -380,4 +380,19 @@ void osw_win_ipc_close(int64_t sock) {
     if (sock >= 0) closesocket((SOCKET)sock);
 }
 
+/* Blocks cleanly up to `timeout_ms` waiting for IPC readability (near-0.0% idle CPU, instant IPC wake!). */
+void osw_win_wait_ipc(int64_t listen_sock, uint32_t timeout_ms) {
+    if (listen_sock < 0) {
+        Sleep(timeout_ms);
+        return;
+    }
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET((SOCKET)listen_sock, &rfds);
+    struct timeval tv;
+    tv.tv_sec = (long)(timeout_ms / 1000u);
+    tv.tv_usec = (long)((timeout_ms % 1000u) * 1000u);
+    select(0, &rfds, NULL, NULL, &tv);
+}
+
 #endif /* _WIN32 */

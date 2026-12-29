@@ -37,6 +37,52 @@ def tcp_ipc(port: int, cmd: str) -> str:
     return b"".join(chunks).decode("utf-8", "replace")
 
 
+def read_win_cpu_sec(pid: int) -> float:
+    if not IS_WIN:
+        try:
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
+                txt = f.read()
+            parts = txt[txt.rfind(")") + 2:].split()
+            return (int(parts[11]) + int(parts[12])) / float(os.sysconf(os.sysconf_names["SC_CLK_TCK"]))
+        except Exception:
+            return 0.0
+    ps = f"(Get-Process -Id {pid} -ErrorAction SilentlyContinue).TotalProcessorTime.TotalSeconds"
+    r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=5)
+    try:
+        return float(r.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+def bench_idle_cpu(window_s: float = 1.0) -> dict:
+    p = subprocess.Popen([str(WM_BIN), "--dry-run"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        ready = p.stdout.readline().strip()
+        m_port = re.search(r"ipc=tcp://127\.0\.0\.1:(\d+)", ready)
+        port = int(m_port.group(1)) if m_port else 0
+        time.sleep(0.15)
+        c0 = read_win_cpu_sec(p.pid)
+        t0 = time.perf_counter()
+        time.sleep(window_s)
+        c1 = read_win_cpu_sec(p.pid)
+        dt = time.perf_counter() - t0
+        if port:
+            try:
+                tcp_ipc(port, "dispatch exit")
+            except Exception:
+                pass
+        p.wait(timeout=4)
+    finally:
+        if p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                p.kill()
+    pct = max(0.0, ((c1 - c0) / max(dt, 1e-6)) * 100.0)
+    return {"window_s": round(dt, 3), "cpu_ms": round((c1 - c0) * 1000.0, 2), "idle_cpu_pct": round(pct, 3)}
+
+
 def read_win_mem_kb(pid: int) -> dict:
     if not IS_WIN:
         return {}
@@ -152,6 +198,7 @@ def main():
             "mcp_kb": round(MCP_BIN.stat().st_size / 1024.0, 1) if MCP_BIN.exists() else None,
         },
         "startup": bench_cold_startup(10),
+        "idle_cpu": bench_idle_cpu(1.0),
         "layout_microbench": json.loads(subprocess.run([str(WM_BIN), "--bench-layout", "10000"], capture_output=True, text=True, check=True).stdout),
         "simd_microbench": json.loads(subprocess.run([str(WM_BIN), "--bench-simd", "500"], capture_output=True, text=True, check=True).stdout),
         "damage_microbench": json.loads(subprocess.run([str(WM_BIN), "--bench-damage", "1000"], capture_output=True, text=True, check=True).stdout),

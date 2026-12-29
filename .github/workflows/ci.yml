@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
 jobs:
   linux:
     name: Linux (Wayland / DRM / MCP)
@@ -40,16 +45,17 @@ jobs:
             exit 1
           fi
 
-      - name: Check, lint, test, and build all Linux binaries
+      - name: Check, lint, test (--release & --guard), and build all Linux binaries
         run: |
           blood --version
           make check lint test build build-optz build-mcp client
+          blood test --release --guard
           blood build osmund_wm_win.main --release --opt 3 -o build/osmund-wm-win-stub
           ls -lh build/osmund-wm build/osmund-wm-optz build/osmund-wm-mcp
           ldd build/osmund-wm
           ldd build/osmund-wm-mcp
 
-      - name: Verify headless Wayland server, Hyprland IPC, grim, wl-copy/paste, nested WM, and MCP E2E
+      - name: Benchmark Linux (Idle/Active CPU, RAM, Startup, Layout, AVX2) & Real-App E2E
         run: |
           ./build/osmund-wm --bench-layout 1000
           ./build/osmund-wm --bench-simd 50
@@ -61,6 +67,7 @@ jobs:
           d = json.load(open("build/benchmark-results.json"))
           assert d["osmund_wm_opt3"]["shared_lib_count"] == 2, d["osmund_wm_opt3"]
           assert d["osmund_wm_mcp"]["shared_lib_count"] == 2, d["osmund_wm_mcp"]
+          assert d["idle_cpu"]["idle_cpu_pct"] < 2.0, d["idle_cpu"]
           assert d["churn_stress_20"]["fd_leak"] is False, d["churn_stress_20"]
           assert d["clients_fb_5_parity_mcp"]["ipc_verified"]["batch_all_ok"] is True
           assert d["clients_fb_5_parity_mcp"]["mcp_verified"]["rc"] == 0
@@ -70,8 +77,14 @@ jobs:
           w = json.load(open("build/windows-benchmark-results.json"))
           assert w["live_dry_run_and_mcp"]["batch_all_ok"] is True
           assert w["live_dry_run_and_mcp"]["mcp"]["monitors_ok"] is True
-          print("ALL LINUX CI E2E ASSERTIONS PASSED:", list(eco.keys()))
+          print("ALL LINUX CI E2E & PERF GATES PASSED:", list(eco.keys()))
           '
+
+      - name: Upload Linux benchmark JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-linux
+          path: build/benchmark-results.json
 
   windows:
     name: Windows (Win32 / DWM / MCP)
@@ -112,8 +125,60 @@ jobs:
           blood build osmund_wm_mcp.main --release --opt 3 -o build/osmund-wm-mcp.exe
           Get-Item build/osmund-wm-win.exe, build/osmund-wm-win-optz.exe, build/osmund-wm-mcp.exe | Select-Object Name, Length
 
-      - name: Run Windows E2E dry-run, TCP IPC, MCP, and microbenchmarks
+      - name: Benchmark Windows (Idle CPU, RAM, Startup, Layout, AVX2) & Win32/MCP E2E
         shell: pwsh
         run: |
           python bench/run_windows_benchmark.py
-          python -c "import json; d = json.load(open('build/windows-benchmark-results.json')); assert d['live_dry_run_and_mcp']['batch_all_ok']; assert d['live_dry_run_and_mcp']['monitors_count'] >= 1; m = d['live_dry_run_and_mcp']['mcp']; assert m['rc'] == 0 and m['tool_count'] == 21 and m['monitors_ok'] and m['batch_ok']; print('ALL WINDOWS CI ASSERTIONS PASSED')"
+          python -c "import json; d = json.load(open('build/windows-benchmark-results.json')); assert d['idle_cpu']['idle_cpu_pct'] < 2.0, d['idle_cpu']; assert d['live_dry_run_and_mcp']['batch_all_ok']; assert d['live_dry_run_and_mcp']['monitors_count'] >= 1; m = d['live_dry_run_and_mcp']['mcp']; assert m['rc'] == 0 and m['tool_count'] == 21 and m['monitors_ok'] and m['batch_ok']; print('ALL WINDOWS CI E2E & PERF GATES PASSED')"
+
+      - name: Upload Windows benchmark JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-windows
+          path: build/windows-benchmark-results.json
+
+  benchmark-comment:
+    name: Benchmark Summary & PR/Commit Comment
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bench-linux
+          path: artifacts/linux
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bench-windows
+          path: artifacts/windows
+
+      - name: Generate Dual-OS Performance Report & Step Summary
+        run: |
+          python3 bench/ci_report.py \
+            --linux artifacts/linux/benchmark-results.json \
+            --windows artifacts/windows/windows-benchmark-results.json \
+            --baseline bench/baseline.json \
+            --sha "${GITHUB_SHA}" \
+            --out benchmark-comment.md
+          cat benchmark-comment.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment Benchmarks on PR or Main Commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
+            EXISTING=$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --jq '.[] | select(.body | contains("<!-- osmund-wm-benchmark-comment -->")) | .id' | head -n1 || true)
+            if [ -n "$EXISTING" ]; then
+              gh api -X PATCH "repos/${REPO}/issues/comments/${EXISTING}" -F body=@benchmark-comment.md > /dev/null
+            else
+              gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" -F body=@benchmark-comment.md > /dev/null
+            fi
+          elif [ "$EVENT_NAME" = "push" ]; then
+            gh api -X POST "repos/${REPO}/commits/${SHA}/comments" -F body=@benchmark-comment.md > /dev/null
+          fi

@@ -34,6 +34,48 @@ MCP_BIN = ROOT / "build" / "osmund-wm-mcp"
 CLIENT_BIN = ROOT / "build" / "wl-bench-client"
 
 
+def read_proc_cpu_sec(pid: int) -> float:
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
+            txt = f.read()
+        # Fields after closing ')' of comm: state(0) ... utime(11) stime(12)
+        rparen = txt.rfind(")")
+        parts = txt[rparen + 2:].split()
+        ticks = int(parts[11]) + int(parts[12])
+        hz = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
+        return ticks / float(hz)
+    except (FileNotFoundError, IndexError, ValueError):
+        return 0.0
+
+
+def bench_idle_cpu(window_s: float = 1.0) -> dict:
+    with tempfile.TemporaryDirectory(prefix="owm-idle-") as rdir:
+        os.chmod(rdir, 0o700)
+        env = os.environ.copy()
+        env["XDG_RUNTIME_DIR"] = rdir
+        env.pop("WAYLAND_DISPLAY", None)
+        proc = subprocess.Popen([str(WM_BIN)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            proc.stdout.readline()
+            time.sleep(0.1)
+            c0 = read_proc_cpu_sec(proc.pid)
+            t0 = time.perf_counter()
+            time.sleep(window_s)
+            c1 = read_proc_cpu_sec(proc.pid)
+            dt = time.perf_counter() - t0
+            mem = read_proc_mem(proc.pid)
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=3)
+        pct = max(0.0, ((c1 - c0) / max(dt, 1e-6)) * 100.0)
+        return {
+            "window_s": round(dt, 3),
+            "cpu_ms": round((c1 - c0) * 1000.0, 2),
+            "idle_cpu_pct": round(pct, 3),
+            "idle_mem": mem,
+        }
+
+
 def read_proc_mem(pid: int) -> dict:
     out = {}
     try:
@@ -157,6 +199,8 @@ def bench_clients(num_clients: int, extra_args: list[str], dump_ppm: str | None 
             ipc_sock = re.search(r"ipc=(\S*)", ready).group(1)
             time.sleep(0.06)
             mem_idle = read_proc_mem(comp.pid)
+            cpu_t0 = read_proc_cpu_sec(comp.pid)
+            wall_t0 = time.perf_counter()
 
             cenv = env.copy()
             cenv["WAYLAND_DISPLAY"] = sock
@@ -172,6 +216,7 @@ def bench_clients(num_clients: int, extra_args: list[str], dump_ppm: str | None 
 
             time.sleep(0.30)
             mem_loaded = read_proc_mem(comp.pid)
+            active_cpu_pct = round(max(0.0, ((read_proc_cpu_sec(comp.pid) - cpu_t0) / max(time.perf_counter() - wall_t0, 1e-6)) * 100.0), 2)
 
             if test_parity and ipc_sock:
                 clients_j = json.loads(ipc_send(ipc_sock, "j/clients"))
@@ -244,6 +289,7 @@ def bench_clients(num_clients: int, extra_args: list[str], dump_ppm: str | None 
             "num_clients": num_clients,
             "idle_mem": mem_idle,
             "loaded_mem": mem_loaded,
+            "active_cpu_pct": active_cpu_pct,
             "mapped_clients": len([g for g in geoms if g.startswith("CLIENT_MAPPED")]),
             "sample_geoms": geoms[:5],
             "telemetry": stats,
@@ -494,7 +540,8 @@ def main():
         "live_hyprland": inspect_live_hyprland(),
     }
 
-    print("[2/9] Cold startup (10 runs each: --no-fb and lazy-FB 1080p AVX2)...")
+    print("[2/10] Idle CPU (1.0s VFR sleep) & Cold startup (10 runs each)...")
+    data["idle_cpu"] = bench_idle_cpu(1.0)
     data["startup_nofb"] = bench_cold_startup(["--no-fb"], runs=10)
     data["startup_fb"] = bench_cold_startup([], runs=10)
 

@@ -14,6 +14,7 @@ Measured on **Ubuntu 26.04 LTS (x86_64 AVX2)** against live system **Hyprland 0.
 | **Shared libraries (`ldd`)** | **135** libs | **2** (`libc.so.6` + `ld-linux-x86-64.so.2`) | **67× fewer deps** |
 | **Cold startup (1080p lazy-FB, 10 runs)** | ~400–1,200+ ms | **1.103 ms wall median** (min **1.002 ms**) / **261.0 µs internal** (min **170 µs**) | **~360×–1,100× faster** |
 | **Cold startup w/ live 13-file `hyprland.conf`** | ~400–1,200+ ms | **537 µs internal** (13 configs, 226 binds, 21 block rules, 4 layerrules) | **~740×+ faster (half-ms!)** |
+| **Idle CPU / Active CPU (5-client burst)** | — | **0.00% idle** (1s VFR sleep) / **12.92% active** | True zero-wakeup idle |
 | **Idle PSS / Private Dirty** | **139.84 MB PSS / 94.26 MB Dirty** (live session) | **1.196 MB PSS / 254 KB Private Dirty** | **~117× less PSS / ~380× less dirty** |
 | **10 Wayland clients (`--no-fb`)** | — | **1.337 MB PSS / 391 KB Private Dirty** | **~13 KB/client** |
 | **5 / 10 Wayland SHM clients (1080p animated FB)** | — | **0.984 ms / 1.145 ms avg frame** (down from 2.80 ms / 3.04 ms) | **2.65×–2.85× faster (>1,000 FPS)** |
@@ -55,6 +56,7 @@ Measured natively on **Windows 11 (`10.0.26300`, AMD64, `DESKTOP-C3CGFUR`)** usi
 | **Binary size** | **346.5 KB** (`--opt z`) / **478.5 KB** (`--opt 3`) | Includes PE `VERSIONINFO` |
 | **MCP server binary (`osmund-wm-mcp.exe`)** | **594.0 KB** (`--opt 3`) | 21 tools, 7 resources over TCP loopback |
 | **Cold startup (10 runs)** | **4.71 ms internal median** (min **4.42 ms**) / **35.3 ms wall** | Live Win32 monitor & window enumeration |
+| **Idle CPU (1s event wait)** | **0.00%** | Event-driven `select()` wait |
 | **Live Memory (`--dry-run`)** | **2.67 MB Private Bytes** (`2,732 KB`) / **6.44 MB Working Set** | 4 threads, 95 handles |
 | **BSP/Dwindle layout p50 (10,000 iters)** | **100 ns** (1w) / **200 ns** (5w) / **300 ns** (10w) / **600 ns** (20w) / **1,400 ns** (50w) | 0 heap allocations (`@budget`) |
 | **AVX2 1080p clear / damage line / half-tile p50** | **935.2 µs** / **5.40 µs** / **656.7 µs** | Native `x86_64-pc-windows-msvc` AVX2 |
