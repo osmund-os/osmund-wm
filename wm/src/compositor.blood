@@ -925,6 +925,7 @@ priv fn Compositor.blit_one_surface(
     dmg_h: i32,
     partial: bool,
     opa: u8,
+    over_solid_bg: bool,
 ) {
     let .Some(bi) = srv.surface_blit_info(win_id) else { return }
     if bi.is_single_pixel {
@@ -941,8 +942,16 @@ priv fn Compositor.blit_one_surface(
             client_rect.x, client_rect.y, client_rect.w, client_rect.h,
             dmg_x, dmg_y, dmg_w, dmg_h, partial,
         )
+    } else if bi.format == 1u32 && over_solid_bg {
+        // Zero-dst-read 4x-unrolled AVX2 fade over solid background (cuts DRAM traffic in half!)
+        osmund_wm_core.render.blit_const_alpha_over_bg_readmap_rect(
+            src_view, bi.offset, bi.width, bi.height, bi.stride,
+            mut c.fb, c.width, c.height,
+            client_rect.x, client_rect.y, client_rect.w, client_rect.h,
+            opa, c.config.palette.bg,
+        )
     } else if bi.format == 1u32 {
-        // XRGB8888 global-opacity fade -> 2x-unrolled AVX2 constant-alpha packed-channel blend!
+        // XRGB8888 global-opacity fade over wallpaper/windows -> 2x-unrolled AVX2 constant-alpha blend!
         osmund_wm_core.render.blit_const_alpha_readmap_rect(
             src_view, bi.offset, bi.width, bi.height, bi.stride,
             mut c.fb, c.width, c.height,
@@ -967,13 +976,16 @@ priv fn Compositor.blit_one_surface(
     }
 }
 
-priv fn Compositor.draw_layer_band(mut c: Compositor, srv: osmund_wm.wl_server.WlServer, band: u32) {
+priv fn Compositor.draw_layer_band(mut c: Compositor, srv: osmund_wm.wl_server.WlServer, band: u32) -> bool {
+    let drew = false
     for i in 0..c.layers.len() {
         if c.layers[i].layer == band {
             let lr = c.layers[i].rect
-            c.blit_one_surface(srv, c.layers[i].win_id, lr, 0i32, 0i32, lr.w, lr.h, false, 255u8)
+            c.blit_one_surface(srv, c.layers[i].win_id, lr, 0i32, 0i32, lr.w, lr.h, false, 255u8, false)
+            drew = true
         }
     }
+    drew
 }
 
 /// Advances animations (returning `true` if another animation frame is active).
@@ -1013,10 +1025,10 @@ pub fn Compositor.composite_and_present(
             osmund_wm_core.render.simd_fill_u32(mut c.fb, pal.bg)
 
             // 1. Background & Bottom Layer-Shell surfaces (wallpaper, desktop widgets)
-            c.draw_layer_band(srv, 0u32)
-            c.draw_layer_band(srv, 1u32)
+            let has_bg_layer = c.draw_layer_band(srv, 0u32) || c.draw_layer_band(srv, 1u32)
 
             // 2. Tiled Windows (with rounded borders, groupbars, and bezier animation interpolation)
+            let tiled_over_bg = !has_bg_layer
             for i in 0..c.tiled.len() {
                 let r = c.tiled[i]
                 let (frame, opa) = c.anim.current_rect(r.win_id, r.frame)
@@ -1045,7 +1057,7 @@ pub fn Compositor.composite_and_present(
                     w: std.num.max(frame.w - b * 2i32, 1i32)
                     h: std.num.max(frame.h - b * 2i32, 1i32)
                 }
-                c.blit_one_surface(srv, r.win_id, cr, 0i32, 0i32, cr.w, cr.h, false, opa)
+                c.blit_one_surface(srv, r.win_id, cr, 0i32, 0i32, cr.w, cr.h, false, opa, tiled_over_bg)
             }
 
             // 3. Floating & Pinned Windows
@@ -1060,13 +1072,13 @@ pub fn Compositor.composite_and_present(
                         w: std.num.max(w.float_rect.w - b * 2i32, 1i32)
                         h: std.num.max(w.float_rect.h - b * 2i32, 1i32)
                     }
-                    c.blit_one_surface(srv, w.win_id, cr, 0i32, 0i32, cr.w, cr.h, false, w.opacity)
+                    c.blit_one_surface(srv, w.win_id, cr, 0i32, 0i32, cr.w, cr.h, false, w.opacity, false)
                 }
             }
 
             // 4. Top & Overlay Layer-Shell surfaces (Quickshell bar, dock, mako notifications, fuzzel)
-            c.draw_layer_band(srv, 2u32)
-            c.draw_layer_band(srv, 3u32)
+            let _ = c.draw_layer_band(srv, 2u32)
+            let _ = c.draw_layer_band(srv, 3u32)
 
             // 5. Software Cursor Sprite (for nested Wayland & bare-metal DRM/KMS)
             if c.draw_cursor_enabled {
@@ -1086,7 +1098,7 @@ pub fn Compositor.composite_and_present(
                             w: std.num.max(frame.w - b * 2i32, 1i32)
                             h: std.num.max(frame.h - b * 2i32, 1i32)
                         }
-                        c.blit_one_surface(srv, d.win_id, cr, d.dmg_x, d.dmg_y, d.dmg_w, d.dmg_h, !d.full_surface, 255u8)
+                        c.blit_one_surface(srv, d.win_id, cr, d.dmg_x, d.dmg_y, d.dmg_w, d.dmg_h, !d.full_surface, 255u8, false)
                         break
                     }
                 }

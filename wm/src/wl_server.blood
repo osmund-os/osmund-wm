@@ -1951,7 +1951,8 @@ pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool nee
         repeat_delay: s.repeat_delay
     }
 
-    let msg_buf: [u8; 4096] = [0u8; 4096]
+    let small_buf: [u8; 256] = [0u8; 256]
+    let big_buf: Vec<u8> = Vec.new()
     loop () {
         let pos = s.clients[c_idx].in_pos
         let view = s.clients[c_idx].in_buf.view_of()
@@ -1960,11 +1961,15 @@ pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool nee
         let mlen = hdr.size.to_u64()
         if pos + mlen > view.len() { break }
         let plen = mlen - 8u64
-        let p_slice: [u8] = if plen <= 4096u64 {
-            let _ = std.slice.copy_bytes(mut msg_buf[0u64..plen], view[pos + 8u64..pos + mlen])
-            msg_buf[0u64..plen]
+        let p_slice: [u8] = if plen <= 256u64 {
+            let _ = std.slice.copy_bytes(mut small_buf[0u64..plen], view[pos + 8u64..pos + mlen])
+            small_buf[0u64..plen]
+        } else if plen <= 4096u64 {
+            if big_buf.len() < plen { big_buf = Vec.filled(plen, 0u8) }
+            let _ = std.slice.copy_bytes(mut big_buf[0u64..plen], view[pos + 8u64..pos + mlen])
+            big_buf[0u64..plen]
         } else {
-            msg_buf[0u64..0u64]
+            small_buf[0u64..0u64]
         }
         s.clients[c_idx].in_pos = pos + mlen
         let new_win: u32 = 0u32

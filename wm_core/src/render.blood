@@ -186,6 +186,73 @@ pub fn blend_src_over(dst: u32, src: u32, opa: u32) -> u32 {
     0xFF00_0000u32 | (or << 16u32) | (og << 8u32) | ob
 }
 
+/// 4x-unrolled AVX2 constant-opacity XRGB8888 over solid background color (32 pixels/iter).
+/// Zero destination DRAM reads: `bg_rb_plus_half` and `bg_g_plus_half` are pre-multiplied once per surface.
+@inline @overflow(wrap)
+priv fn blit_row_const_alpha_over_bg_avx2(
+    src_row: [u8],
+    mut dst_row: [u32],
+    opa_v: simd<u32, 8>,
+    bg_rb_plus_half: simd<u32, 8>,
+    bg_g_plus_half: simd<u32, 8>,
+    opa: u32,
+    bg: u32,
+) {
+    let cw_u = dst_row.len()
+    if src_row.len() < cw_u * 4u64 { return }
+    let mask_rb = std.simd.u32x8.splat(0x00FF_00FFu32)
+    let mask_b = std.simd.u32x8.splat(0x0000_00FFu32)
+    let mask_g = std.simd.u32x8.splat(0x0000_FF00u32)
+    let sh8 = std.simd.u32x8.splat(8u32)
+    let opaque_a = std.simd.u32x8.splat(0xFF00_0000u32)
+
+    let unroll_w = cw_u & 0xFFFF_FFFF_FFFF_FFE0u64
+    let col: u64 = 0u64
+    while col < unroll_w {
+        let off = col * 4u64
+        let s0 = std.simd.u32x8.load(src_row, off)
+        let s1 = std.simd.u32x8.load(src_row, off + 32u64)
+        let s2 = std.simd.u32x8.load(src_row, off + 64u64)
+        let s3 = std.simd.u32x8.load(src_row, off + 96u64)
+
+        let rb0 = (s0 & mask_rb) * opa_v + bg_rb_plus_half
+        let g0 = ((s0 >> sh8) & mask_b) * opa_v + bg_g_plus_half
+        let o0 = opaque_a | (((rb0 + ((rb0 >> sh8) & mask_rb)) >> sh8) & mask_rb) | ((g0 + (g0 >> sh8)) & mask_g)
+
+        let rb1 = (s1 & mask_rb) * opa_v + bg_rb_plus_half
+        let g1 = ((s1 >> sh8) & mask_b) * opa_v + bg_g_plus_half
+        let o1 = opaque_a | (((rb1 + ((rb1 >> sh8) & mask_rb)) >> sh8) & mask_rb) | ((g1 + (g1 >> sh8)) & mask_g)
+
+        let rb2 = (s2 & mask_rb) * opa_v + bg_rb_plus_half
+        let g2 = ((s2 >> sh8) & mask_b) * opa_v + bg_g_plus_half
+        let o2 = opaque_a | (((rb2 + ((rb2 >> sh8) & mask_rb)) >> sh8) & mask_rb) | ((g2 + (g2 >> sh8)) & mask_g)
+
+        let rb3 = (s3 & mask_rb) * opa_v + bg_rb_plus_half
+        let g3 = ((s3 >> sh8) & mask_b) * opa_v + bg_g_plus_half
+        let o3 = opaque_a | (((rb3 + ((rb3 >> sh8) & mask_rb)) >> sh8) & mask_rb) | ((g3 + (g3 >> sh8)) & mask_g)
+
+        std.simd.u32x8.store_slice(o0, mut dst_row, col)
+        std.simd.u32x8.store_slice(o1, mut dst_row, col + 8u64)
+        std.simd.u32x8.store_slice(o2, mut dst_row, col + 16u64)
+        std.simd.u32x8.store_slice(o3, mut dst_row, col + 24u64)
+        col += 32u64
+    }
+    let simd_w = cw_u & 0xFFFF_FFFF_FFFF_FFF8u64
+    while col < simd_w {
+        let s0 = std.simd.u32x8.load(src_row, col * 4u64)
+        let rb0 = (s0 & mask_rb) * opa_v + bg_rb_plus_half
+        let g0 = ((s0 >> sh8) & mask_b) * opa_v + bg_g_plus_half
+        let o0 = opaque_a | (((rb0 + ((rb0 >> sh8) & mask_rb)) >> sh8) & mask_rb) | ((g0 + (g0 >> sh8)) & mask_g)
+        std.simd.u32x8.store_slice(o0, mut dst_row, col)
+        col += 8u64
+    }
+    while col < cw_u {
+        let spx = std.bytes.load_u32_le(src_row, col * 4u64) | 0xFF00_0000u32
+        dst_row[col] = blend_src_over(bg, spx, opa)
+        col += 1u64
+    }
+}
+
 /// 2x-unrolled AVX2 constant-opacity XRGB8888 row blender (16 pixels/iter, zero scalar fallback).
 @inline @overflow(wrap)
 priv fn blit_row_const_alpha_avx2(src_row: [u8], mut dst_row: [u32], opa: u32) {
@@ -227,8 +294,7 @@ priv fn blit_row_const_alpha_avx2(src_row: [u8], mut dst_row: [u32], opa: u32) {
 }
 
 /// Full-AVX2 ARGB8888 SrcOver row blender:
-/// - Skips all-transparent 8-pixel chunks with zero destination reads or writes
-/// - Copies all-opaque 8-pixel chunks with a single `vmovdqu` store when `opa == 255`
+/// - 2x-unrolled 16-pixel fast paths for all-opaque (`opa == 255`) and all-transparent chunks
 /// - Vectorizes mixed-alpha and global-fade pixels 8-wide in AVX2 (`blend_src_over_vec8`)
 @inline @overflow(wrap)
 priv fn blit_row_alpha(src_row: [u8], mut dst_row: [u32], opa: u32) {
@@ -236,8 +302,38 @@ priv fn blit_row_alpha(src_row: [u8], mut dst_row: [u32], opa: u32) {
     if src_row.len() < cw_u * 4u64 { return }
     let mask_a = std.simd.u32x8.splat(0xFF00_0000u32)
     let zero_v = std.simd.u32x8.splat(0u32)
-    let simd_w = cw_u & 0xFFFF_FFFF_FFFF_FFF8u64
     let col: u64 = 0u64
+    let unroll_w = cw_u & 0xFFFF_FFFF_FFFF_FFF0u64
+    if opa == 255u32 {
+        while col < unroll_w {
+            let off = col * 4u64
+            let s0 = std.simd.u32x8.load(src_row, off)
+            let s1 = std.simd.u32x8.load(src_row, off + 32u64)
+            let a0 = s0 & mask_a
+            let a1 = s1 & mask_a
+            if (a0 == mask_a).all() && (a1 == mask_a).all() {
+                std.simd.u32x8.store_slice(s0, mut dst_row, col)
+                std.simd.u32x8.store_slice(s1, mut dst_row, col + 8u64)
+            } else if (a0 == zero_v).all() && (a1 == zero_v).all() {
+                // Skip 16 transparent pixels with zero destination memory traffic
+            } else {
+                if (a0 == mask_a).all() {
+                    std.simd.u32x8.store_slice(s0, mut dst_row, col)
+                } else if !(a0 == zero_v).all() {
+                    let d0 = std.simd.u32x8.load_slice(dst_row, col)
+                    std.simd.u32x8.store_slice(blend_src_over_vec8(d0, s0, 255u32), mut dst_row, col)
+                }
+                if (a1 == mask_a).all() {
+                    std.simd.u32x8.store_slice(s1, mut dst_row, col + 8u64)
+                } else if !(a1 == zero_v).all() {
+                    let d1 = std.simd.u32x8.load_slice(dst_row, col + 8u64)
+                    std.simd.u32x8.store_slice(blend_src_over_vec8(d1, s1, 255u32), mut dst_row, col + 8u64)
+                }
+            }
+            col += 16u64
+        }
+    }
+    let simd_w = cw_u & 0xFFFF_FFFF_FFFF_FFF8u64
     while col < simd_w {
         let s = std.simd.u32x8.load(src_row, col * 4u64)
         let a_and = s & mask_a
@@ -315,6 +411,57 @@ pub fn simd_blit_readmap_rect(
         let drow = (eff_out_y.to_u64() + row) * fb_w_u + out_x_u
         if drow + cw_u > fb.len() { break }
         blit_row_avx2(src_bytes[srow..srow + cw_bytes], mut fb[drow..drow + cw_u])
+    }
+}
+
+/// Zero-dst-read 4x-unrolled AVX2 constant-opacity blit over solid background `bg`.
+/// Cuts DRAM traffic in half for fading tiled windows when no wallpaper layer sits underneath.
+@overflow(wrap)
+pub fn blit_const_alpha_over_bg_readmap_rect(
+    src_bytes: [u8],
+    src_off: u64,
+    src_w: i32,
+    src_h: i32,
+    src_stride: u64,
+    mut fb: [u32],
+    fb_w: i32,
+    fb_h: i32,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    opa: u8,
+    bg: u32,
+) {
+    let max_w = std.num.min(src_w, dst_w)
+    let max_h = std.num.min(src_h, dst_h)
+    if max_w <= 0i32 || max_h <= 0i32 || opa == 0u8 { return }
+
+    let clip_left = if dst_x < 0i32 { -dst_x } else { 0i32 }
+    let clip_top = if dst_y < 0i32 { -dst_y } else { 0i32 }
+    let eff_x = dst_x + clip_left
+    let eff_y = dst_y + clip_top
+    let cw = std.num.min(max_w - clip_left, fb_w - eff_x)
+    let ch = std.num.min(max_h - clip_top, fb_h - eff_y)
+    if cw <= 0i32 || ch <= 0i32 { return }
+
+    let cw_u = cw.to_u64()
+    let cw_bytes = cw_u * 4u64
+    let sx0_bytes = clip_left.to_u64() * 4u64
+    let fb_w_u = fb_w.to_u64()
+    let out_x_u = eff_x.to_u64()
+    let opa_u = opa.to_u32()
+    let inv_u = 255u32 - opa_u
+    let opa_v = std.simd.u32x8.splat(opa_u)
+    let bg_rb = std.simd.u32x8.splat((bg & 0x00FF_00FFu32) * inv_u + 0x0080_0080u32)
+    let bg_g = std.simd.u32x8.splat(((bg >> 8u32) & 0xFFu32) * inv_u + 128u32)
+
+    for row in 0..ch.to_u64() {
+        let srow = src_off + (clip_top.to_u64() + row) * src_stride + sx0_bytes
+        if srow + cw_bytes > src_bytes.len() { break }
+        let drow = (eff_y.to_u64() + row) * fb_w_u + out_x_u
+        if drow + cw_u > fb.len() { break }
+        blit_row_const_alpha_over_bg_avx2(src_bytes[srow..srow + cw_bytes], mut fb[drow..drow + cw_u], opa_v, bg_rb, bg_g, opa_u, bg)
     }
 }
 

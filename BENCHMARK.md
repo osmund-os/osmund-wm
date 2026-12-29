@@ -9,19 +9,20 @@ Measured on **Ubuntu 26.04 LTS (x86_64 AVX2)** against live system **Hyprland 0.
 | Metric | Live Hyprland 0.53.3 (C++ / Aquamarine) | `osmund-wm` v1.0 (Bloodlang `v0.0.26`) | Improvement |
 | --- | ---: | ---: | ---: |
 | **Unsafe code (`std.Unsafe`)** | C++ manual pointers | **0** (CI-enforced) | **100% memory-safe** |
-| **Binary size** | **9.97 MB** | **686.4 KB** (`--opt z`) / **1.045 MB** (`--opt 3`) | **9.5× – 14.9× smaller** |
-| **MCP server binary** | N/A | **710.4 KB** (`osmund-wm-mcp`, 21 tools / 7 resources) | First-party Bloodlang MCP |
+| **Binary size** | **9.97 MB** | **698.4 KB** (`--opt z`) / **1.065 MB** (`--opt 3`) | **9.4× – 14.6× smaller** |
+| **MCP server binary** | N/A | **706.4 KB** (`osmund-wm-mcp`, 21 tools / 7 resources) | First-party Bloodlang MCP |
 | **Shared libraries (`ldd`)** | **135** libs | **2** (`libc.so.6` + `ld-linux-x86-64.so.2`) | **67× fewer deps** |
-| **Cold startup (1080p lazy-FB, 10 runs)** | ~400–1,200+ ms | **2.20 ms wall median** (min **1.80 ms**) / **446.5 µs internal** (min **325 µs**) | **~180×–550× faster** |
-| **Cold startup w/ live 13-file `hyprland.conf`** | ~400–1,200+ ms | **1.84 ms internal** (13 configs, 226 binds, 21 block rules, 4 layerrules) | **~200×+ faster** |
-| **Idle PSS / Private Dirty** | **24.15 MB PSS / 14.78 MB Dirty** (5 clients) | **1.16 MB PSS / 252 KB Private Dirty** | **~21× less PSS / ~60× less dirty** |
-| **10 Wayland clients (`--no-fb`)** | — | **1.39 MB PSS / 384 KB Private Dirty** | **~13 KB/client** |
-| **Threads / Open FDs (idle)** | **15 threads / 262 FDs** | **1 thread / 7 FDs** | **15× fewer threads** |
-| **20-client rapid churn FD leak check** | — | **`7 FDs → 7 FDs` (`fd_leak: false`)**, `+16.4 KB` | **Zero FD leaks** |
-| **BSP/Dwindle layout p50 (10,000 iters)** | — | **58 ns** (1w) / **180 ns** (5w) / **317 ns** (10w) / **579 ns** (20w) / **1,275 ns** (50w) | **~25 ns/win, 0 heap allocs** |
-| **AVX2 1080p clear p50 (500 iters)** | — | **1.032 ms** (~8.1 GB/s DRAM write ceiling) | **Hardware ceiling** |
-| **AVX2 partial-damage line `946×24` p50** | — | **5.16 µs** (p99 **10.86 µs**) | **~200× faster than full clear** |
-| **AVX2 half-screen tile `946×1060` p50** | — | **567.8 µs** (~14.1 GB/s R+W ceiling) | **Hardware ceiling** |
+| **Cold startup (1080p lazy-FB, 10 runs)** | ~400–1,200+ ms | **1.103 ms wall median** (min **1.002 ms**) / **261.0 µs internal** (min **170 µs**) | **~360×–1,100× faster** |
+| **Cold startup w/ live 13-file `hyprland.conf`** | ~400–1,200+ ms | **537 µs internal** (13 configs, 226 binds, 21 block rules, 4 layerrules) | **~740×+ faster (half-ms!)** |
+| **Idle PSS / Private Dirty** | **139.84 MB PSS / 94.26 MB Dirty** (live session) | **1.196 MB PSS / 254 KB Private Dirty** | **~117× less PSS / ~380× less dirty** |
+| **10 Wayland clients (`--no-fb`)** | — | **1.337 MB PSS / 391 KB Private Dirty** | **~13 KB/client** |
+| **5 / 10 Wayland SHM clients (1080p animated FB)** | — | **0.984 ms / 1.145 ms avg frame** (down from 2.80 ms / 3.04 ms) | **2.65×–2.85× faster (>1,000 FPS)** |
+| **Threads / Open FDs (idle)** | **15 threads / 226 FDs** | **1 thread / 7 FDs** | **15× fewer threads** |
+| **20-client rapid churn FD leak check** | — | **`7 FDs → 7 FDs` (`fd_leak: false`)**, `+23.6 KB` | **Zero FD leaks** |
+| **BSP/Dwindle layout p50 (10,000 iters)** | — | **29 ns** (1w) / **85 ns** (5w) / **149 ns** (10w) / **274 ns** (20w) / **508 ns** (50w) | **~10 ns/win, 0 heap allocs** |
+| **AVX2 1080p clear p50 (500 iters)** | — | **234.0 µs** (~35.4 GB/s DRAM write ceiling) | **Hardware ceiling** |
+| **AVX2 partial-damage line `946×24` p50** | — | **2.27 µs** (p99 **2.30 µs**, 4×-unrolled AVX2) | **~103× faster than full clear** |
+| **AVX2 half-screen tile `946×1060` p50** | — | **220.7 µs** (~36 GB/s R+W ceiling) | **Hardware ceiling** |
 
 ---
 

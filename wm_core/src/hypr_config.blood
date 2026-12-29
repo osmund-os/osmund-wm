@@ -285,6 +285,13 @@ priv fn parse_bool(val: str) -> bool {
 
 priv fn expand_vars_cached(mut cfg: HyprConfig, input: str) -> str {
     if !input.contains("$$") { return input.clone() }
+    let out = input.clone()
+    if out.contains("$$mod") {
+        if cfg.vars.get_view("$$mod") is .Some(mv) {
+            out = out.replace("$$mod", mv)
+        }
+        if !out.contains("$$") { return out }
+    }
     if cfg.vars_dirty {
         let keys = cfg.vars.keys_view()
         cfg.sorted_var_keys.clear()
@@ -292,7 +299,6 @@ priv fn expand_vars_cached(mut cfg: HyprConfig, input: str) -> str {
         cfg.sorted_var_keys.sort_by { a, b => b.len().cmp(a.len()) }
         cfg.vars_dirty = false
     }
-    let out = input.clone()
     for i in 0..cfg.sorted_var_keys.len() {
         let k = cfg.sorted_var_keys[i]
         if out.contains(k) {
