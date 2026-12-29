@@ -1,0 +1,534 @@
+/// Pure Safe Bloodlang Regex Matcher for Hyprland `windowrule` / `layerrule`
+///
+/// Zero `std.Unsafe`, zero external regex libraries.
+/// Supports the full Hyprland/Obuntu rule subset:
+///  - Anchors: `^`, `$`
+///  - Wildcard & escapes: `.`, `\.`, `\d`, `\w`, `\s`, `\\`, etc.
+///  - Character classes: `[Pp]`, `[a-z0-9_-]`, `[^abc]`
+///  - Grouping & alternation: `(a|b|c)` including nested groups
+///  - Quantifiers: `*`, `+`, `?`
+///  - Fast path for plain literals and `^literal$`
+///  - Bounded step budget (DoS-safe against catastrophic backtracking)
+namespace osmund_wm.regex
+
+priv const MAX_STEPS: u32 = 4096u32
+
+priv const CH_CARET: u8 = 94u8     // ^
+priv const CH_DOLLAR: u8 = 36u8    // $
+priv const CH_DOT: u8 = 46u8       // .
+priv const CH_STAR: u8 = 42u8      // *
+priv const CH_PLUS: u8 = 43u8      // +
+priv const CH_QMARK: u8 = 63u8     // ?
+priv const CH_LPAREN: u8 = 40u8    // (
+priv const CH_RPAREN: u8 = 41u8    // )
+priv const CH_LBRACK: u8 = 91u8    // [
+priv const CH_RBRACK: u8 = 93u8    // ]
+priv const CH_PIPE: u8 = 124u8     // |
+priv const CH_BSLASH: u8 = 92u8    // \
+priv const CH_DASH: u8 = 45u8      // -
+priv const CH_NL: u8 = 10u8        // \n
+
+priv fn is_meta(b: u8) -> bool {
+    b == CH_CARET || b == CH_DOLLAR || b == CH_DOT || b == CH_STAR || b == CH_PLUS ||
+    b == CH_QMARK || b == CH_LPAREN || b == CH_RPAREN || b == CH_LBRACK || b == CH_RBRACK ||
+    b == CH_PIPE || b == CH_BSLASH
+}
+
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn is_word(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || is_digit(b) || b == 95u8
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+priv fn find_matching_paren(pat: [u8], open_idx: u64, end_idx: u64) -> u64 {
+    let depth = 0i32
+    let i = open_idx
+    let in_class = false
+    while i < end_idx {
+        let b = pat[i]
+        if b == CH_BSLASH && i + 1u64 < end_idx {
+            i += 2u64
+            continue
+        }
+        if in_class {
+            if b == CH_RBRACK { in_class = false }
+            i += 1u64
+            continue
+        }
+        if b == CH_LBRACK {
+            in_class = true
+        } else if b == CH_LPAREN {
+            depth += 1i32
+        } else if b == CH_RPAREN {
+            depth -= 1i32
+            if depth == 0i32 { return i }
+        }
+        i += 1u64
+    }
+    end_idx
+}
+
+priv fn find_matching_bracket(pat: [u8], open_idx: u64, end_idx: u64) -> u64 {
+    let i = open_idx + 1u64
+    if i < end_idx && pat[i] == CH_CARET { i += 1u64 }
+    if i < end_idx && pat[i] == CH_RBRACK { i += 1u64 }
+    while i < end_idx {
+        if pat[i] == CH_BSLASH && i + 1u64 < end_idx {
+            i += 2u64
+            continue
+        }
+        if pat[i] == CH_RBRACK { return i }
+        i += 1u64
+    }
+    end_idx
+}
+
+priv fn match_char_class(pat: [u8], cls_start: u64, cls_end: u64, ch: u8) -> bool {
+    let i = cls_start + 1u64
+    let negate = false
+    if i < cls_end && pat[i] == CH_CARET {
+        negate = true
+        i += 1u64
+    }
+    let matched = false
+    while i < cls_end {
+        let lo = pat[i]
+        if lo == CH_BSLASH && i + 1u64 < cls_end {
+            lo = pat[i + 1u64]
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+        if i + 1u64 < cls_end && pat[i] == CH_DASH {
+            i += 1u64
+            let hi = pat[i]
+            if hi == CH_BSLASH && i + 1u64 < cls_end {
+                hi = pat[i + 1u64]
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            if ch >= lo && ch <= hi { matched = true }
+        } else if ch == lo {
+            matched = true
+        }
+    }
+    if negate { !matched } else { matched }
+}
+
+priv fn match_escape(esc: u8, ch: u8) -> bool {
+    if esc == 100u8 { return is_digit(ch) }  // d
+    if esc == 68u8 { return !is_digit(ch) }  // D
+    if esc == 119u8 { return is_word(ch) }   // w
+    if esc == 87u8 { return !is_word(ch) }   // W
+    if esc == 115u8 { return is_space(ch) }  // s
+    if esc == 83u8 { return !is_space(ch) }  // S
+    ch == esc
+}
+
+/// Checks if a single non-group atom at `pat[p..atom_end]` matches `text[t]`.
+priv fn match_simple_atom(pat: [u8], p: u64, atom_end: u64, ch: u8) -> bool {
+    let b = pat[p]
+    if b == CH_DOT { return ch != CH_NL }
+    if b == CH_BSLASH && p + 1u64 < atom_end {
+        return match_escape(pat[p + 1u64], ch)
+    }
+    if b == CH_LBRACK {
+        return match_char_class(pat, p, atom_end - 1u64, ch)
+    }
+    b == ch
+}
+
+/// Returns end index of the atom starting at `p` (excluding trailing quantifier).
+priv fn atom_span(pat: [u8], p: u64, end: u64) -> u64 {
+    let b = pat[p]
+    if b == CH_BSLASH && p + 1u64 < end { return p + 2u64 }
+    if b == CH_LBRACK {
+        let close = find_matching_bracket(pat, p, end)
+        return if close < end { close + 1u64 } else { end }
+    }
+    if b == CH_LPAREN {
+        let close = find_matching_paren(pat, p, end)
+        return if close < end { close + 1u64 } else { end }
+    }
+    p + 1u64
+}
+
+/// Splits top-level `|` alternatives within `pat[start..end]` and checks if any branch
+/// matches from `text[t..]` such that `cont` (if `cont_start < cont_end`) matches the rest.
+priv fn match_alt(
+    pat: [u8],
+    p_start: u64,
+    p_end: u64,
+    cont_start: u64,
+    cont_end: u64,
+    text: [u8],
+    t: u64,
+    mut steps: u32,
+) -> bool {
+    if steps >= MAX_STEPS { return false }
+    steps += 1u32
+
+    // Find top-level '|' separators inside [p_start..p_end)
+    let seg_start = p_start
+    let depth = 0i32
+    let in_class = false
+    let i = p_start
+    while i <= p_end {
+        let is_split = false
+        if i == p_end {
+            is_split = true
+        } else {
+            let b = pat[i]
+            if b == CH_BSLASH && i + 1u64 < p_end {
+                i += 2u64
+                continue
+            }
+            if in_class {
+                if b == CH_RBRACK { in_class = false }
+            } else if b == CH_LBRACK {
+                in_class = true
+            } else if b == CH_LPAREN {
+                depth += 1i32
+            } else if b == CH_RPAREN {
+                depth -= 1i32
+            } else if b == CH_PIPE && depth == 0i32 {
+                is_split = true
+            }
+        }
+        if is_split {
+            if match_seq(pat, seg_start, i, cont_start, cont_end, text, t, mut steps) {
+                return true
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Matches sequence `pat[p..p_end)` followed by continuation `pat[cont_start..cont_end)` at `text[t..]`.
+priv fn match_seq(
+    pat: [u8],
+    p: u64,
+    p_end: u64,
+    cont_start: u64,
+    cont_end: u64,
+    text: [u8],
+    t: u64,
+    mut steps: u32,
+) -> bool {
+    if steps >= MAX_STEPS { return false }
+    steps += 1u32
+
+    if p >= p_end {
+        if cont_start < cont_end {
+            return match_seq(pat, cont_start, cont_end, 0u64, 0u64, text, t, mut steps)
+        }
+        return true
+    }
+
+    let b = pat[p]
+    if b == CH_CARET {
+        if t != 0u64 { return false }
+        return match_seq(pat, p + 1u64, p_end, cont_start, cont_end, text, t, mut steps)
+    }
+    if b == CH_DOLLAR {
+        if t != text.len() { return false }
+        return match_seq(pat, p + 1u64, p_end, cont_start, cont_end, text, t, mut steps)
+    }
+
+    let a_end = atom_span(pat, p, p_end)
+    let quant: u8 = 0u8
+    let next_p = a_end
+    if a_end < p_end {
+        let q = pat[a_end]
+        if q == CH_STAR || q == CH_PLUS || q == CH_QMARK {
+            quant = q
+            next_p = a_end + 1u64
+        }
+    }
+
+    // Group atom: `(...)`
+    if b == CH_LPAREN {
+        let inner_start = p + 1u64
+        let inner_end = if a_end > p + 1u64 && pat[a_end - 1u64] == CH_RPAREN { a_end - 1u64 } else { a_end }
+        if quant == CH_QMARK {
+            // Try matching group once, else skip
+            if match_group_then(pat, inner_start, inner_end, next_p, p_end, cont_start, cont_end, text, t, mut steps) {
+                return true
+            }
+            return match_seq(pat, next_p, p_end, cont_start, cont_end, text, t, mut steps)
+        }
+        if quant == CH_STAR {
+            if match_seq(pat, next_p, p_end, cont_start, cont_end, text, t, mut steps) {
+                return true
+            }
+            return match_group_then(pat, inner_start, inner_end, p, p_end, cont_start, cont_end, text, t, mut steps)
+        }
+        if quant == CH_PLUS {
+            // Match once, then allow zero-or-more by continuing with same group (optional)
+            if match_group_then(pat, inner_start, inner_end, next_p, p_end, cont_start, cont_end, text, t, mut steps) {
+                return true
+            }
+            return match_group_then(pat, inner_start, inner_end, p, p_end, cont_start, cont_end, text, t, mut steps)
+        }
+        return match_group_then(pat, inner_start, inner_end, next_p, p_end, cont_start, cont_end, text, t, mut steps)
+    }
+
+    // Simple atom with quantifiers
+    if quant == CH_QMARK {
+        if t < text.len() && match_simple_atom(pat, p, a_end, text[t]) {
+            if match_seq(pat, next_p, p_end, cont_start, cont_end, text, t + 1u64, mut steps) {
+                return true
+            }
+        }
+        return match_seq(pat, next_p, p_end, cont_start, cont_end, text, t, mut steps)
+    }
+    if quant == CH_STAR || quant == CH_PLUS {
+        let min_reps: u64 = if quant == CH_PLUS { 1u64 } else { 0u64 }
+        let max_t = t
+        while max_t < text.len() && match_simple_atom(pat, p, a_end, text[max_t]) {
+            max_t += 1u64
+        }
+        let min_t = t + min_reps
+        let cur = max_t
+        while cur >= min_t {
+            if match_seq(pat, next_p, p_end, cont_start, cont_end, text, cur, mut steps) {
+                return true
+            }
+            if cur == 0u64 { break }
+            cur -= 1u64
+        }
+        return false
+    }
+
+    if t < text.len() && match_simple_atom(pat, p, a_end, text[t]) {
+        return match_seq(pat, next_p, p_end, cont_start, cont_end, text, t + 1u64, mut steps)
+    }
+    false
+}
+
+/// Helper that handles nested continuations cleanly when matching a parenthesized group.
+priv fn match_group_then(
+    pat: [u8],
+    inner_start: u64,
+    inner_end: u64,
+    after_start: u64,
+    after_end: u64,
+    outer_cont_start: u64,
+    outer_cont_end: u64,
+    text: [u8],
+    t: u64,
+    mut steps: u32,
+) -> bool {
+    // If there's no outer continuation, pass [after_start..after_end) directly as continuation.
+    if outer_cont_start >= outer_cont_end {
+        return match_alt(pat, inner_start, inner_end, after_start, after_end, text, t, mut steps)
+    }
+    // If there's nothing left in `after`, pass outer continuation directly.
+    if after_start >= after_end {
+        return match_alt(pat, inner_start, inner_end, outer_cont_start, outer_cont_end, text, t, mut steps)
+    }
+    // Both `after` and `outer_cont` exist: try every end position `mid` where `inner` matches [t..mid)
+    // and then verify `after` + `outer_cont` from `mid`.
+    let seg_start = inner_start
+    let depth = 0i32
+    let in_class = false
+    let i = inner_start
+    while i <= inner_end {
+        let is_split = false
+        if i == inner_end {
+            is_split = true
+        } else {
+            let b = pat[i]
+            if b == CH_BSLASH && i + 1u64 < inner_end {
+                i += 2u64
+                continue
+            }
+            if in_class {
+                if b == CH_RBRACK { in_class = false }
+            } else if b == CH_LBRACK {
+                in_class = true
+            } else if b == CH_LPAREN {
+                depth += 1i32
+            } else if b == CH_RPAREN {
+                depth -= 1i32
+            } else if b == CH_PIPE && depth == 0i32 {
+                is_split = true
+            }
+        }
+        if is_split {
+            // Try matching branch [seg_start..i) against prefix of text[t..], then match after + outer_cont
+            let ends: Vec<u64> = Vec.with_capacity(8u64)
+            collect_match_ends(pat, seg_start, i, text, t, mut ends, mut steps)
+            for ei in 0..ends.len() {
+                if match_seq(pat, after_start, after_end, outer_cont_start, outer_cont_end, text, ends[ei], mut steps) {
+                    return true
+                }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Collects end offsets in `text` reachable by matching `pat[p..p_end)` starting at `t`.
+priv fn collect_match_ends(
+    pat: [u8],
+    p: u64,
+    p_end: u64,
+    text: [u8],
+    t: u64,
+    mut ends: Vec<u64>,
+    mut steps: u32,
+) {
+    if steps >= MAX_STEPS || ends.len() >= 16u64 { return }
+    steps += 1u32
+    if p >= p_end {
+        if !ends.contains(t) { ends.push(t) }
+        return
+    }
+    let b = pat[p]
+    if b == CH_CARET {
+        if t == 0u64 { collect_match_ends(pat, p + 1u64, p_end, text, t, mut ends, mut steps) }
+        return
+    }
+    if b == CH_DOLLAR {
+        if t == text.len() { collect_match_ends(pat, p + 1u64, p_end, text, t, mut ends, mut steps) }
+        return
+    }
+    let a_end = atom_span(pat, p, p_end)
+    let quant: u8 = 0u8
+    let next_p = a_end
+    if a_end < p_end {
+        let q = pat[a_end]
+        if q == CH_STAR || q == CH_PLUS || q == CH_QMARK {
+            quant = q
+            next_p = a_end + 1u64
+        }
+    }
+    if b == CH_LPAREN {
+        let inner_start = p + 1u64
+        let inner_end = if a_end > p + 1u64 && pat[a_end - 1u64] == CH_RPAREN { a_end - 1u64 } else { a_end }
+        let sub_ends: Vec<u64> = Vec.with_capacity(8u64)
+        let seg_start = inner_start
+        let depth = 0i32
+        let i = inner_start
+        while i <= inner_end {
+            let is_split = i == inner_end || (pat[i] == CH_PIPE && depth == 0i32)
+            if i < inner_end {
+                if pat[i] == CH_BSLASH && i + 1u64 < inner_end { i += 2u64; continue }
+                if pat[i] == CH_LPAREN { depth += 1i32 }
+                else if pat[i] == CH_RPAREN { depth -= 1i32 }
+            }
+            if is_split {
+                collect_match_ends(pat, seg_start, i, text, t, mut sub_ends, mut steps)
+                seg_start = i + 1u64
+            }
+            i += 1u64
+        }
+        if quant == CH_QMARK || quant == CH_STAR {
+            collect_match_ends(pat, next_p, p_end, text, t, mut ends, mut steps)
+        }
+        for si in 0..sub_ends.len() {
+            collect_match_ends(pat, next_p, p_end, text, sub_ends[si], mut ends, mut steps)
+        }
+        return
+    }
+    if quant == CH_QMARK {
+        if t < text.len() && match_simple_atom(pat, p, a_end, text[t]) {
+            collect_match_ends(pat, next_p, p_end, text, t + 1u64, mut ends, mut steps)
+        }
+        collect_match_ends(pat, next_p, p_end, text, t, mut ends, mut steps)
+        return
+    }
+    if quant == CH_STAR || quant == CH_PLUS {
+        let min_reps: u64 = if quant == CH_PLUS { 1u64 } else { 0u64 }
+        let max_t = t
+        while max_t < text.len() && match_simple_atom(pat, p, a_end, text[max_t]) { max_t += 1u64 }
+        let min_t = t + min_reps
+        let cur = max_t
+        while cur >= min_t {
+            collect_match_ends(pat, next_p, p_end, text, cur, mut ends, mut steps)
+            if cur == 0u64 { break }
+            cur -= 1u64
+        }
+        return
+    }
+    if t < text.len() && match_simple_atom(pat, p, a_end, text[t]) {
+        collect_match_ends(pat, next_p, p_end, text, t + 1u64, mut ends, mut steps)
+    }
+}
+
+/// Returns `true` if `pattern` matches anywhere in `text` (standard Hyprland regex semantics).
+/// Supports `negative:` prefix (`negative:^foo$` negates the match, as in Hyprland).
+pub fn regex_match(pattern: str, text: str) -> bool {
+    if pattern.is_empty() { return true }
+    if pattern.starts_with("negative:") {
+        return !regex_match(pattern[9u64..pattern.len()], text)
+    }
+    if pattern == ".*" { return true }
+    if pattern == "^$$" { return text.is_empty() }
+
+    let pbytes = std.bytes.of_str(pattern)
+    let has_meta = for i in 0..pbytes.len() {
+        if is_meta(pbytes[i]) { break true }
+    } else {
+        false
+    }
+    if !has_meta {
+        return text.contains(pattern)
+    }
+
+    let tbytes = std.bytes.of_str(text)
+    let anchored_start = pbytes.len() > 0u64 && pbytes[0u64] == CH_CARET
+    if anchored_start {
+        let steps = 0u32
+        return match_alt(pbytes, 0u64, pbytes.len(), 0u64, 0u64, tbytes, 0u64, mut steps)
+    }
+
+    // Unanchored search: try matching at each byte offset of `text`
+    for start in 0..=tbytes.len() {
+        let steps = 0u32
+        if match_alt(pbytes, 0u64, pbytes.len(), 0u64, 0u64, tbytes, start, mut steps) {
+            return true
+        }
+    }
+    false
+}
+
+test "Pure Bloodlang regex matches all real Obuntu & Hyprland 0.53 windowrule/layerrule patterns" {
+    // Obuntu floating helpers with nested groups + escaped dots
+    let helpers = r#"^(dev\.obuntu\.(spacedock|form|settings|setup|picker|helper)|obuntu-(spacedock|form|settings|setup|picker|helper|trivy-dashboard)|org\.quickshell)$"#
+    assert regex_match(helpers, "dev.obuntu.settings")
+    assert regex_match(helpers, "obuntu-trivy-dashboard")
+    assert regex_match(helpers, "org.quickshell")
+    assert !regex_match(helpers, "foot")
+    assert !regex_match(helpers, "devXobuntuXsettings")
+
+    // Picture-in-Picture character class + optional dot
+    let pip = r#"^(Picture.?in.?[Pp]icture)$"#
+    assert regex_match(pip, "Picture-in-Picture")
+    assert regex_match(pip, "Picture in picture")
+    assert regex_match(pip, "PictureinPicture")
+    assert !regex_match(pip, "My Picture-in-Picture Window")
+
+    // Empty anchor & screen sharing wildcard
+    assert regex_match("^$$", "")
+    assert !regex_match("^$$", "foot")
+    assert regex_match(r#"^(.*is sharing (your screen|a window|this tab).*)$"#, "Firefox is sharing your screen.")
+    assert !regex_match(r#"^(.*is sharing (your screen|a window|this tab).*)$"#, "Firefox")
+
+    // Polkit + JetBrains + Layer rules + negative:
+    assert regex_match(r#"^(hyprpolkitagent|polkit-.*|org\.kde\.polkit-kde-authentication-agent-1)$"#, "polkit-gnome-1")
+    assert regex_match(r#"^(jetbrains-.*)$"#, "jetbrains-idea")
+    assert regex_match(r#"^(selection|hyprpicker|obuntu-capture-picker)$"#, "obuntu-capture-picker")
+    assert regex_match("negative:^foot$$", "kitty")
+    assert !regex_match("negative:^foot$$", "foot")
+}

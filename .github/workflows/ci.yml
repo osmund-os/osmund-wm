@@ -16,6 +16,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang \
+            grim \
+            wl-clipboard \
             libwayland-dev \
             wayland-protocols
 
@@ -44,8 +46,21 @@ jobs:
           ldd build/osmund-wm
           ldd build/osmund-wm-mcp
 
-      - name: Verify headless Wayland wire server, Hyprland IPC, and Bloodlang MCP E2E
+      - name: Verify headless Wayland wire server, Hyprland IPC, grim, wl-copy/paste, nested WM, and Bloodlang MCP E2E
         run: |
           ./build/osmund-wm --bench-layout 1000
           ./build/osmund-wm --bench-simd 50
+          ./build/osmund-wm --bench-damage 100
           python3 bench/run_benchmark.py
+          python3 -c '
+          import json
+          d = json.load(open("build/benchmark-results.json"))
+          assert d["osmund_wm_opt3"]["shared_lib_count"] == 2, d["osmund_wm_opt3"]
+          assert d["churn_stress_20"]["fd_leak"] is False, d["churn_stress_20"]
+          assert d["clients_fb_5_parity_mcp"]["ipc_verified"]["batch_all_ok"] is True
+          assert d["clients_fb_5_parity_mcp"]["mcp_verified"]["rc"] == 0
+          eco = d["real_ecosystem_e2e"]
+          for k, v in eco.items():
+              assert v.get("ok") is True, f"E2E check {k} failed: {v}"
+          print("ALL CI E2E ASSERTIONS PASSED:", list(eco.keys()))
+          '

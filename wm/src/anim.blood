@@ -1,0 +1,282 @@
+/// Pure Safe Bloodlang Cubic Bezier Animation Engine (Hyprland-Compatible)
+///
+/// Implements Hyprland `animations { bezier = ...; animation = windows, fade, workspaces }`
+/// with zero per-frame heap allocations, VFR sleep when idle (`active_count == 0`),
+/// and deterministic Newton-Raphson cubic bezier curve evaluation.
+namespace osmund_wm.anim
+
+@derive(Copy)
+pub struct Curve {
+    pub x1: f64
+    pub y1: f64
+    pub x2: f64
+    pub y2: f64
+}
+
+pub fn Curve.obuntu_ease() -> Curve { Curve { x1: 0.22, y1: 1.0, x2: 0.36, y2: 1.0 } }
+pub fn Curve.linear() -> Curve { Curve { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 } }
+
+/// Evaluates cubic bezier `B(t)` for 1D control points `(0, p1, p2, 1)`.
+@inline
+priv fn bezier_sample(p1: f64, p2: f64, t: f64) -> f64 {
+    let inv = 1.0 - t
+    let t2 = t * t
+    let t3 = t2 * t
+    3.0 * inv * inv * t * p1 + 3.0 * inv * t2 * p2 + t3
+}
+
+/// Derivative `B'(t)` for Newton-Raphson root finding.
+@inline
+priv fn bezier_deriv(p1: f64, p2: f64, t: f64) -> f64 {
+    let inv = 1.0 - t
+    3.0 * inv * inv * p1 + 6.0 * inv * t * (p2 - p1) + 3.0 * t * t * (1.0 - p2)
+}
+
+/// Evaluates Hyprland bezier easing `y(x)` for normalized progress `x in [0.0, 1.0]`.
+pub fn eval_bezier(c: Curve, x_in: f64) -> f64 {
+    if x_in <= 0.0 { return 0.0 }
+    if x_in >= 1.0 { return 1.0 }
+    let t = x_in
+    // 5 Newton-Raphson steps converge to < 1e-6 for monotonic CSS/Hyprland easing curves
+    for _ in 0..5u32 {
+        let err = bezier_sample(c.x1, c.x2, t) - x_in
+        if err > -0.00001 && err < 0.00001 { break }
+        let d = bezier_deriv(c.x1, c.x2, t)
+        if d > -0.000001 && d < 0.000001 { break }
+        t = std.num.clamp(t - err / d, 0.0, 1.0)
+    }
+    bezier_sample(c.y1, c.y2, t)
+}
+
+pub struct WinAnim {
+    pub win_id: u32
+    pub from_x: i32
+    pub from_y: i32
+    pub from_w: i32
+    pub from_h: i32
+    pub to_x: i32
+    pub to_y: i32
+    pub to_w: i32
+    pub to_h: i32
+    pub cur_x: i32
+    pub cur_y: i32
+    pub cur_w: i32
+    pub cur_h: i32
+    pub from_alpha: u8
+    pub to_alpha: u8
+    pub cur_alpha: u8
+    pub start_ns: u64
+    pub dur_ns: u64
+    pub curve: Curve
+    pub active: bool
+}
+
+pub struct AnimEngine {
+    pub enabled: bool
+    pub last_tick_ns: u64
+    pub win_anims: Vec<WinAnim>
+    pub ws_slide_offset_x: i32
+    pub ws_slide_from_x: i32
+    pub ws_slide_start_ns: u64
+    pub ws_slide_dur_ns: u64
+    pub ws_slide_curve: Curve
+    pub ws_slide_active: bool
+}
+
+pub fn AnimEngine.new(enabled: bool) -> AnimEngine {
+    AnimEngine {
+        enabled: enabled
+        last_tick_ns: 0u64
+        win_anims: Vec.with_capacity(32u64)
+        ws_slide_offset_x: 0i32
+        ws_slide_from_x: 0i32
+        ws_slide_start_ns: 0u64
+        ws_slide_dur_ns: 200_000_000u64
+        ws_slide_curve: Curve.obuntu_ease()
+        ws_slide_active: false
+    }
+}
+
+pub fn AnimEngine.has_active(a: AnimEngine) -> bool {
+    if !a.enabled { return false }
+    if a.ws_slide_active { return true }
+    for i in 0..a.win_anims.len() {
+        if a.win_anims[i].active { return true }
+    }
+    false
+}
+
+pub fn AnimEngine.start_window_move(
+    mut a: AnimEngine,
+    win_id: u32,
+    to_rect: osmund_wm.layout.Rect,
+    to_alpha: u8,
+    dur_ms: u64,
+    curve: Curve,
+    now_ns: u64,
+) {
+    let dur_ns = if a.enabled && dur_ms > 0u64 { dur_ms * 1_000_000u64 } else { 0u64 }
+    for i in 0..a.win_anims.len() {
+        if a.win_anims[i].win_id == win_id {
+            let cur = a.win_anims[i]
+            if cur.to_x == to_rect.x && cur.to_y == to_rect.y && cur.to_w == to_rect.w && cur.to_h == to_rect.h && cur.to_alpha == to_alpha {
+                return
+            }
+            if dur_ns == 0u64 {
+                a.win_anims[i].cur_x = to_rect.x
+                a.win_anims[i].cur_y = to_rect.y
+                a.win_anims[i].cur_w = to_rect.w
+                a.win_anims[i].cur_h = to_rect.h
+                a.win_anims[i].to_x = to_rect.x
+                a.win_anims[i].to_y = to_rect.y
+                a.win_anims[i].to_w = to_rect.w
+                a.win_anims[i].to_h = to_rect.h
+                a.win_anims[i].cur_alpha = to_alpha
+                a.win_anims[i].to_alpha = to_alpha
+                a.win_anims[i].active = false
+                return
+            }
+            a.win_anims[i].from_x = cur.cur_x
+            a.win_anims[i].from_y = cur.cur_y
+            a.win_anims[i].from_w = cur.cur_w
+            a.win_anims[i].from_h = cur.cur_h
+            a.win_anims[i].from_alpha = cur.cur_alpha
+            a.win_anims[i].to_x = to_rect.x
+            a.win_anims[i].to_y = to_rect.y
+            a.win_anims[i].to_w = to_rect.w
+            a.win_anims[i].to_h = to_rect.h
+            a.win_anims[i].to_alpha = to_alpha
+            a.win_anims[i].start_ns = now_ns
+            a.win_anims[i].dur_ns = dur_ns
+            a.win_anims[i].curve = curve
+            a.win_anims[i].active = true
+            return
+        }
+    }
+    // New window popin (90% centered scale if animated)
+    let fx = if dur_ns > 0u64 { to_rect.x + to_rect.w / 20i32 } else { to_rect.x }
+    let fy = if dur_ns > 0u64 { to_rect.y + to_rect.h / 20i32 } else { to_rect.y }
+    let fw = if dur_ns > 0u64 { (to_rect.w * 9i32) / 10i32 } else { to_rect.w }
+    let fh = if dur_ns > 0u64 { (to_rect.h * 9i32) / 10i32 } else { to_rect.h }
+    let fa = if dur_ns > 0u64 { 0u8 } else { to_alpha }
+    a.win_anims.push(WinAnim {
+        win_id: win_id
+        from_x: fx, from_y: fy, from_w: fw, from_h: fh
+        to_x: to_rect.x, to_y: to_rect.y, to_w: to_rect.w, to_h: to_rect.h
+        cur_x: fx, cur_y: fy, cur_w: fw, cur_h: fh
+        from_alpha: fa, to_alpha: to_alpha, cur_alpha: fa
+        start_ns: now_ns, dur_ns: dur_ns, curve: curve
+        active: dur_ns > 0u64
+    })
+}
+
+pub fn AnimEngine.start_workspace_slide(mut a: AnimEngine, dir_sign: i32, width: i32, dur_ms: u64, curve: Curve, now_ns: u64) {
+    if !a.enabled || dur_ms == 0u64 {
+        a.ws_slide_offset_x = 0i32
+        a.ws_slide_active = false
+        return
+    }
+    a.ws_slide_from_x = dir_sign * (width / 4i32)
+    a.ws_slide_offset_x = a.ws_slide_from_x
+    a.ws_slide_start_ns = now_ns
+    a.ws_slide_dur_ns = dur_ms * 1_000_000u64
+    a.ws_slide_curve = curve
+    a.ws_slide_active = true
+}
+
+pub fn AnimEngine.remove_window(mut a: AnimEngine, win_id: u32) {
+    let i = 0u64
+    while i < a.win_anims.len() {
+        if a.win_anims[i].win_id == win_id {
+            let _ = try { let _ = a.win_anims.remove(i)?; true } catch { _ => false }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Advances all active animations to `now_ns` (paced at max 120Hz = 8ms intervals).
+/// Returns `true` if any property changed on this tick.
+pub fn AnimEngine.tick(mut a: AnimEngine, now_ns: u64) -> bool {
+    if !a.enabled { return false }
+    if a.last_tick_ns > 0u64 && now_ns > a.last_tick_ns && (now_ns - a.last_tick_ns) < 8_000_000u64 {
+        return false
+    }
+    a.last_tick_ns = now_ns
+    let changed = false
+    for i in 0..a.win_anims.len() {
+        if !a.win_anims[i].active { continue }
+        let wa = a.win_anims[i]
+        let elapsed = if now_ns > wa.start_ns { now_ns - wa.start_ns } else { 0u64 }
+        if elapsed >= wa.dur_ns || wa.dur_ns == 0u64 {
+            a.win_anims[i].cur_x = wa.to_x
+            a.win_anims[i].cur_y = wa.to_y
+            a.win_anims[i].cur_w = wa.to_w
+            a.win_anims[i].cur_h = wa.to_h
+            a.win_anims[i].cur_alpha = wa.to_alpha
+            a.win_anims[i].active = false
+            changed = true
+        } else {
+            let p = eval_bezier(wa.curve, elapsed.to_f64() / wa.dur_ns.to_f64())
+            a.win_anims[i].cur_x = wa.from_x + ((wa.to_x - wa.from_x).to_f64() * p).to_i32()
+            a.win_anims[i].cur_y = wa.from_y + ((wa.to_y - wa.from_y).to_f64() * p).to_i32()
+            a.win_anims[i].cur_w = std.num.max(wa.from_w + ((wa.to_w - wa.from_w).to_f64() * p).to_i32(), 1i32)
+            a.win_anims[i].cur_h = std.num.max(wa.from_h + ((wa.to_h - wa.from_h).to_f64() * p).to_i32(), 1i32)
+            let alpha_f = wa.from_alpha.to_f64() + (wa.to_alpha.to_i32() - wa.from_alpha.to_i32()).to_f64() * p
+            a.win_anims[i].cur_alpha = std.num.clamp(alpha_f.to_i64(), 0i64, 255i64).to_u8()
+            changed = true
+        }
+    }
+    if a.ws_slide_active {
+        let elapsed = if now_ns > a.ws_slide_start_ns { now_ns - a.ws_slide_start_ns } else { 0u64 }
+        if elapsed >= a.ws_slide_dur_ns || a.ws_slide_dur_ns == 0u64 {
+            a.ws_slide_offset_x = 0i32
+            a.ws_slide_active = false
+            changed = true
+        } else {
+            let p = eval_bezier(a.ws_slide_curve, elapsed.to_f64() / a.ws_slide_dur_ns.to_f64())
+            a.ws_slide_offset_x = (a.ws_slide_from_x.to_f64() * (1.0 - p)).to_i32()
+            changed = true
+        }
+    }
+    changed
+}
+
+pub fn AnimEngine.current_rect(a: AnimEngine, win_id: u32, fallback: osmund_wm.layout.Rect) -> (osmund_wm.layout.Rect, u8) {
+    if !a.enabled { return (fallback, 255u8) }
+    for i in 0..a.win_anims.len() {
+        if a.win_anims[i].win_id == win_id {
+            let wa = a.win_anims[i]
+            return (
+                osmund_wm.layout.Rect { x: wa.cur_x + a.ws_slide_offset_x, y: wa.cur_y, w: wa.cur_w, h: wa.cur_h },
+                wa.cur_alpha,
+            )
+        }
+    }
+    (
+        osmund_wm.layout.Rect { x: fallback.x + a.ws_slide_offset_x, y: fallback.y, w: fallback.w, h: fallback.h },
+        255u8,
+    )
+}
+
+test "Cubic bezier animation engine eases smoothly with exact endpoints and VFR sleep" {
+    let ease = Curve.obuntu_ease()
+    assert eval_bezier(ease, 0.0) == 0.0
+    assert eval_bezier(ease, 1.0) == 1.0
+    let mid = eval_bezier(ease, 0.5)
+    assert mid > 0.7 && mid < 1.0
+
+    let eng = AnimEngine.new(true)
+    let r = osmund_wm.layout.Rect { x: 100i32, y: 100i32, w: 800i32, h: 600i32 }
+    eng.start_window_move(1u32, r, 255u8, 200u64, ease, 1000u64)
+    assert eng.has_active()
+    assert eng.tick(100_001_000u64)
+    let (mid_r, mid_a) = eng.current_rect(1u32, r)
+    assert mid_a > 120u8 && mid_w_ok(mid_r.w)
+    assert eng.tick(300_000_000u64)
+    assert !eng.has_active()
+    let (end_r, end_a) = eng.current_rect(1u32, r)
+    assert end_r == r && end_a == 255u8
+}
+
+priv fn mid_w_ok(w: i32) -> bool { w >= 720i32 && w <= 800i32 }

@@ -1,67 +1,53 @@
-# `osmund-wm` — Zero-Unsafe Pure-Bloodlang Wayland Compositor (Hyprland Rewrite)
+# `osmund-wm` — Full Hyprland Port in Pure Zero-Unsafe Bloodlang
 
-A minimal, zero-GC, **zero-`unsafe`** Wayland tiling compositor written in **[Bloodlang](https://blood-lang.org/)** (`v0.0.26`), engineered to rewrite Hyprland's core compositor, protocol server, multi-workspace tiling engine, IPC, config/mod compatibility, and AI/MCP control plane with extreme speed and minimal footprint.
+**`osmund-wm`** is a standalone, zero-`unsafe`, pure **[Bloodlang](https://blood-lang.org/)** (`v0.0.26`) Wayland compositor implementing Hyprland 0.53.x — complete with 39 Wayland protocols, BSP/Dwindle & Master-Stack layouts, tabbed window groups, cubic-bezier animations, AVX2 alpha/rounded compositing, headless/nested-Wayland/bare-metal-DRM+evdev backends, real `/usr/bin/hyprctl` & `.socket2.sock` compatibility, existing `~/.config/hypr/hyprland.conf` + Obuntu mod support, and a first-party Bloodlang MCP server (`osmund-wm-mcp`).
 
-- **Zero `std.Unsafe`** across 100% of the Bloodlang codebase (enforced in CI).
-- **Zero third-party shared libraries:** No `libwayland-server`, no `libwayland-client`, no `libxkbcommon`, no `libffi`, no Pango/Cairo/Abseil. `ldd build/osmund-wm` and `ldd build/osmund-wm-mcp` link **only `libc.so.6`** (vs Hyprland's **135 shared libraries**).
-- **100% Pure Bloodlang Wayland Binary Wire Server** ([wm/src/wl_wire.blood](wm/src/wl_wire.blood), [wm/src/wl_server.blood](wm/src/wl_server.blood)):
-  - Modular per-interface dispatch, zero-copy `in_pos`/`out_pos` ring cursors, stack `[u32; 5]` configure states, linear `std.ReadMap` SHM pools (compile-time guaranteed zero mmap/FD leaks — proven across 20-client churn stress test: `7 -> 7` open FDs!), and per-surface damage bounding-box tracking.
-  - Supports `wl_display`, `wl_registry`, `wl_callback`, `wl_compositor` v4, `wl_subcompositor` v1, `wl_shm` v1, `wl_data_device_manager` v3, `wl_seat` v5 (built-in valid XKB v1 GB keymap), `wl_output` v2, `xdg_wm_base` v2, **`zxdg_decoration_manager_v1`** (Server-Side Decorations), **`zwlr_layer_shell_v1`** (Quickshell / waybar / mako / fuzzel), and **`zwlr_screencopy_manager_v1`**.
-  - Only a 70-line POSIX `libc`-only shim ([wm/csrc/scm_rights.c](wm/csrc/scm_rights.c)) for `SCM_RIGHTS` fd passing (`recvmsg`/`sendmsg`) and `memfd_create`.
-- **Damage-Tracked AVX2 SIMD Compositor & Zero-Alloc Layout Engine:**
-  - Lazy 1080p framebuffer allocation (**4.82 ms wall / 0.598 ms internal cold startup** even with FB enabled).
-  - Row-sliced AVX2 `std.simd.u32x8` SHM blit (**13.2 µs** terminal line partial-damage blit; **0.891 ms** half-screen 1-megapixel blit) + same-frame per-window damage coalescing (76–86% partial-frame hit rate) + division-free fixed-point 45° active border gradient.
-  - **11 independent workspaces** (`1..=10` + special scratchpad `0`) with `@budget(max_heap_allocs: 0)` zero-alloc BSP/dwindle trees (**0.082 µs / 0.228 µs / 0.404 µs / 1.808 µs** for 1/5/10/50 windows), 2D geometric `movefocus l|r|u|d` & `swapwindow l|r|u|d`, floating, fullscreen, and pinned windows.
-- **Existing Hyprland / Obuntu Mod Compatibility:**
-  - Parses real `~/.config/hypr/hyprland.conf` recursively (`source = ...`, `$var`, `general`, `decoration`, `input`, `bind`/`bindl`/`binde`, `windowrulev2` + Hyprland 0.53+ `windowrule match:class`, `exec-once`) — verified loading **13 live Obuntu config files & 214 keybindings**.
-  - Live Hyprland IPC sockets (`.socket.sock` + `.socket2.sock`) supporting `[[BATCH]]`, `j/clients` (with `focusHistoryID`, `floating`, `fullscreen`, `pinned`), `j/activewindow`, `j/workspaces`, `j/activeworkspace`, `j/monitors`, `j/binds`, `j/layers`, `j/mods`, `j/telemetry`, `dispatch`, `keyword`, and `reload`.
-  - Safe Bloodlang Mod engine ([wm/src/mods.blood](wm/src/mods.blood)): `hypr-window-rules`, `smart-gaps`, `auto-ssd`, and `focus-history`.
-- **First-Party Bloodlang MCP Server (`osmund-wm-mcp`):** Built on `https://blood-lang.org/`'s zero-unsafe `mcp` + `mcp.stdio` packages (dual-era MCP `2025-11-25` & `2026-07-28`), exposing **15 live tools** and **5 state resources** over stdio JSON-RPC.
+- **Zero `std.Unsafe`** across 100% of Bloodlang source code (CI-enforced).
+- **Zero third-party shared libraries** (`ldd` links **only `libc.so.6` and `ld-linux-x86-64.so.2`** — 2 libraries vs Hyprland's 135; no `libwayland`, `wlroots`, `aquamarine`, `libdrm`, `libinput`, `libxkbcommon`, or `pcre2`).
+- **686 KB (`--opt z`) / 1.04 MB (`--opt 3`)** binary size vs Hyprland's **9.97 MB** (**9.5×–14.9× smaller**).
+- **2.20 ms cold startup** (446 µs internal), **1.16 MB idle PSS** (252 KB private dirty), **58–1,275 ns zero-allocation layout recompute**, **5.16 µs AVX2 partial-damage blit**, and **0 FD leaks** on 20-client churn.
+- Verified live with real **`/usr/bin/hyprctl`**, **`/usr/bin/foot`**, **`/usr/bin/grim`**, **`/usr/bin/wl-copy` / `/usr/bin/wl-paste`**, **`/usr/bin/fuzzel`**, nested **`osmund-wm --backend wayland`**, and **`~/.config/hypr/hyprland.conf`**.
 
 ---
 
-## Measured Benchmarks vs Live Hyprland `0.53.3` (Ubuntu 26.04.1 LTS, i7-13850HX)
+## Architecture
 
-See **[BENCHMARK.md](BENCHMARK.md)** for full methodology, v0.1 → v0.2 → v0.3 progression, and caveats.
-
-| Metric | `osmund-wm` v0.3 (Pure Bloodlang) | Live Hyprland `0.53.3` | Ratio |
-|---|---:|---:|---:|
-| Stripped binary (`--opt z` / `--opt 3`) | **486 KB** / **802 KB** | 9.97 MB | **12.4× – 20.5× smaller** |
-| Dynamic shared libraries (`ldd`) | **2** (`libc.so.6` + `ld-linux`) | 135 | **67.5× fewer** |
-| Runtime OS threads / Open FDs (idle) | **1 thread / 7 FDs** | 15 threads / 259 FDs | **15× / 37× fewer** |
-| Cold startup (1080p lazy-FB, 10 runs) | **4.82 ms** wall (**0.598 ms** internal) | ~400–1200+ ms | **>80× faster** |
-| Idle memory (both `--no-fb` & lazy-FB) | **0.88–0.92 MB PSS** / **199 KB priv dirty** | 26.04 MB PSS / 16.31 MB priv dirty | **~29× / 82× lower** |
-| 10 real Wayland clients (`--no-fb`) | **1.01 MB PSS** / **316 KB priv dirty** | — | **~12 KB/client** |
-| BSP/dwindle recompute (1 / 5 / 10 / 50 wins) | **0.082 / 0.228 / 0.404 / 1.808 µs** (p50) | — | Zero-alloc proven |
-| AVX2 SIMD partial-damage line (`946×24`) | **13.2 µs** p50 | GPU | 1,260× inside 60Hz |
-| AVX2 SIMD half-screen tile (`946×1060`) | **0.891 ms** p50 (~9 GB/s R+W) | GPU | Pure safe Bloodlang |
-| 20-client open/close churn stress | **0 FD leaks (`7 -> 7`)**, +20.5 KB delta | — | Linear-type proven |
-| Real `/usr/bin/foot` + 13 Hyprland configs | **Pass (`rc = 0`, 214 binds, SSD active)** | Pass | Full wire parity |
-| First-party Bloodlang MCP (`osmund-wm-mcp`) | **Pass (`rc = 0`, 15 tools, 5 resources, 690 KB)** | External | Built-in |
+| Module | Purpose |
+| --- | --- |
+| `wm/src/wl_wire.blood` & `wm/src/wl_server.blood` | 100% pure Bloodlang Wayland binary wire protocol & 39-global server (Wayland core, XDG shell/decorations/activation/output, `zwlr_layer_shell_v1`, real `zwlr_screencopy_manager_v1` with ref-counted linear `std.ReadMap` SHM pools, zero-copy `SCM_RIGHTS` clipboard across `wl_data_device`/`zwlr_data_control`/`ext_data_control`, `wp_fractional_scale_v1`, `wp_single_pixel_buffer_v1`, `ext_session_lock_v1`, `zwlr_virtual_pointer`/`zwp_virtual_keyboard`, Hyprland extensions). |
+| `wm/src/layout.blood` | `@budget(max_heap_allocs: 0)` proven **BSP/Dwindle** (`DwindleTree`) & **Master-Stack** (`MasterLayout`) engines + **Tabbed Window Groups** (`WindowGroup`), 2D directional focus/swap (`l/r/u/d`). |
+| `wm/src/regex.blood` & `wm/src/hypr_config.blood` | Pure Bloodlang DoS-safe regex matcher + full Hyprland 0.53 config parser (`windowrule { ... }`, `layerrule { ... }`, `windowrulev2`, recursive `source = ...`, `$var`, `monitor`, `env`, `workspace`, `exec-once`, `bind`/`bindl`/`binde`/`bindr`/`bindm`/`submap`, `dwindle`, `master`, `animations`, `decoration`, `group { groupbar }`, `input`). |
+| `wm/src/mods.blood` & `wm/src/theme.blood` | Full Hyprland rule pipeline (`monitor_w*F`/`monitor_h*F` math) + composable safe Bloodlang mods (`smart-gaps`, `auto-ssd`, `focus-history`, `animations`, `group-tabs`) + OSmund Admiralty Dark & White Cliffs of Dover Chalk palettes with division-free Q24 gradient borders. |
+| `wm/src/anim.blood` & `wm/src/render.blood` | 120 Hz VFR cubic-bezier animation engine + 4×-unrolled AVX2 `u32x8` clear, hybrid AVX2 `.all()` + division-free `div255` Porter-Duff `SrcOver` alpha blender, rounded gradient borders, `groupbar` strips, and software cursor. |
+| `wm/src/input.blood` & `wm/src/backend.blood` | Linux evdev keycode/modifier/keybind matcher + unified `Headless`, pure-Bloodlang `NestedWayland` client, and direct Linux kernel `DrmKms` + `evdev` backends. |
+| `wm/src/compositor.blood`, `wm/src/hypr_ipc.blood`, `wm/src/main.blood` | Multi-monitor + layer-shell exclusive-zone compositor state machine, single-threaded `epoll` event loop, real `/usr/bin/hyprctl` IPC + `.socket2.sock` live events. |
+| `wm/csrc/scm_rights.c` & `wm/src/os_unix.blood` | Minimal `libc`-only POSIX + Linux kernel UAPI shim (`SCM_RIGHTS`, `SO_PEERCRED`, `memfd_create`, `spawn`, direct `DRM_IOCTL_MODE_*`, `evdev` read). |
+| `wm_mcp/src/main.blood` | First-party Bloodlang `mcp` + `mcp.stdio` server (`21` tools, `7` resources). |
 
 ---
 
 ## Quick Start
 
 ```bash
-# Typecheck, lint (0 findings), and run all unit + zero-alloc @budget tests
-make check lint test
+# Build & verify everything (requires Bloodlang v0.0.26 in PATH)
+make check lint test build build-optz build-mcp
 
-# Build release compositor (--opt 3 and --opt z) + Bloodlang MCP server
-make build build-optz build-mcp
+# Run nested safely inside an existing Wayland desktop (Hyprland/Sway/GNOME):
+./build/osmund-wm --backend wayland --width 1280 --height 720 --config ~/.config/hypr/hyprland.conf
 
-# Run with existing Hyprland/Obuntu config
-./build/osmund-wm --config ~/.config/hypr/hyprland.conf --stats-json
+# Run bare-metal on a Linux TTY via direct DRM/KMS + evdev:
+./build/osmund-wm --backend drm --config ~/.config/hypr/hyprland.conf --run-exec-once
 
-# Microbenchmarks (layout, 1080p AVX2 clear, AVX2 partial-damage blit)
-./build/osmund-wm --bench-layout 10000
-./build/osmund-wm --bench-simd 500
-./build/osmund-wm --bench-damage 1000
+# Run headless for CI / remote / benchmarking:
+./build/osmund-wm --backend headless --socket wayland-osmund --config ~/.config/hypr/hyprland.conf
 
-# Full head-to-head E2E, Hyprland parity, MCP, and 20-client churn stress suite
-make client && python3 bench/run_benchmark.py
+# Control live via standard system hyprctl OR first-party Bloodlang MCP:
+HYPRLAND_INSTANCE_SIGNATURE=<sig> hyprctl -j clients
+HYPRLAND_INSTANCE_SIGNATURE=<sig> ./build/osmund-wm-mcp
 ```
+
+See [`BENCHMARK.md`](BENCHMARK.md) for complete head-to-head numbers and real-app verification results, and [`GOAL.md`](GOAL.md) for the completed v1.0 milestone checklist.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [`LICENSE`](LICENSE).

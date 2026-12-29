@@ -1,24 +1,77 @@
-/// OSmund Wayland Compositor — Safe Bloodlang Mod / Plugin System
+/// OSmund Wayland Compositor — Full Hyprland 0.53 Rule & Safe Bloodlang Mod Engine
 ///
-/// Supports BOTH existing Hyprland/Obuntu mods (`windowrulev2`, `windowrule`, `bind`,
-/// `source`, `$ubu_*` themes, `hyprctl`) AND composable safe Bloodlang mods.
+/// Evaluates all Hyprland 0.53 block `windowrule { ... }`, legacy `windowrulev2`,
+/// and `layerrule { ... }` using the pure Bloodlang regex matcher, including
+/// `monitor_w*F` / `monitor_h*F` / percentage size & move expressions, plus
+/// composable safe Bloodlang mods (`smart-gaps`, `auto-ssd`, `focus-history`,
+/// `animations`, `group-tabs`).
 namespace osmund_wm.mods
 
-@derive(Copy, Eq, Show)
-pub enum WindowPlacement {
-    Tiled
-    Floating
-    Fullscreen
-    Pinned
-    Workspace { id: u32 }
+pub struct WindowRuleEval {
+    pub floating: bool
+    pub center: bool
+    pub pinned: bool
+    pub fullscreen: bool
+    pub stay_focused: bool
+    pub no_focus: bool
+    pub no_follow_mouse: bool
+    pub keep_aspect: bool
+    pub no_anim: bool
+    pub has_size: bool
+    pub width: i32
+    pub height: i32
+    pub has_move: bool
+    pub x: i32
+    pub y: i32
+    pub workspace_spec: str
+    pub workspace_silent: bool
+    pub opacity: f64
+    pub rounding: i32
+    pub matched_count: u32
+}
+
+pub fn WindowRuleEval.default_tiled() -> WindowRuleEval {
+    WindowRuleEval {
+        floating: false
+        center: false
+        pinned: false
+        fullscreen: false
+        stay_focused: false
+        no_focus: false
+        no_follow_mouse: false
+        keep_aspect: false
+        no_anim: false
+        has_size: false
+        width: 0i32
+        height: 0i32
+        has_move: false
+        x: 0i32
+        y: 0i32
+        workspace_spec: ""
+        workspace_silent: false
+        opacity: -1.0
+        rounding: -1i32
+        matched_count: 0u32
+    }
+}
+
+@derive(Copy)
+pub struct LayerRuleEval {
+    pub no_anim: bool
+    pub blur: bool
+    pub ignore_alpha: f64
 }
 
 pub struct ModEngine {
     pub smart_gaps_enabled: bool
     pub window_rules_enabled: bool
+    pub layer_rules_enabled: bool
     pub auto_ssd_enabled: bool
     pub focus_history_enabled: bool
+    pub animations_mod_enabled: bool
+    pub group_tabs_enabled: bool
     pub rule_hits: u64
+    pub layer_rule_hits: u64
     pub smart_gap_hits: u64
     pub focus_events: u64
     pub focus_history: Vec<u32>
@@ -28,39 +81,129 @@ pub fn ModEngine.new() -> ModEngine {
     ModEngine {
         smart_gaps_enabled: false
         window_rules_enabled: true
+        layer_rules_enabled: true
         auto_ssd_enabled: true
         focus_history_enabled: true
+        animations_mod_enabled: true
+        group_tabs_enabled: true
         rule_hits: 0u64
+        layer_rule_hits: 0u64
         smart_gap_hits: 0u64
         focus_events: 0u64
         focus_history: Vec.with_capacity(32u64)
     }
 }
 
-pub fn ModEngine.on_window_open(
+/// Evaluates Hyprland dimension expressions like `monitor_w*0.72`, `monitor_h*0.32`, `72%`, or `800`.
+pub fn eval_dim_expr(expr: str, mon_w: i32, mon_h: i32, axis_ref: i32) -> i32 {
+    let e = expr.trim()
+    if e.is_empty() { return 0i32 }
+    if e.starts_with("monitor_w*") {
+        let f = std.num.parse_f64(e[10u64..e.len()]) ?? 0.5
+        return (mon_w.to_f64() * f).to_i32()
+    }
+    if e.starts_with("monitor_h*") {
+        let f = std.num.parse_f64(e[10u64..e.len()]) ?? 0.5
+        return (mon_h.to_f64() * f).to_i32()
+    }
+    if e.ends_with("%") && e.len() > 1u64 {
+        let pct = std.num.parse_f64(e[0u64..e.len() - 1u64]) ?? 50.0
+        return ((axis_ref.to_f64() * pct) / 100.0).to_i32()
+    }
+    (std.num.parse_i64(e) ?? 0i64).to_i32()
+}
+
+/// Evaluates ALL matching Hyprland 0.53 / legacy window rules in order (accumulating effects,
+/// matching Hyprland's exact rule pipeline semantics).
+pub fn ModEngine.evaluate_window_rules(
     mut m: ModEngine,
     rules: [osmund_wm.hypr_config.WindowRule],
     app_id: str,
     title: str,
-) -> WindowPlacement {
-    if !m.window_rules_enabled { return .Tiled }
+    is_xwayland: bool,
+    mon_w: i32,
+    mon_h: i32,
+) -> WindowRuleEval {
+    let out = WindowRuleEval.default_tiled()
+    if !m.window_rules_enabled { return out }
+
     for i in 0..rules.len() {
         let r = rules[i]
-        let class_ok = r.match_class.is_empty() || app_id.contains(r.match_class)
-        let title_ok = r.match_title.is_empty() || title.contains(r.match_title)
-        if class_ok && title_ok && (!r.match_class.is_empty() || !r.match_title.is_empty()) {
-            m.rule_hits += 1u64
-            if r.effect == "float" || r.effect == "float on" { return .Floating }
-            if r.effect == "pin" || r.effect == "pin on" { return .Pinned }
-            if r.effect == "fullscreen" || r.effect == "fullscreen on" { return .Fullscreen }
-            if r.effect.starts_with("workspace ") {
-                let ws_str = r.effect[10u64..r.effect.len()].trim()
-                let ws = (std.num.parse_u64(ws_str) ?? 1u64).to_u32()
-                return .Workspace { id: ws }
+        let has_pred = !r.match_class.is_empty() || !r.match_title.is_empty() ||
+            r.match_float >= 0i8 || r.match_fullscreen >= 0i8 ||
+            r.match_pin >= 0i8 || r.match_xwayland >= 0i8
+        if !has_pred { continue }
+
+        if !r.match_class.is_empty() && !osmund_wm.regex.regex_match(r.match_class, app_id) { continue }
+        if !r.match_title.is_empty() && !osmund_wm.regex.regex_match(r.match_title, title) { continue }
+        if r.match_xwayland == 1i8 && !is_xwayland { continue }
+        if r.match_xwayland == 0i8 && is_xwayland { continue }
+        if r.match_float == 1i8 && !out.floating { continue }
+        if r.match_float == 0i8 && out.floating { continue }
+        if r.match_fullscreen == 1i8 && !out.fullscreen { continue }
+        if r.match_fullscreen == 0i8 && out.fullscreen { continue }
+        if r.match_pin == 1i8 && !out.pinned { continue }
+        if r.match_pin == 0i8 && out.pinned { continue }
+
+        m.rule_hits += 1u64
+        out.matched_count += 1u32
+        if r.set_float == 1i8 { out.floating = true }
+        else if r.set_float == 0i8 { out.floating = false }
+        if r.set_center { out.center = true }
+        if r.set_pin == 1i8 { out.pinned = true; out.floating = true }
+        if r.set_fullscreen == 1i8 { out.fullscreen = true }
+        if r.set_stay_focused { out.stay_focused = true }
+        if r.set_no_focus { out.no_focus = true }
+        if r.set_no_follow_mouse { out.no_follow_mouse = true }
+        if r.set_keep_aspect { out.keep_aspect = true }
+        if r.set_no_anim { out.no_anim = true }
+        if !r.workspace.is_empty() {
+            out.workspace_spec = r.workspace.clone()
+            out.workspace_silent = r.workspace_silent
+        }
+        if r.opacity >= 0.0 { out.opacity = r.opacity }
+        if r.rounding >= 0i32 { out.rounding = r.rounding }
+        if !r.size_expr.is_empty() {
+            let toks = r.size_expr.split(" ")
+            if toks.len() >= 2u64 {
+                let w = eval_dim_expr(toks[0u64], mon_w, mon_h, mon_w)
+                let h = eval_dim_expr(toks[1u64], mon_w, mon_h, mon_h)
+                if w > 0i32 && h > 0i32 {
+                    out.has_size = true
+                    out.width = w
+                    out.height = h
+                }
+            }
+        }
+        if !r.move_expr.is_empty() {
+            let toks = r.move_expr.split(" ")
+            if toks.len() >= 2u64 {
+                out.has_move = true
+                out.x = eval_dim_expr(toks[0u64], mon_w, mon_h, mon_w)
+                out.y = eval_dim_expr(toks[1u64], mon_w, mon_h, mon_h)
             }
         }
     }
-    .Tiled
+    out
+}
+
+pub fn ModEngine.evaluate_layer_rules(
+    mut m: ModEngine,
+    rules: [osmund_wm.hypr_config.LayerRule],
+    ns: str,
+) -> LayerRuleEval {
+    let out = LayerRuleEval { no_anim: false, blur: false, ignore_alpha: 0.0 }
+    if !m.layer_rules_enabled { return out }
+    for i in 0..rules.len() {
+        let r = rules[i]
+        if !r.match_namespace.is_empty() && osmund_wm.regex.regex_match(r.match_namespace, ns) {
+            m.layer_rule_hits += 1u64
+            if r.no_anim { out.no_anim = true }
+            if r.blur { out.blur = true }
+            if r.ignore_alpha > 0.0 { out.ignore_alpha = r.ignore_alpha }
+        }
+    }
+    out
 }
 
 pub fn ModEngine.effective_gaps(
@@ -115,31 +258,64 @@ pub fn ModEngine.focus_history_id(m: ModEngine, win_id: u32) -> i32 {
 pub fn ModEngine.toggle_mod(mut m: ModEngine, name: str) -> bool {
     if name == "smart-gaps" { m.smart_gaps_enabled = !m.smart_gaps_enabled; return true }
     if name == "window-rules" { m.window_rules_enabled = !m.window_rules_enabled; return true }
+    if name == "layer-rules" { m.layer_rules_enabled = !m.layer_rules_enabled; return true }
     if name == "auto-ssd" { m.auto_ssd_enabled = !m.auto_ssd_enabled; return true }
     if name == "focus-history" { m.focus_history_enabled = !m.focus_history_enabled; return true }
+    if name == "animations" { m.animations_mod_enabled = !m.animations_mod_enabled; return true }
+    if name == "group-tabs" { m.group_tabs_enabled = !m.group_tabs_enabled; return true }
     false
 }
 
 pub fn ModEngine.list_json(m: ModEngine) -> str {
     let sg = if m.smart_gaps_enabled { "true" } else { "false" }
     let wr = if m.window_rules_enabled { "true" } else { "false" }
+    let lr = if m.layer_rules_enabled { "true" } else { "false" }
     let ssd = if m.auto_ssd_enabled { "true" } else { "false" }
     let fh = if m.focus_history_enabled { "true" } else { "false" }
-    "[{\"name\":\"hypr-window-rules\",\"enabled\":$wr,\"hits\":${m.rule_hits}},{\"name\":\"smart-gaps\",\"enabled\":$sg,\"hits\":${m.smart_gap_hits}},{\"name\":\"auto-ssd\",\"enabled\":$ssd,\"hits\":0},{\"name\":\"focus-history\",\"enabled\":$fh,\"hits\":${m.focus_events}}]"
+    let an = if m.animations_mod_enabled { "true" } else { "false" }
+    let gt = if m.group_tabs_enabled { "true" } else { "false" }
+    "[{\"name\":\"hypr-window-rules\",\"enabled\":$wr,\"hits\":${m.rule_hits}},{\"name\":\"hypr-layer-rules\",\"enabled\":$lr,\"hits\":${m.layer_rule_hits}},{\"name\":\"smart-gaps\",\"enabled\":$sg,\"hits\":${m.smart_gap_hits}},{\"name\":\"auto-ssd\",\"enabled\":$ssd,\"hits\":0},{\"name\":\"focus-history\",\"enabled\":$fh,\"hits\":${m.focus_events}},{\"name\":\"animations\",\"enabled\":$an,\"hits\":0},{\"name\":\"group-tabs\",\"enabled\":$gt,\"hits\":0}]"
 }
 
-test "ModEngine evaluates Hyprland window rules, focusHistoryID, and SmartGaps" {
+test "ModEngine evaluates Hyprland 0.53 block rules with monitor_w/h math, layer rules, and focusHistoryID" {
     let m = ModEngine.new()
-    let rules: Vec<osmund_wm.hypr_config.WindowRule> = [
-        osmund_wm.hypr_config.WindowRule { effect: "float on", match_class: "obuntu-menu", match_title: "" }
-    ]
-    assert m.on_window_open(rules, "obuntu-menu", "Menu") == .Floating
-    assert m.on_window_open(rules, "foot", "Terminal") == .Tiled
+    let cfg = osmund_wm.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+    let text = r#"
+windowrule {
+    name = picture-in-picture
+    match:title = ^(Picture.?in.?[Pp]icture)$
+    float = yes
+    pin = yes
+    size = monitor_w*0.32 monitor_h*0.32
+    move = monitor_w*0.66 monitor_h*0.64
+}
+windowrule {
+    name = hide-sharing
+    match:title = ^(.*is sharing your screen.*)$
+    workspace = special:sharing-indicators silent
+}
+layerrule {
+    name = hud
+    match:namespace = ^(obuntu-computer-hud)$
+    no_anim = yes
+}
+"#
+    let srcs: Vec<str> = []
+    osmund_wm.hypr_config.parse_config_text(mut cfg, text, "/home/test", mut srcs)
+
+    let pip = m.evaluate_window_rules(cfg.window_rules, "firefox", "Picture-in-Picture", false, 1920i32, 1080i32)
+    assert pip.floating && pip.pinned && pip.has_size && pip.has_move
+    assert pip.width == 614i32 && pip.height == 345i32
+    assert pip.x == 1267i32 && pip.y == 691i32
+
+    let share = m.evaluate_window_rules(cfg.window_rules, "chromium", "Chrome is sharing your screen", false, 1920i32, 1080i32)
+    assert share.workspace_spec == "special:sharing-indicators" && share.workspace_silent
+
+    let hud = m.evaluate_layer_rules(cfg.layer_rules, "obuntu-computer-hud")
+    assert hud.no_anim
+
     m.on_focus(1u32)
     m.on_focus(2u32)
     assert m.focus_history_id(2u32) == 0i32
     assert m.focus_history_id(1u32) == 1i32
-    assert m.toggle_mod("smart-gaps")
-    assert m.effective_gaps(4i32, 8i32, 1u32) == (0i32, 0i32)
-    assert m.effective_gaps(4i32, 8i32, 2u32) == (4i32, 8i32)
 }

@@ -1,13 +1,14 @@
-/// Existing Hyprland / Obuntu Configuration & Mod Rule Loader (100% Pure Safe Bloodlang)
+/// Full Hyprland 0.53 / Obuntu Configuration & Mod Rule Loader (100% Pure Safe Bloodlang)
 ///
-/// Parses real `~/.config/hypr/hyprland.conf` and sourced files (`source = ...`):
-///  - `$variable = value` substitution (sorted longest-key-first so `$ubu_accent2` precedes `$ubu_accent`)
-///  - `general { gaps_in, gaps_out, border_size, col.active_border, col.inactive_border, layout }`
-///  - `decoration { rounding }`
-///  - `input { kb_layout, repeat_rate, repeat_delay, follow_mouse }`
-///  - `bind` / `bindl` / `binde` / `bindm` (with Obuntu `# @desc: Category | Description` metadata)
-///  - `windowrule` / `windowrulev2` (both `class:...` and Hyprland 0.53+ `match:class ...` syntax)
-///  - `exec-once`
+/// Parses real `~/.config/hypr/hyprland.conf` and all recursively `source`d files:
+///  - `$variable = value` substitution (longest-key-first so `$ubu_accent2` beats `$ubu_accent`)
+///  - Nested blocks: `general`, `decoration { shadow, blur }`, `animations`, `dwindle`, `master`,
+///    `group { groupbar }`, `input { touchpad }`, `misc`, `cursor`, `xwayland`
+///  - Hyprland 0.53 block syntax: `windowrule { name, match:*, float, center, size, move, pin, ... }`
+///    and `layerrule { name, match:namespace, no_anim, blur, ignore_alpha }`
+///  - Legacy single-line `windowrulev2`, `windowrule`, `layerrule`
+///  - `monitor = ...`, `env = KEY,VAL`, `workspace = ...`, `exec-once`, `exec`
+///  - `bind`, `bindl`, `binde`, `bindr`, `bindm`, `bindel`, `unbind`, `submap`
 namespace osmund_wm.hypr_config
 
 pub const MOD_SHIFT: u32 = 1u32
@@ -21,44 +22,259 @@ pub struct KeyBind {
     pub dispatcher: str
     pub arg: str
     pub desc: str
+    pub submap: str
+    pub locked: bool
+    pub repeat: bool
+    pub release: bool
+    pub mouse: bool
 }
 
+pub struct MonitorConfig {
+    pub name: str
+    pub desc: str
+    pub width: i32
+    pub height: i32
+    pub refresh_mhz: i32
+    pub x: i32
+    pub y: i32
+    pub scale_120: u32
+    pub transform: i32
+    pub disabled: bool
+}
+
+pub struct BezierCurve {
+    pub name: str
+    pub x1: f64
+    pub y1: f64
+    pub x2: f64
+    pub y2: f64
+}
+
+pub struct AnimationSpec {
+    pub name: str
+    pub enabled: bool
+    pub speed_ds: f64
+    pub bezier: str
+    pub style: str
+}
+
+/// Tri-state matcher for bool predicates (`-1` = unset, `0` = false, `1` = true).
 pub struct WindowRule {
-    pub effect: str
+    pub name: str
     pub match_class: str
     pub match_title: str
+    pub match_float: i8
+    pub match_fullscreen: i8
+    pub match_pin: i8
+    pub match_xwayland: i8
+    pub set_float: i8
+    pub set_center: bool
+    pub set_pin: i8
+    pub set_fullscreen: i8
+    pub set_stay_focused: bool
+    pub set_no_focus: bool
+    pub set_no_follow_mouse: bool
+    pub set_keep_aspect: bool
+    pub set_no_anim: bool
+    pub suppress_event: str
+    pub workspace: str
+    pub workspace_silent: bool
+    pub size_expr: str
+    pub move_expr: str
+    pub opacity: f64
+    pub rounding: i32
+}
+
+pub fn WindowRule.empty() -> WindowRule {
+    WindowRule {
+        name: ""
+        match_class: ""
+        match_title: ""
+        match_float: -1i8
+        match_fullscreen: -1i8
+        match_pin: -1i8
+        match_xwayland: -1i8
+        set_float: -1i8
+        set_center: false
+        set_pin: -1i8
+        set_fullscreen: -1i8
+        set_stay_focused: false
+        set_no_focus: false
+        set_no_follow_mouse: false
+        set_keep_aspect: false
+        set_no_anim: false
+        suppress_event: ""
+        workspace: ""
+        workspace_silent: false
+        size_expr: ""
+        move_expr: ""
+        opacity: -1.0
+        rounding: -1i32
+    }
+}
+
+pub struct LayerRule {
+    pub name: str
+    pub match_namespace: str
+    pub no_anim: bool
+    pub blur: bool
+    pub ignore_alpha: f64
+}
+
+pub fn LayerRule.empty() -> LayerRule {
+    LayerRule {
+        name: ""
+        match_namespace: ""
+        no_anim: false
+        blur: false
+        ignore_alpha: 0.0
+    }
+}
+
+pub struct EnvVar {
+    pub key: str
+    pub value: str
+}
+
+pub struct WorkspaceRule {
+    pub selector: str
+    pub monitor: str
+    pub default_name: str
+    pub gaps_in: i32
+    pub gaps_out: i32
+    pub border_size: i32
+    pub rounding: i32
+    pub persistent: bool
 }
 
 pub struct HyprConfig {
     pub palette: osmund_wm.theme.Palette
     pub layout_name: str
     pub kb_layout: str
+    pub kb_variant: str
+    pub kb_options: str
     pub repeat_rate: i32
     pub repeat_delay: i32
     pub follow_mouse: i32
+    pub sensitivity: f64
+    pub natural_scroll: bool
+    pub tap_to_click: bool
+    pub resize_on_border: bool
+    pub allow_tearing: bool
+    // Decoration
+    pub active_opacity: f64
+    pub inactive_opacity: f64
+    pub shadow_enabled: bool
+    pub blur_enabled: bool
+    pub blur_size: i32
+    pub blur_passes: i32
+    // Dwindle
+    pub dwindle_pseudotile: bool
+    pub dwindle_preserve_split: bool
+    pub dwindle_smart_split: bool
+    pub dwindle_force_split: i32
+    // Master
+    pub master_new_status: str
+    pub master_mfact: f64
+    pub master_orientation: str
+    // Group & groupbar
+    pub group_border_active: u32
+    pub group_border_inactive: u32
+    pub groupbar_enabled: bool
+    pub groupbar_height: i32
+    pub groupbar_active_bg: u32
+    pub groupbar_inactive_bg: u32
+    pub groupbar_text_color: u32
+    // Animations
+    pub animations_enabled: bool
+    pub beziers: Vec<BezierCurve>
+    pub animations: Vec<AnimationSpec>
+    // Misc & cursor
+    pub vfr: bool
+    pub vrr: i32
+    pub focus_on_activate: bool
+    pub cursor_no_warps: bool
+    // Collections
     pub vars: Map<str, str>
+    pub envs: Vec<EnvVar>
+    pub monitors: Vec<MonitorConfig>
+    pub workspace_rules: Vec<WorkspaceRule>
     pub binds: Vec<KeyBind>
     pub window_rules: Vec<WindowRule>
+    pub layer_rules: Vec<LayerRule>
     pub exec_once: Vec<str>
+    pub exec_always: Vec<str>
     pub sources_loaded: u32
 }
 
 pub fn HyprConfig.default_osmund(kind: osmund_wm.theme.ThemeKind) -> HyprConfig {
+    let pal = osmund_wm.theme.palette_for(kind)
     let cfg = HyprConfig {
-        palette: osmund_wm.theme.palette_for(kind)
+        palette: pal
         layout_name: "dwindle"
         kb_layout: "gb"
+        kb_variant: ""
+        kb_options: ""
         repeat_rate: 40i32
         repeat_delay: 250i32
         follow_mouse: 2i32
+        sensitivity: 0.0
+        natural_scroll: true
+        tap_to_click: true
+        resize_on_border: true
+        allow_tearing: false
+        active_opacity: 1.0
+        inactive_opacity: 1.0
+        shadow_enabled: false
+        blur_enabled: false
+        blur_size: 4i32
+        blur_passes: 1i32
+        dwindle_pseudotile: true
+        dwindle_preserve_split: true
+        dwindle_smart_split: false
+        dwindle_force_split: 2i32
+        master_new_status: "master"
+        master_mfact: 0.55
+        master_orientation: "left"
+        group_border_active: pal.active_border_a
+        group_border_inactive: pal.inactive_border
+        groupbar_enabled: true
+        groupbar_height: 20i32
+        groupbar_active_bg: 0xFF1E3E82u32
+        groupbar_inactive_bg: pal.bg
+        groupbar_text_color: pal.fg
+        animations_enabled: true
+        beziers: [
+            BezierCurve { name: "default", x1: 0.22, y1: 1.0, x2: 0.36, y2: 1.0 },
+            BezierCurve { name: "linear", x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 },
+        ]
+        animations: [
+            AnimationSpec { name: "windows", enabled: true, speed_ds: 2.0, bezier: "default", style: "slide" },
+            AnimationSpec { name: "fade", enabled: true, speed_ds: 1.5, bezier: "default", style: "" },
+            AnimationSpec { name: "workspaces", enabled: true, speed_ds: 2.0, bezier: "default", style: "slide" },
+        ]
+        vfr: true
+        vrr: 1i32
+        focus_on_activate: true
+        cursor_no_warps: true
         vars: Map.new()
+        envs: Vec.new()
+        monitors: Vec.new()
+        workspace_rules: Vec.new()
         binds: Vec.new()
         window_rules: Vec.new()
+        layer_rules: Vec.new()
         exec_once: Vec.new()
+        exec_always: Vec.new()
         sources_loaded: 0u32
     }
     cfg.vars.insert("$$mod", "SUPER")
     cfg
+}
+
+priv fn parse_bool(val: str) -> bool {
+    let v = val.trim()
+    v == "true" || v == "yes" || v == "on" || v == "1"
 }
 
 priv fn expand_vars(vars: Map<str, str>, input: str) -> str {
@@ -79,7 +295,7 @@ priv fn expand_vars(vars: Map<str, str>, input: str) -> str {
     out
 }
 
-priv fn parse_mod_mask(raw: str) -> u32 {
+pub fn parse_mod_mask(raw: str) -> u32 {
     let mask = 0u32
     let upper = raw.trim()
     if upper.contains("SUPER") || upper.contains("MOD4") || upper.contains("LOGO") { mask |= MOD_SUPER }
@@ -103,30 +319,164 @@ priv fn expand_tilde(path: str, home: str) -> str {
     path.clone()
 }
 
-priv fn strip_regex_anchors(raw: str) -> str {
-    let s = raw.trim()
-    if s.starts_with("^(") && s.ends_with(")$$") && s.len() > 4u64 {
-        return s[2u64..s.len() - 2u64].clone()
+priv fn parse_monitor_line(val: str) -> MonitorConfig {
+    let parts = val.split(",")
+    let m = MonitorConfig {
+        name: ""
+        desc: ""
+        width: 0i32
+        height: 0i32
+        refresh_mhz: 60000i32
+        x: 0i32
+        y: 0i32
+        scale_120: 120u32
+        transform: 0i32
+        disabled: false
     }
-    let start = if s.starts_with("^") && s.len() > 1u64 { 1u64 } else { 0u64 }
-    let end = if s.ends_with("$$") && s.len() > start + 1u64 { s.len() - 1u64 } else { s.len() }
-    s[start..end].clone()
+    if parts.len() >= 1u64 {
+        let n = parts[0u64].trim()
+        if n.starts_with("desc:") {
+            m.desc = n[5u64..n.len()].trim()
+        } else {
+            m.name = n
+        }
+    }
+    if parts.len() >= 2u64 {
+        let mode = parts[1u64].trim()
+        if mode == "disable" {
+            m.disabled = true
+            return m
+        }
+        if mode != "preferred" && mode != "highres" && mode != "highrr" {
+            let at_idx = mode.find("@") ?? mode.len()
+            let res = mode[0u64..at_idx]
+            let x_idx = res.find("x") ?? res.len()
+            if x_idx < res.len() {
+                m.width = (std.num.parse_i64(res[0u64..x_idx]) ?? 0i64).to_i32()
+                m.height = (std.num.parse_i64(res[x_idx + 1u64..res.len()]) ?? 0i64).to_i32()
+            }
+            if at_idx + 1u64 < mode.len() {
+                let hz = std.num.parse_f64(mode[at_idx + 1u64..mode.len()]) ?? 60.0
+                m.refresh_mhz = (hz * 1000.0).to_i32()
+            }
+        }
+    }
+    if parts.len() >= 3u64 {
+        let pos = parts[2u64].trim()
+        let x_idx = pos.find("x") ?? pos.len()
+        if x_idx < pos.len() && !pos.starts_with("auto") {
+            m.x = (std.num.parse_i64(pos[0u64..x_idx]) ?? 0i64).to_i32()
+            m.y = (std.num.parse_i64(pos[x_idx + 1u64..pos.len()]) ?? 0i64).to_i32()
+        }
+    }
+    if parts.len() >= 4u64 {
+        let sc = parts[3u64].trim()
+        if sc != "auto" {
+            let f = std.num.parse_f64(sc) ?? 1.0
+            let s120 = (f * 120.0 + 0.5).to_i64()
+            m.scale_120 = std.num.clamp(s120, 60i64, 480i64).to_u32()
+        }
+    }
+    // Optional trailing key,val pairs like `, transform, 1`
+    let i = 4u64
+    while i + 1u64 < parts.len() {
+        let k = parts[i].trim()
+        let v = parts[i + 1u64].trim()
+        if k == "transform" {
+            m.transform = (std.num.parse_i64(v) ?? 0i64).to_i32()
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    m
+}
+
+priv fn apply_rule_effect(mut rule: WindowRule, eff: str) {
+    let e = eff.trim()
+    if e == "float" || e == "float on" || e == "float yes" {
+        rule.set_float = 1i8
+    } else if e == "tile" || e == "float off" || e == "float no" {
+        rule.set_float = 0i8
+    } else if e == "center" || e == "center on" || e == "center 1" {
+        rule.set_center = true
+    } else if e == "pin" || e == "pin on" {
+        rule.set_pin = 1i8
+    } else if e == "fullscreen" || e == "fullscreen on" {
+        rule.set_fullscreen = 1i8
+    } else if e == "stayfocused" || e == "stay_focused" {
+        rule.set_stay_focused = true
+    } else if e == "nofocus" || e == "no_focus" {
+        rule.set_no_focus = true
+    } else if e == "noanim" || e == "no_anim" {
+        rule.set_no_anim = true
+    } else if e.starts_with("workspace ") {
+        let rest = e[10u64..e.len()].trim()
+        if rest.ends_with(" silent") {
+            rule.workspace = rest[0u64..rest.len() - 7u64].trim()
+            rule.workspace_silent = true
+        } else {
+            rule.workspace = rest
+        }
+    } else if e.starts_with("size ") {
+        rule.size_expr = e[5u64..e.len()].trim()
+    } else if e.starts_with("move ") {
+        rule.move_expr = e[5u64..e.len()].trim()
+    } else if e.starts_with("opacity ") {
+        let tok = e[8u64..e.len()].trim().split(" ")[0u64]
+        rule.opacity = std.num.parse_f64(tok) ?? -1.0
+    } else if e.starts_with("suppressevent ") {
+        rule.suppress_event = e[14u64..e.len()].trim()
+    }
+}
+
+priv fn section_path(stack: [str]) -> str {
+    if stack.is_empty() { return "" }
+    let out = stack[0u64].clone()
+    for i in 1..stack.len() {
+        out.push(":")
+        out.push(stack[i])
+    }
+    out
 }
 
 /// Parses one Hyprland config text into `cfg`, collecting any `source = ...` paths into `pending_sources`.
 pub fn parse_config_text(mut cfg: HyprConfig, text: str, home: str, mut pending_sources: Vec<str>) {
-    let section = ""
+    let stack: Vec<str> = Vec.with_capacity(8u64)
+    let cur_submap = ""
+    let in_winrule = false
+    let cur_winrule = WindowRule.empty()
+    let in_layerrule = false
+    let cur_layerrule = LayerRule.empty()
+
     let lines = text.lines()
     for i in 0..lines.len() {
         let (body, comment) = split_comment(lines[i])
         if body.is_empty() { continue }
 
         if body.ends_with("{") {
-            section = body[0u64..body.len() - 1u64].trim()
+            let name = body[0u64..body.len() - 1u64].trim()
+            stack.push(name.clone())
+            if name == "windowrule" && stack.len() == 1u64 {
+                in_winrule = true
+                cur_winrule = WindowRule.empty()
+            } else if name == "layerrule" && stack.len() == 1u64 {
+                in_layerrule = true
+                cur_layerrule = LayerRule.empty()
+            }
             continue
         }
         if body == "}" {
-            section = ""
+            if in_winrule && stack.len() == 1u64 {
+                cfg.window_rules.push(move cur_winrule)
+                cur_winrule = WindowRule.empty()
+                in_winrule = false
+            } else if in_layerrule && stack.len() == 1u64 {
+                cfg.layer_rules.push(move cur_layerrule)
+                cur_layerrule = LayerRule.empty()
+                in_layerrule = false
+            }
+            if !stack.is_empty() { let _ = try { let _ = stack.pop()?; true } catch { _ => false } }
             continue
         }
 
@@ -141,108 +491,348 @@ pub fn parse_config_text(mut cfg: HyprConfig, text: str, home: str, mut pending_
             continue
         }
 
+        // Inside Hyprland 0.53 `windowrule { ... }` block
+        if in_winrule {
+            if key == "name" { cur_winrule.name = val }
+            else if key == "match:class" { cur_winrule.match_class = val }
+            else if key == "match:title" { cur_winrule.match_title = val }
+            else if key == "match:float" { cur_winrule.match_float = if parse_bool(val) { 1i8 } else { 0i8 } }
+            else if key == "match:fullscreen" { cur_winrule.match_fullscreen = if parse_bool(val) { 1i8 } else { 0i8 } }
+            else if key == "match:pin" { cur_winrule.match_pin = if parse_bool(val) { 1i8 } else { 0i8 } }
+            else if key == "match:xwayland" { cur_winrule.match_xwayland = if parse_bool(val) { 1i8 } else { 0i8 } }
+            else if key == "float" { cur_winrule.set_float = if parse_bool(val) { 1i8 } else { 0i8 } }
+            else if key == "center" { cur_winrule.set_center = parse_bool(val) }
+            else if key == "pin" { cur_winrule.set_pin = if parse_bool(val) { 1i8 } else { 0i8 } }
+            else if key == "fullscreen" { cur_winrule.set_fullscreen = if parse_bool(val) { 1i8 } else { 0i8 } }
+            else if key == "stay_focused" { cur_winrule.set_stay_focused = parse_bool(val) }
+            else if key == "no_focus" { cur_winrule.set_no_focus = parse_bool(val) }
+            else if key == "no_follow_mouse" { cur_winrule.set_no_follow_mouse = parse_bool(val) }
+            else if key == "keep_aspect_ratio" { cur_winrule.set_keep_aspect = parse_bool(val) }
+            else if key == "no_anim" { cur_winrule.set_no_anim = parse_bool(val) }
+            else if key == "suppress_event" { cur_winrule.suppress_event = val }
+            else if key == "size" { cur_winrule.size_expr = val }
+            else if key == "move" { cur_winrule.move_expr = val }
+            else if key == "opacity" {
+                let tok = val.split(" ")[0u64]
+                cur_winrule.opacity = std.num.parse_f64(tok) ?? -1.0
+            } else if key == "rounding" {
+                cur_winrule.rounding = (std.num.parse_i64(val) ?? -1i64).to_i32()
+            } else if key == "workspace" {
+                if val.ends_with(" silent") {
+                    cur_winrule.workspace = val[0u64..val.len() - 7u64].trim()
+                    cur_winrule.workspace_silent = true
+                } else {
+                    cur_winrule.workspace = val
+                }
+            }
+            continue
+        }
+
+        // Inside Hyprland 0.53 `layerrule { ... }` block
+        if in_layerrule {
+            if key == "name" { cur_layerrule.name = val }
+            else if key == "match:namespace" { cur_layerrule.match_namespace = val }
+            else if key == "no_anim" { cur_layerrule.no_anim = parse_bool(val) }
+            else if key == "blur" { cur_layerrule.blur = parse_bool(val) }
+            else if key == "ignore_alpha" { cur_layerrule.ignore_alpha = std.num.parse_f64(val) ?? 0.0 }
+            continue
+        }
+
+        let sec = section_path(stack)
+
         if key == "source" {
             let p = expand_tilde(val, home)
             if !p.is_empty() { pending_sources.push(p) }
             continue
         }
-
+        if key == "submap" {
+            cur_submap = if val == "reset" { "" } else { val }
+            continue
+        }
+        if key == "env" || key == "envd" {
+            let comma = val.find(",") ?? val.len()
+            if comma < val.len() {
+                cfg.envs.push(EnvVar {
+                    key: val[0u64..comma].trim()
+                    value: val[comma + 1u64..val.len()].trim()
+                })
+            }
+            continue
+        }
+        if key == "monitor" {
+            cfg.monitors.push(parse_monitor_line(val))
+            continue
+        }
+        if key == "workspace" && sec.is_empty() {
+            let parts = val.split(",")
+            if parts.len() >= 1u64 {
+                let wr = WorkspaceRule {
+                    selector: parts[0u64].trim()
+                    monitor: ""
+                    default_name: ""
+                    gaps_in: -1i32
+                    gaps_out: -1i32
+                    border_size: -1i32
+                    rounding: -1i32
+                    persistent: false
+                }
+                for pi in 1..parts.len() {
+                    let p = parts[pi].trim()
+                    if p.starts_with("monitor:") { wr.monitor = p[8u64..p.len()].trim() }
+                    else if p.starts_with("defaultName:") { wr.default_name = p[12u64..p.len()].trim() }
+                    else if p.starts_with("gapsin:") { wr.gaps_in = (std.num.parse_i64(p[7u64..p.len()]) ?? -1i64).to_i32() }
+                    else if p.starts_with("gapsout:") { wr.gaps_out = (std.num.parse_i64(p[8u64..p.len()]) ?? -1i64).to_i32() }
+                    else if p.starts_with("bordersize:") { wr.border_size = (std.num.parse_i64(p[11u64..p.len()]) ?? -1i64).to_i32() }
+                    else if p.starts_with("persistent:") { wr.persistent = parse_bool(p[11u64..p.len()]) }
+                }
+                cfg.workspace_rules.push(move wr)
+            }
+            continue
+        }
         if key == "exec-once" {
             cfg.exec_once.push(val)
             continue
         }
+        if key == "exec" {
+            cfg.exec_always.push(val)
+            continue
+        }
 
-        if key == "bind" || key == "bindl" || key == "binde" || key == "bindm" {
+        if key == "unbind" {
+            let parts = val.split(",")
+            if parts.len() >= 2u64 {
+                let um = parse_mod_mask(parts[0u64])
+                let uk = parts[1u64].trim()
+                let bi = 0u64
+                while bi < cfg.binds.len() {
+                    if cfg.binds[bi].mods == um && cfg.binds[bi].key == uk && cfg.binds[bi].submap == cur_submap {
+                        let _ = try { let _ = cfg.binds.remove(bi)?; true } catch { _ => false }
+                    } else {
+                        bi += 1u64
+                    }
+                }
+            }
+            continue
+        }
+
+        if key.starts_with("bind") && sec.is_empty() {
+            let flags = key[4u64..key.len()]
             let parts = val.split(",")
             if parts.len() >= 3u64 {
                 let mods = parse_mod_mask(parts[0u64])
                 let bkey = parts[1u64].trim()
                 let disp = parts[2u64].trim()
-                let arg = if parts.len() >= 4u64 { parts[3u64].trim() } else { "" }
+                // Join any remaining comma-separated arguments verbatim (e.g., `sendshortcut, CTRL, Insert,`)
+                let arg = ""
+                if parts.len() >= 4u64 {
+                    arg = parts[3u64].trim()
+                    for pi in 4..parts.len() {
+                        arg.push(", ")
+                        arg.push(parts[pi].trim())
+                    }
+                }
                 let desc = if comment.starts_with("@desc:") {
                     comment[6u64..comment.len()].trim()
                 } else {
                     ""
                 }
-                cfg.binds.push(KeyBind { mods: mods, key: bkey, dispatcher: disp, arg: arg, desc: desc })
+                cfg.binds.push(KeyBind {
+                    mods: mods
+                    key: bkey
+                    dispatcher: disp
+                    arg: arg
+                    desc: desc
+                    submap: cur_submap.clone()
+                    locked: flags.contains("l")
+                    repeat: flags.contains("e")
+                    release: flags.contains("r")
+                    mouse: flags.contains("m")
+                })
             }
             continue
         }
 
+        // Legacy single-line `windowrule` / `windowrulev2`
         if key == "windowrule" || key == "windowrulev2" {
             let parts = val.split(",")
             if parts.len() >= 2u64 {
-                let eff = ""
-                let cls = ""
-                let ttl = ""
+                let rule = WindowRule.empty()
                 for p_i in 0..parts.len() {
                     let cond = parts[p_i].trim()
                     if cond.starts_with("match:class ") {
-                        cls = strip_regex_anchors(cond[12u64..cond.len()])
+                        rule.match_class = cond[12u64..cond.len()].trim()
                     } else if cond.starts_with("match:title ") {
-                        ttl = strip_regex_anchors(cond[12u64..cond.len()])
+                        rule.match_title = cond[12u64..cond.len()].trim()
                     } else if cond.starts_with("class:") {
-                        cls = strip_regex_anchors(cond[6u64..cond.len()])
+                        rule.match_class = cond[6u64..cond.len()].trim()
                     } else if cond.starts_with("title:") {
-                        ttl = strip_regex_anchors(cond[6u64..cond.len()])
-                    } else if eff.is_empty() {
-                        eff = cond
+                        rule.match_title = cond[6u64..cond.len()].trim()
+                    } else {
+                        apply_rule_effect(mut rule, cond)
                     }
                 }
-                if !eff.is_empty() {
-                    cfg.window_rules.push(WindowRule { effect: eff, match_class: cls, match_title: ttl })
-                }
+                cfg.window_rules.push(move rule)
             }
             continue
         }
 
-        if section == "general" || key.starts_with("general:") {
-            let k = if key.starts_with("general:") { key[8u64..key.len()].trim() } else { key }
-            if k == "gaps_in" {
-                cfg.palette.gaps_in = (std.num.parse_i64(val) ?? cfg.palette.gaps_in.to_i64()).to_i32()
-            } else if k == "gaps_out" {
-                cfg.palette.gaps_out = (std.num.parse_i64(val) ?? cfg.palette.gaps_out.to_i64()).to_i32()
-            } else if k == "border_size" {
-                cfg.palette.border_size = (std.num.parse_i64(val) ?? cfg.palette.border_size.to_i64()).to_i32()
-            } else if k == "layout" {
-                cfg.layout_name = val
-            } else if k == "col.active_border" {
-                let toks = val.split(" ")
-                let first_set = false
-                for ti in 0..toks.len() {
-                    if osmund_wm.theme.parse_hypr_color(toks[ti]) is .Some(col) {
-                        if !first_set {
-                            cfg.palette.active_border_a = col
-                            cfg.palette.active_border_b = col
-                            first_set = true
-                        } else {
-                            cfg.palette.active_border_b = col
-                            break
-                        }
-                    }
-                }
-            } else if k == "col.inactive_border" {
-                if osmund_wm.theme.parse_hypr_color(val) is .Some(col) {
-                    cfg.palette.inactive_border = col
-                }
+        // Legacy single-line `layerrule`
+        if key == "layerrule" {
+            let parts = val.split(",")
+            if parts.len() >= 2u64 {
+                let lr = LayerRule.empty()
+                let eff = parts[0u64].trim()
+                lr.match_namespace = parts[1u64].trim()
+                if eff == "noanim" || eff == "no_anim" { lr.no_anim = true }
+                else if eff == "blur" { lr.blur = true }
+                cfg.layer_rules.push(move lr)
             }
-        } else if section == "decoration" || key.starts_with("decoration:") {
-            let k = if key.starts_with("decoration:") { key[11u64..key.len()].trim() } else { key }
-            if k == "rounding" {
-                cfg.palette.rounding = (std.num.parse_i64(val) ?? cfg.palette.rounding.to_i64()).to_i32()
-            }
-        } else if section == "input" || key.starts_with("input:") {
-            let k = if key.starts_with("input:") { key[6u64..key.len()].trim() } else { key }
-            if k == "kb_layout" {
-                cfg.kb_layout = val
-            } else if k == "repeat_rate" {
-                cfg.repeat_rate = (std.num.parse_i64(val) ?? cfg.repeat_rate.to_i64()).to_i32()
-            } else if k == "repeat_delay" {
-                cfg.repeat_delay = (std.num.parse_i64(val) ?? cfg.repeat_delay.to_i64()).to_i32()
-            } else if k == "follow_mouse" {
-                cfg.follow_mouse = (std.num.parse_i64(val) ?? cfg.follow_mouse.to_i64()).to_i32()
+            continue
+        }
+
+        // Section-scoped or colon-prefixed config keys
+        let full_key = if sec.is_empty() { key.clone() } else { "${sec}:${key}" }
+        apply_scoped_setting(mut cfg, full_key, val)
+    }
+}
+
+priv fn apply_scoped_setting(mut cfg: HyprConfig, full_key: str, val: str) {
+    if full_key == "general:gaps_in" {
+        cfg.palette.gaps_in = (std.num.parse_i64(val) ?? cfg.palette.gaps_in.to_i64()).to_i32()
+    } else if full_key == "general:gaps_out" {
+        cfg.palette.gaps_out = (std.num.parse_i64(val) ?? cfg.palette.gaps_out.to_i64()).to_i32()
+    } else if full_key == "general:border_size" {
+        cfg.palette.border_size = (std.num.parse_i64(val) ?? cfg.palette.border_size.to_i64()).to_i32()
+    } else if full_key == "general:layout" {
+        cfg.layout_name = val.clone()
+    } else if full_key == "general:resize_on_border" {
+        cfg.resize_on_border = parse_bool(val)
+    } else if full_key == "general:allow_tearing" {
+        cfg.allow_tearing = parse_bool(val)
+    } else if full_key == "general:col.active_border" {
+        let toks = val.split(" ")
+        let first_set = false
+        for ti in 0..toks.len() {
+            if osmund_wm.theme.parse_hypr_color(toks[ti]) is .Some(col) {
+                if !first_set {
+                    cfg.palette.active_border_a = col
+                    cfg.palette.active_border_b = col
+                    first_set = true
+                } else {
+                    cfg.palette.active_border_b = col
+                    break
+                }
             }
         }
+    } else if full_key == "general:col.inactive_border" {
+        if osmund_wm.theme.parse_hypr_color(val) is .Some(col) {
+            cfg.palette.inactive_border = col
+        }
+    } else if full_key == "decoration:rounding" {
+        cfg.palette.rounding = (std.num.parse_i64(val) ?? cfg.palette.rounding.to_i64()).to_i32()
+    } else if full_key == "decoration:active_opacity" {
+        cfg.active_opacity = std.num.parse_f64(val) ?? cfg.active_opacity
+    } else if full_key == "decoration:inactive_opacity" {
+        cfg.inactive_opacity = std.num.parse_f64(val) ?? cfg.inactive_opacity
+    } else if full_key == "decoration:shadow:enabled" {
+        cfg.shadow_enabled = parse_bool(val)
+    } else if full_key == "decoration:blur:enabled" {
+        cfg.blur_enabled = parse_bool(val)
+    } else if full_key == "decoration:blur:size" {
+        cfg.blur_size = (std.num.parse_i64(val) ?? cfg.blur_size.to_i64()).to_i32()
+    } else if full_key == "decoration:blur:passes" {
+        cfg.blur_passes = (std.num.parse_i64(val) ?? cfg.blur_passes.to_i64()).to_i32()
+    } else if full_key == "input:kb_layout" {
+        cfg.kb_layout = val.clone()
+    } else if full_key == "input:kb_variant" {
+        cfg.kb_variant = val.clone()
+    } else if full_key == "input:kb_options" {
+        cfg.kb_options = val.clone()
+    } else if full_key == "input:repeat_rate" {
+        cfg.repeat_rate = (std.num.parse_i64(val) ?? cfg.repeat_rate.to_i64()).to_i32()
+    } else if full_key == "input:repeat_delay" {
+        cfg.repeat_delay = (std.num.parse_i64(val) ?? cfg.repeat_delay.to_i64()).to_i32()
+    } else if full_key == "input:follow_mouse" {
+        cfg.follow_mouse = (std.num.parse_i64(val) ?? cfg.follow_mouse.to_i64()).to_i32()
+    } else if full_key == "input:sensitivity" {
+        cfg.sensitivity = std.num.parse_f64(val) ?? cfg.sensitivity
+    } else if full_key == "input:touchpad:natural_scroll" {
+        cfg.natural_scroll = parse_bool(val)
+    } else if full_key == "input:touchpad:tap-to-click" {
+        cfg.tap_to_click = parse_bool(val)
+    } else if full_key == "dwindle:pseudotile" {
+        cfg.dwindle_pseudotile = parse_bool(val)
+    } else if full_key == "dwindle:preserve_split" {
+        cfg.dwindle_preserve_split = parse_bool(val)
+    } else if full_key == "dwindle:smart_split" {
+        cfg.dwindle_smart_split = parse_bool(val)
+    } else if full_key == "dwindle:force_split" {
+        cfg.dwindle_force_split = (std.num.parse_i64(val) ?? cfg.dwindle_force_split.to_i64()).to_i32()
+    } else if full_key == "master:new_status" {
+        cfg.master_new_status = val.clone()
+    } else if full_key == "master:mfact" {
+        cfg.master_mfact = std.num.clamp(std.num.parse_f64(val) ?? cfg.master_mfact, 0.1, 0.9)
+    } else if full_key == "master:orientation" {
+        cfg.master_orientation = val.clone()
+    } else if full_key == "group:col.border_active" {
+        if osmund_wm.theme.parse_hypr_color(val) is .Some(col) { cfg.group_border_active = col }
+    } else if full_key == "group:col.border_inactive" {
+        if osmund_wm.theme.parse_hypr_color(val) is .Some(col) { cfg.group_border_inactive = col }
+    } else if full_key == "group:groupbar:enabled" {
+        cfg.groupbar_enabled = parse_bool(val)
+    } else if full_key == "group:groupbar:height" {
+        cfg.groupbar_height = (std.num.parse_i64(val) ?? cfg.groupbar_height.to_i64()).to_i32()
+    } else if full_key == "group:groupbar:col.active" {
+        if osmund_wm.theme.parse_hypr_color(val) is .Some(col) { cfg.groupbar_active_bg = col }
+    } else if full_key == "group:groupbar:col.inactive" {
+        if osmund_wm.theme.parse_hypr_color(val) is .Some(col) { cfg.groupbar_inactive_bg = col }
+    } else if full_key == "group:groupbar:text_color" {
+        if osmund_wm.theme.parse_hypr_color(val) is .Some(col) { cfg.groupbar_text_color = col }
+    } else if full_key == "animations:enabled" {
+        cfg.animations_enabled = parse_bool(val)
+    } else if full_key == "animations:bezier" {
+        let p = val.split(",")
+        if p.len() >= 5u64 {
+            cfg.beziers.push(BezierCurve {
+                name: p[0u64].trim()
+                x1: std.num.parse_f64(p[1u64].trim()) ?? 0.22
+                y1: std.num.parse_f64(p[2u64].trim()) ?? 1.0
+                x2: std.num.parse_f64(p[3u64].trim()) ?? 0.36
+                y2: std.num.parse_f64(p[4u64].trim()) ?? 1.0
+            })
+        }
+    } else if full_key == "animations:animation" {
+        let p = val.split(",")
+        if p.len() >= 2u64 {
+            let aname = p[0u64].trim()
+            let on = parse_bool(p[1u64])
+            let spd = if p.len() >= 3u64 { std.num.parse_f64(p[2u64].trim()) ?? 2.0 } else { 2.0 }
+            let bez = if p.len() >= 4u64 { p[3u64].trim() } else { "default" }
+            let sty = if p.len() >= 5u64 { p[4u64].trim() } else { "" }
+            // Update existing animation entry if present, else push
+            let updated = for ai in 0..cfg.animations.len() {
+                if cfg.animations[ai].name == aname {
+                    cfg.animations[ai].enabled = on
+                    cfg.animations[ai].speed_ds = spd
+                    cfg.animations[ai].bezier = bez.clone()
+                    cfg.animations[ai].style = sty.clone()
+                    break true
+                }
+            } else {
+                false
+            }
+            if !updated {
+                cfg.animations.push(AnimationSpec { name: aname, enabled: on, speed_ds: spd, bezier: bez, style: sty })
+            }
+        }
+    } else if full_key == "misc:vfr" {
+        cfg.vfr = parse_bool(val)
+    } else if full_key == "misc:vrr" {
+        cfg.vrr = (std.num.parse_i64(val) ?? cfg.vrr.to_i64()).to_i32()
+    } else if full_key == "misc:focus_on_activate" {
+        cfg.focus_on_activate = parse_bool(val)
+    } else if full_key == "cursor:no_warps" {
+        cfg.cursor_no_warps = parse_bool(val)
     }
 }
 
@@ -251,7 +841,7 @@ pub fn load_hyprland_config(mut cfg: HyprConfig, root_path: str, home: str) need
     let visited: Set<str> = Set.new()
     let cursor: u64 = 0u64
 
-    while cursor < queue.len() && cfg.sources_loaded < 24u32 {
+    while cursor < queue.len() && cfg.sources_loaded < 32u32 {
         let p = queue[cursor].clone()
         cursor += 1u64
         if visited.contains(p) { continue }
@@ -272,42 +862,91 @@ pub fn load_hyprland_config(mut cfg: HyprConfig, root_path: str, home: str) need
 pub fn apply_keyword(mut cfg: HyprConfig, key: str, value: str) -> bool {
     let line = "${key} = ${value}"
     let dummy: Vec<str> = []
-    let before = cfg.palette
     parse_config_text(mut cfg, line, "", mut dummy)
-    cfg.palette != before || key.starts_with("general:") || key.starts_with("decoration:") || key.starts_with("input:")
+    true
 }
 
-test "Hyprland config parser handles Obuntu variables, borders, binds, and v0.53 windowrules" {
+pub fn get_option_json(cfg: HyprConfig, opt: str) -> str {
+    if opt == "general:gaps_in" { return "{\"option\":\"general:gaps_in\",\"int\":${cfg.palette.gaps_in},\"set\":true}" }
+    if opt == "general:gaps_out" { return "{\"option\":\"general:gaps_out\",\"int\":${cfg.palette.gaps_out},\"set\":true}" }
+    if opt == "general:border_size" { return "{\"option\":\"general:border_size\",\"int\":${cfg.palette.border_size},\"set\":true}" }
+    if opt == "general:layout" { return "{\"option\":\"general:layout\",\"str\":\"${cfg.layout_name}\",\"set\":true}" }
+    if opt == "decoration:rounding" { return "{\"option\":\"decoration:rounding\",\"int\":${cfg.palette.rounding},\"set\":true}" }
+    if opt == "animations:enabled" {
+        let v = if cfg.animations_enabled { 1i32 } else { 0i32 }
+        return "{\"option\":\"animations:enabled\",\"int\":$v,\"set\":true}"
+    }
+    if opt == "input:follow_mouse" { return "{\"option\":\"input:follow_mouse\",\"int\":${cfg.follow_mouse},\"set\":true}" }
+    if opt == "input:kb_layout" { return "{\"option\":\"input:kb_layout\",\"str\":\"${cfg.kb_layout}\",\"set\":true}" }
+    if opt == "misc:vfr" {
+        let v = if cfg.vfr { 1i32 } else { 0i32 }
+        return "{\"option\":\"misc:vfr\",\"int\":$v,\"set\":true}"
+    }
+    "{\"option\":\"$opt\",\"int\":0,\"set\":false}"
+}
+
+test "Hyprland 0.53 config parser handles block windowrule, layerrule, monitors, animations, groupbar, and binds" {
     let cfg = HyprConfig.default_osmund(.AdmiraltyDark)
     let sample = r#"
 $mod = SUPER
 $ubu_accent = rgb(c8102e)
 $ubu_accent2 = rgb(012169)
 $ubu_border_inactive = rgb(1e3e82)
+env = XCURSOR_THEME,Obuntu-Cursor-Drop
+monitor = desc:BOE 0x0A34, 1920x1200@60, 0x0, 1.25
 general {
     gaps_in = 6
     gaps_out = 12
     border_size = 3
     col.active_border = $ubu_accent $ubu_accent2 45deg
     col.inactive_border = $ubu_border_inactive
-    layout = dwindle
+    layout = master
+}
+animations {
+    enabled = true
+    bezier = obuntuEase, 0.22, 1.0, 0.36, 1.0
+    animation = windows, 1, 2, obuntuEase, slide
+}
+group {
+    col.border_active = $ubu_accent
+    groupbar {
+        enabled = true
+        height = 22
+    }
+}
+windowrule {
+    name = picture-in-picture
+    match:title = ^(Picture.?in.?[Pp]icture)$
+    float = yes
+    pin = yes
+    keep_aspect_ratio = yes
+    size = monitor_w*0.32 monitor_h*0.32
+    move = monitor_w*0.66 monitor_h*0.64
+}
+layerrule {
+    name = obuntu-computer-hud
+    match:namespace = ^(obuntu-computer-hud)$
+    no_anim = yes
 }
 bind = $mod, Q, killactive, # @desc: Windows | Close active window
-bind = $mod SHIFT, 2, movetoworkspace, 2
-windowrulev2 = float, class:^(obuntu-menu)$, title:Launcher
-windowrule = match:class ^(pavucontrol)$, float on
+bind = $mod, C, sendshortcut, CTRL, Insert,
 "#
     let sources: Vec<str> = []
     parse_config_text(mut cfg, sample, "/home/test", mut sources)
     assert cfg.palette.gaps_in == 6i32
-    assert cfg.palette.gaps_out == 12i32
-    assert cfg.palette.border_size == 3i32
+    assert cfg.layout_name == "master"
     assert cfg.palette.active_border_a == 0xFFC8102Eu32
     assert cfg.palette.active_border_b == 0xFF012169u32
-    assert cfg.palette.inactive_border == 0xFF1E3E82u32
+    assert cfg.envs.len() == 1u64 && cfg.envs[0u64].key == "XCURSOR_THEME"
+    assert cfg.monitors.len() == 1u64 && cfg.monitors[0u64].desc == "BOE 0x0A34"
+    assert cfg.monitors[0u64].scale_120 == 150u32
+    assert cfg.groupbar_height == 22i32
+    assert cfg.window_rules.len() == 1u64
+    assert cfg.window_rules[0u64].name == "picture-in-picture"
+    assert cfg.window_rules[0u64].set_float == 1i8 && cfg.window_rules[0u64].set_pin == 1i8
+    assert cfg.window_rules[0u64].size_expr == "monitor_w*0.32 monitor_h*0.32"
+    assert cfg.layer_rules.len() == 1u64 && cfg.layer_rules[0u64].no_anim
     assert cfg.binds.len() == 2u64
-    assert cfg.binds[0u64].dispatcher == "killactive"
-    assert cfg.window_rules.len() == 2u64
-    assert cfg.window_rules[0u64].match_class == "obuntu-menu"
-    assert cfg.window_rules[1u64].match_class == "pavucontrol"
+    assert cfg.binds[1u64].dispatcher == "sendshortcut"
+    assert cfg.binds[1u64].arg.contains("CTRL")
 }

@@ -1,6 +1,8 @@
-/// Safe Bloodlang wrappers over the minimal 70-line POSIX libc helper (`csrc/scm_rights.c`)
-/// for Linux `SCM_RIGHTS` control-message fd passing and `memfd_create`.
-/// ZERO `std.Unsafe`, ZERO third-party libraries (only standard libc).
+/// Safe Bloodlang wrappers over the minimal POSIX + Linux Kernel UAPI shim (`csrc/scm_rights.c`)
+/// for SCM_RIGHTS fd passing, memfd/SHM writes, detached process spawn, direct DRM/KMS scanout,
+/// and Linux evdev input.
+///
+/// ZERO `std.Unsafe`, ZERO third-party libraries (links strictly libc.so.6).
 namespace osmund_wm.os_unix
 
 pub extern service PosixScm {
@@ -17,7 +19,39 @@ pub extern service PosixScm {
         buf: [u8],
         fds: [i32],
     ) -> i64 = "osw_sys_send_with_fds"
+    fn get_peer_pid(fd: i32) -> i32 = "osw_sys_get_peer_pid"
     fn create_memfd_with(data: [u8]) -> i32 = "osw_sys_create_memfd_with"
+    fn create_memfd_sized(size: u64) -> i32 = "osw_sys_create_memfd_sized"
+    fn write_shm_fd(
+        fd: i32,
+        dst_offset: u64,
+        pixels: [u32],
+        src_w: u32,
+        src_h: u32,
+        src_x: u32,
+        src_y: u32,
+        dst_w: u32,
+        dst_h: u32,
+        dst_stride: u32,
+    ) -> u32 = "osw_sys_write_shm_fd"
+    fn connect_unix(path: [u8]) -> i32 = "osw_sys_connect_unix"
+    fn spawn_sh(
+        cmd: [u8],
+        wl_disp: [u8],
+        hypr_sig: [u8],
+        env_lines: [u8],
+    ) -> i32 = "osw_sys_spawn_sh"
+    fn drm_open(
+        mut out_w: i32,
+        mut out_h: i32,
+        mut out_refresh_mhz: i32,
+        mut name_buf: [u8],
+        mut name_len: u64,
+    ) -> i32 = "osw_sys_drm_open"
+    fn drm_present(handle: i32, pixels: [u32], w: u32, h: u32) -> u32 = "osw_sys_drm_present"
+    fn drm_close(handle: i32) = "osw_sys_drm_close"
+    fn evdev_open_all(mut fds_out: [i32]) -> u64 = "osw_sys_evdev_open_all"
+    fn evdev_read(fd: i32, mut ev_type: u16, mut ev_code: u16, mut ev_val: i32) -> i32 = "osw_sys_evdev_read"
 }
 
 /// Set `O_NONBLOCK` on a raw POSIX descriptor using Blood's safe `std.os.Libc`.

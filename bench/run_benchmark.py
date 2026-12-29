@@ -327,6 +327,148 @@ def bench_real_foot() -> dict:
         }
 
 
+def bench_real_hyprland_ecosystem() -> dict:
+    """Tests real system Linux Wayland/Hyprland tools against isolated osmund-wm."""
+    out = {}
+    with tempfile.TemporaryDirectory(prefix="osw_eco_") as rt:
+        env = os.environ.copy()
+        env["XDG_RUNTIME_DIR"] = rt
+        env.pop("WAYLAND_DISPLAY", None)
+        env.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
+        hypr_cfg = Path.home() / ".config" / "hypr" / "hyprland.conf"
+        cmd = [str(WM_BIN), "--socket", "wayland-0"]
+        if hypr_cfg.exists():
+            cmd.extend(["--config", str(hypr_cfg)])
+        comp = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            ready = comp.stdout.readline().strip()
+            sock = re.search(r"socket=(\S+)", ready).group(1)
+            sig = re.search(r"sig=(\S+)", ready).group(1)
+            env["WAYLAND_DISPLAY"] = sock
+            env["HYPRLAND_INSTANCE_SIGNATURE"] = sig
+
+            # Subscribe to .socket2.sock
+            s2_path = Path(rt) / "hypr" / sig / ".socket2.sock"
+            s2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s2.connect(str(s2_path))
+            s2.setblocking(False)
+
+            # 1. Real /usr/bin/hyprctl
+            hyprctl = shutil.which("hyprctl")
+            if hyprctl:
+                r_ver = subprocess.run([hyprctl, "-j", "version"], env=env, capture_output=True, text=True, timeout=3)
+                r_mon = subprocess.run([hyprctl, "-j", "monitors"], env=env, capture_output=True, text=True, timeout=3)
+                r_sw1 = subprocess.run([hyprctl, "keyword", "general:layout", "master"], env=env, capture_output=True, text=True, timeout=3)
+                r_opt = subprocess.run([hyprctl, "getoption", "general:layout"], env=env, capture_output=True, text=True, timeout=3)
+                r_sw2 = subprocess.run([hyprctl, "keyword", "general:layout", "dwindle"], env=env, capture_output=True, text=True, timeout=3)
+                r_sp1 = subprocess.run([hyprctl, "dispatch", "togglespecialworkspace", "dropdown"], env=env, capture_output=True, text=True, timeout=3)
+                r_sp2 = subprocess.run([hyprctl, "dispatch", "togglespecialworkspace", "dropdown"], env=env, capture_output=True, text=True, timeout=3)
+                out["hyprctl"] = {
+                    "ok": (
+                        r_ver.returncode == 0 and r_mon.returncode == 0
+                        and r_sw1.returncode == 0 and "master" in r_opt.stdout
+                        and r_sw2.returncode == 0 and r_sp1.returncode == 0 and r_sp2.returncode == 0
+                    ),
+                    "version": json.loads(r_ver.stdout).get("version") if r_ver.returncode == 0 else None,
+                    "protocols": json.loads(r_ver.stdout).get("protocols") if r_ver.returncode == 0 else 0,
+                }
+
+            # 2. Real /usr/bin/grim PNG screenshot via zwlr_screencopy_manager_v1
+            grim = shutil.which("grim")
+            if grim:
+                png_path = Path(rt) / "shot.png"
+                rg = subprocess.run([grim, str(png_path)], env=env, capture_output=True, text=True, timeout=5)
+                valid_png = png_path.exists() and png_path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+                out["grim_screencopy"] = {
+                    "ok": rg.returncode == 0 and valid_png,
+                    "rc": rg.returncode,
+                    "png_bytes": png_path.stat().st_size if png_path.exists() else 0,
+                    "stderr": rg.stderr.strip(),
+                }
+
+            # 3. Real /usr/bin/wl-copy + /usr/bin/wl-paste clipboard round-trip
+            wl_copy = shutil.which("wl-copy")
+            wl_paste = shutil.which("wl-paste")
+            if wl_copy and wl_paste:
+                payload = "OSmund-Bloodlang-Clipboard-v1.0"
+                cp = subprocess.Popen([wl_copy, payload], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(0.25)
+                rp = subprocess.run([wl_paste, "--no-newline"], env=env, capture_output=True, text=True, timeout=3)
+                cp.terminate()
+                try:
+                    cp.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    cp.kill()
+                out["clipboard_wl_copy_paste"] = {
+                    "ok": rp.returncode == 0 and rp.stdout == payload,
+                    "received": rp.stdout,
+                }
+
+            # 4. Real /usr/bin/fuzzel (zwlr_layer_shell_v1 overlay)
+            fuzzel = shutil.which("fuzzel")
+            if fuzzel and hyprctl:
+                fz = subprocess.Popen([fuzzel, "--dmenu"], env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                fz.stdin.write(b"OSmund\nHyprland\nBloodlang\n")
+                fz.stdin.flush()
+                time.sleep(0.35)
+                rl = subprocess.run([hyprctl, "-j", "layers"], env=env, capture_output=True, text=True, timeout=3)
+                layers_json = json.loads(rl.stdout) if rl.returncode == 0 else []
+                fz.terminate()
+                try:
+                    fz.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    fz.kill()
+                out["fuzzel_layer_shell"] = {
+                    "ok": len(layers_json) >= 1,
+                    "layers": layers_json,
+                }
+
+            # Ensure special workspace events fire even when system hyprctl is absent (CI runners)
+            ipc_sock_eco = re.search(r"ipc=(\S*)", ready).group(1)
+            if not hyprctl and ipc_sock_eco:
+                ipc_send(ipc_sock_eco, "dispatch togglespecialworkspace dropdown")
+                ipc_send(ipc_sock_eco, "dispatch togglespecialworkspace dropdown")
+
+            # 5. Pure Bloodlang nested osmund-wm --backend wayland inside parent osmund-wm
+            with tempfile.TemporaryDirectory(prefix="osw_nested_") as crt:
+                cenv = env.copy()
+                cenv["XDG_RUNTIME_DIR"] = crt
+                cenv["WAYLAND_DISPLAY"] = str(Path(rt) / sock)
+                nested = subprocess.Popen(
+                    [str(WM_BIN), "--backend", "wayland", "--width", "640", "--height", "480", "--socket", "wayland-nested"],
+                    env=cenv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                nready = nested.stdout.readline().strip()
+                time.sleep(0.35)
+                parent_clients = json.loads(ipc_send(ipc_sock_eco, "j/clients")) if ipc_sock_eco else []
+                nested.terminate()
+                try:
+                    nested.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    nested.kill()
+                out["nested_wayland_backend"] = {
+                    "ok": "NestedWayland" in nready and any(c.get("class") == "osmund-wm" for c in parent_clients),
+                    "nested_ready": nready,
+                }
+
+            # 6. Socket2 event stream check
+            ev_lines = []
+            try:
+                ev_lines = s2.recv(8192).decode("utf-8", "replace").strip().splitlines()
+            except BlockingIOError:
+                pass
+            s2.close()
+            out["socket2_events"] = {
+                "ok": len(ev_lines) >= 2 and any("activespecial>>" in e for e in ev_lines),
+                "count": len(ev_lines),
+                "sample": ev_lines[:6],
+            }
+        finally:
+            comp.send_signal(signal.SIGTERM)
+            comp.communicate(timeout=5)
+    return out
+
+
 def inspect_live_hyprland() -> dict:
     hypr_bin = Path(shutil.which("Hyprland") or "/usr/bin/Hyprland")
     info = {"binary": measure_binary(hypr_bin)}
@@ -344,7 +486,7 @@ def inspect_live_hyprland() -> dict:
 
 
 def main():
-    print("[1/8] Binary sizes & shared library dependencies...")
+    print("[1/9] Binary sizes & shared library dependencies...")
     data = {
         "osmund_wm_opt3": measure_binary(WM_BIN),
         "osmund_wm_optz": measure_binary(WM_OPTZ_BIN),
@@ -352,31 +494,34 @@ def main():
         "live_hyprland": inspect_live_hyprland(),
     }
 
-    print("[2/8] Cold startup (10 runs each: --no-fb and lazy-FB 1080p AVX2)...")
+    print("[2/9] Cold startup (10 runs each: --no-fb and lazy-FB 1080p AVX2)...")
     data["startup_nofb"] = bench_cold_startup(["--no-fb"], runs=10)
     data["startup_fb"] = bench_cold_startup([], runs=10)
 
-    print("[3/8] Pure-Blood BSP/Dwindle layout microbench (10,000 iters)...")
+    print("[3/9] Pure-Blood BSP/Dwindle layout microbench (10,000 iters)...")
     data["layout_microbench"] = json.loads(subprocess.run([str(WM_BIN), "--bench-layout", "10000"], capture_output=True, text=True, check=True).stdout)
 
-    print("[4/8] Pure-Blood 4x-unrolled AVX2 SIMD clear & partial-damage blit microbenches...")
+    print("[4/9] Pure-Blood 4x-unrolled AVX2 SIMD clear & partial-damage blit microbenches...")
     data["simd_microbench"] = json.loads(subprocess.run([str(WM_BIN), "--bench-simd", "500"], capture_output=True, text=True, check=True).stdout)
     data["damage_microbench"] = json.loads(subprocess.run([str(WM_BIN), "--bench-damage", "1000"], capture_output=True, text=True, check=True).stdout)
 
-    print("[5/8] 5 & 10 real Wayland SHM clients + Hyprland parity IPC + Bloodlang MCP E2E...")
+    print("[5/9] 5 & 10 real Wayland SHM clients + Hyprland parity IPC + Bloodlang MCP E2E...")
     ppm_path = str(ROOT / "build" / "verify-5clients-simd.ppm")
     data["clients_fb_5_parity_mcp"] = bench_clients(5, [], dump_ppm=ppm_path, test_parity=True)
     data["clients_fb_10"] = bench_clients(10, [])
     data["clients_nofb_5"] = bench_clients(5, ["--no-fb"])
     data["clients_nofb_10"] = bench_clients(10, ["--no-fb"])
 
-    print("[6/8] 20-client rapid open/close churn stress test (FD & memory leak check)...")
+    print("[6/9] 20-client rapid open/close churn stress test (FD & memory leak check)...")
     data["churn_stress_20"] = bench_churn_stress(20)
 
-    print("[7/8] Real /usr/bin/foot E2E + live ~/.config/hypr/hyprland.conf loader...")
+    print("[7/9] Real /usr/bin/foot E2E + live ~/.config/hypr/hyprland.conf loader...")
     data["real_foot_with_hypr_config"] = bench_real_foot()
 
-    print("[8/8] Saving build/benchmark-results.json...")
+    print("[8/9] Real Linux Wayland/Hyprland ecosystem E2E (hyprctl, grim, wl-copy/paste, fuzzel, nested WM)...")
+    data["real_ecosystem_e2e"] = bench_real_hyprland_ecosystem()
+
+    print("[9/9] Saving build/benchmark-results.json...")
     (ROOT / "build" / "benchmark-results.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(data, indent=2))
 

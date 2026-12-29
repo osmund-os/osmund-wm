@@ -1,15 +1,25 @@
-/// `osmund-wm` — Zero-Unsafe Pure-Bloodlang Wayland Compositor Entry Point (v0.3)
+/// `osmund-wm` — Zero-Unsafe Pure-Bloodlang Full Hyprland Port Entry Point (v1.0)
+///
+/// Backends:
+///  - `--backend headless` (default in CI/benchmarks; instant cold boot)
+///  - `--backend wayland`  (nested pure-Bloodlang Wayland client on host `$WAYLAND_DISPLAY`)
+///  - `--backend drm`      (bare-metal Linux KMS/DRM dumb-buffer double-buffered scanout + evdev)
+///  - `--backend auto`     (prefers DRM on bare TTY, NestedWayland if `$WAYLAND_DISPLAY` set, else Headless)
 namespace osmund_wm
 
 priv const TOK_WL_LISTEN: u64 = 1u64
 priv const TOK_IPC1_LISTEN: u64 = 2u64
 priv const TOK_IPC2_LISTEN: u64 = 3u64
+priv const TOK_BACKEND_WL: u64 = 4u64
+priv const TOK_EVDEV_BASE: u64 = 100u64
 priv const TOK_CLIENT_BASE: u64 = 1000u64
 
 priv struct CliConfig {
     theme: osmund_wm.theme.ThemeKind
+    backend: str
     width: i32
     height: i32
+    scale_120: u32
     socket: str
     hypr_config_path: str
     dump_ppm: str
@@ -18,14 +28,17 @@ priv struct CliConfig {
     bench_damage_iters: u64
     render_fb: bool
     enable_ipc: bool
+    run_exec_once: bool
     stats_json: bool
 }
 
 priv fn default_cli() -> CliConfig {
     CliConfig {
         theme: .AdmiraltyDark
+        backend: "headless"
         width: 1920i32
         height: 1080i32
+        scale_120: 120u32
         socket: ""
         hypr_config_path: ""
         dump_ppm: ""
@@ -34,6 +47,7 @@ priv fn default_cli() -> CliConfig {
         bench_damage_iters: 0u64
         render_fb: true
         enable_ipc: true
+        run_exec_once: false
         stats_json: false
     }
 }
@@ -46,12 +60,19 @@ priv fn parse_args(args: [str]) -> CliConfig {
         if a == "--theme" && i + 1u64 < args.len() {
             i += 1u64
             cfg.theme = if args[i] == "dover" || args[i] == "light" { .DoverChalk } else { .AdmiraltyDark }
+        } else if a == "--backend" && i + 1u64 < args.len() {
+            i += 1u64
+            cfg.backend = args[i].clone()
         } else if a == "--width" && i + 1u64 < args.len() {
             i += 1u64
             cfg.width = (std.num.parse_i64(args[i]) ?? 1920i64).to_i32()
         } else if a == "--height" && i + 1u64 < args.len() {
             i += 1u64
             cfg.height = (std.num.parse_i64(args[i]) ?? 1080i64).to_i32()
+        } else if a == "--scale" && i + 1u64 < args.len() {
+            i += 1u64
+            let f = std.num.parse_f64(args[i]) ?? 1.0
+            cfg.scale_120 = std.num.clamp((f * 120.0 + 0.5).to_i64(), 60i64, 480i64).to_u32()
         } else if a == "--socket" && i + 1u64 < args.len() {
             i += 1u64
             cfg.socket = args[i].clone()
@@ -74,6 +95,8 @@ priv fn parse_args(args: [str]) -> CliConfig {
             cfg.render_fb = false
         } else if a == "--no-ipc" {
             cfg.enable_ipc = false
+        } else if a == "--run-exec-once" {
+            cfg.run_exec_once = true
         } else if a == "--stats-json" {
             cfg.stats_json = true
         }
@@ -119,13 +142,13 @@ priv fn run_layout_bench(iters: u64, width: i32, height: i32) needs { std.sys.St
 priv fn run_simd_bench(iters: u64, width: i32, height: i32) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let n = width.to_u64() * height.to_u64()
     let fb = Vec.filled(n, 0xFF040B1Cu32)
-    for _ in 0..20u64 { osmund_wm.compositor.simd_fill_u32(mut fb, 0xFF040B1Cu32) }
+    for _ in 0..20u64 { osmund_wm.render.simd_fill_u32(mut fb, 0xFF040B1Cu32) }
     let samples: Vec<u64> = Vec.with_capacity(iters)
     let total: u64 = 0u64
     for i in 0..iters {
         let col = if (i & 1u64) == 0u64 { 0xFF040B1Cu32 } else { 0xFFF7F5F0u32 }
         let t0 = std.perf.now_ns()
-        osmund_wm.compositor.simd_fill_u32(mut fb, col)
+        osmund_wm.render.simd_fill_u32(mut fb, col)
         let dt = std.perf.now_ns() - t0
         samples.push(dt)
         total += dt
@@ -135,9 +158,6 @@ priv fn run_simd_bench(iters: u64, width: i32, height: i32) needs { std.sys.Stdi
     std.sys.Stdio.write_out("{\"bench\":\"simd_1080p_clear_4x_unrolled\",\"pixels\":$n,\"iters\":$iters,\"mean_ns\":${total / iters},\"p50_ns\":${samples[iters / 2u64]},\"p99_ns\":${samples[(iters * 99u64) / 100u64]}}\n")?
 }
 
-/// Benchmarks 4x-unrolled AVX2 SIMD partial-damage blits:
-///  - Terminal typing line (946x24 px)
-///  - Half-screen tiled window full repaint (946x1060 px)
 priv fn run_damage_bench(iters: u64, width: i32, height: i32) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let fb = Vec.filled(width.to_u64() * height.to_u64(), 0xFF040B1Cu32)
     let src_w = 946i32
@@ -146,32 +166,49 @@ priv fn run_damage_bench(iters: u64, width: i32, height: i32) needs { std.sys.St
     let src = Vec.filled(stride * src_h.to_u64(), 0x55u8)
 
     for _ in 0..50u64 {
-        osmund_wm.compositor.simd_blit_readmap_rect(src, 0u64, src_w, src_h, stride, mut fb, width, height, 10i32, 10i32, src_w, src_h, 0i32, 200i32, src_w, 24i32, true)
+        osmund_wm.render.simd_blit_readmap_rect(src, 0u64, src_w, src_h, stride, mut fb, width, height, 10i32, 10i32, src_w, src_h, 0i32, 200i32, src_w, 24i32, true)
     }
     let line_samples: Vec<u64> = Vec.with_capacity(iters)
-    let line_tot: u64 = 0u64
     for _ in 0..iters {
         let t0 = std.perf.now_ns()
-        osmund_wm.compositor.simd_blit_readmap_rect(src, 0u64, src_w, src_h, stride, mut fb, width, height, 10i32, 10i32, src_w, src_h, 0i32, 200i32, src_w, 24i32, true)
-        let dt = std.perf.now_ns() - t0
-        line_samples.push(dt)
-        line_tot += dt
+        osmund_wm.render.simd_blit_readmap_rect(src, 0u64, src_w, src_h, stride, mut fb, width, height, 10i32, 10i32, src_w, src_h, 0i32, 200i32, src_w, 24i32, true)
+        line_samples.push(std.perf.now_ns() - t0)
     }
     line_samples.sort()
 
     let tile_samples: Vec<u64> = Vec.with_capacity(iters)
-    let tile_tot: u64 = 0u64
     for _ in 0..iters {
         let t0 = std.perf.now_ns()
-        osmund_wm.compositor.simd_blit_readmap_rect(src, 0u64, src_w, src_h, stride, mut fb, width, height, 10i32, 10i32, src_w, src_h, 0i32, 0i32, src_w, src_h, false)
-        let dt = std.perf.now_ns() - t0
-        tile_samples.push(dt)
-        tile_tot += dt
+        osmund_wm.render.simd_blit_readmap_rect(src, 0u64, src_w, src_h, stride, mut fb, width, height, 10i32, 10i32, src_w, src_h, 0i32, 0i32, src_w, src_h, false)
+        tile_samples.push(std.perf.now_ns() - t0)
     }
     let _ = fb[10u64 * width.to_u64() + 10u64].black_box()
     tile_samples.sort()
 
     std.sys.Stdio.write_out("{\"bench\":\"simd_damage_blit\",\"iters\":$iters,\"line_946x24_p50_ns\":${line_samples[iters / 2u64]},\"line_946x24_p99_ns\":${line_samples[(iters * 99u64) / 100u64]},\"tile_946x1060_p50_ns\":${tile_samples[iters / 2u64]},\"tile_946x1060_p99_ns\":${tile_samples[(iters * 99u64) / 100u64]}}\n")?
+}
+
+priv fn open_selected_backend(cli: CliConfig, runtime_dir: str) -> osmund_wm.backend.DisplayBackend needs { osmund_wm.os_unix.PosixScm, std.sys.Env } {
+    let host_wl = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    if cli.backend == "drm" {
+        if osmund_wm.backend.DisplayBackend.open_drm() is .Some(b) { return b }
+        return osmund_wm.backend.DisplayBackend.headless(cli.width, cli.height)
+    }
+    if cli.backend == "wayland" {
+        if !host_wl.is_empty() {
+            let p = if host_wl.starts_with("/") { host_wl } else { "${runtime_dir}/${host_wl}" }
+            if osmund_wm.backend.DisplayBackend.open_nested(p, cli.width, cli.height) is .Some(b) { return b }
+        }
+        return osmund_wm.backend.DisplayBackend.headless(cli.width, cli.height)
+    }
+    if cli.backend == "auto" {
+        if !host_wl.is_empty() {
+            let p = if host_wl.starts_with("/") { host_wl } else { "${runtime_dir}/${host_wl}" }
+            if osmund_wm.backend.DisplayBackend.open_nested(p, cli.width, cli.height) is .Some(b) { return b }
+        }
+        if osmund_wm.backend.DisplayBackend.open_drm() is .Some(b) { return b }
+    }
+    osmund_wm.backend.DisplayBackend.headless(cli.width, cli.height)
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll } {
@@ -203,19 +240,38 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
         osmund_wm.hypr_config.load_hyprland_config(mut hypr_cfg, cli.hypr_config_path, home_dir)
     }
 
+    // Apply monitor scale from hyprland.conf / monitors.conf if present
+    let eff_scale_120 = cli.scale_120
+    let mon_desc = "osmund-wm"
+    for mi in 0..hypr_cfg.monitors.len() {
+        let mc = hypr_cfg.monitors[mi]
+        if mc.scale_120 != 120u32 { eff_scale_120 = mc.scale_120 }
+        if !mc.desc.is_empty() { mon_desc = mc.desc.clone() }
+    }
+
     provide { std.os.Libc } {
         provide { osmund_wm.os_unix.PosixScm } {
             osmund_wm.os_unix.PosixScm.install_signals()
 
+            let disp = open_selected_backend(cli, runtime_dir)
+            let eff_w = disp.width
+            let eff_h = disp.height
+            let mon_name = disp.monitor_name.clone()
+            let draw_cursor = disp.kind != .Headless
+
             let srv_opt = osmund_wm.wl_server.WlServer.create(
                 runtime_dir,
                 cli.socket,
-                cli.width,
-                cli.height,
+                eff_w,
+                eff_h,
+                eff_scale_120,
+                mon_name,
+                mon_desc,
                 hypr_cfg.repeat_rate,
                 hypr_cfg.repeat_delay,
             )
             let .Some(srv) = srv_opt else {
+                disp.close()
                 std.sys.Stdio.eprintln("osmund-wm: failed to create Wayland Unix socket in $runtime_dir")
                 return 1u8
             }
@@ -231,6 +287,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
             let .Some(poller) = poller_opt else {
                 srv.destroy()
                 ipc.destroy()
+                disp.close()
                 std.sys.Stdio.eprintln("osmund-wm: failed to open epoll")
                 return 1u8
             }
@@ -244,23 +301,42 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 if ipc.sock2_raw_fd >= 0i32 {
                     std.sys.Poll.register(mut poller, ipc.sock2_raw_fd, std.sys.Token { raw: TOK_IPC2_LISTEN }, read_interest)?
                 }
+                if disp.nested.sock_fd >= 0i32 {
+                    std.sys.Poll.register(mut poller, disp.nested.sock_fd, std.sys.Token { raw: TOK_BACKEND_WL }, read_interest)?
+                }
+                for ei in 0..disp.evdev_fds.len() {
+                    let efd = disp.evdev_fds[ei]
+                    if efd >= 0i32 {
+                        std.sys.Poll.register(mut poller, efd, std.sys.Token { raw: TOK_EVDEV_BASE + ei }, read_interest)?
+                    }
+                }
             } catch {
                 e => { std.sys.Stdio.eprintln("osmund-wm: poll register warning: $e") }
             }
 
             let comp = osmund_wm.compositor.Compositor.new(
-                cli.width,
-                cli.height,
+                osmund_wm.compositor.CompositorInit {
+                    width: eff_w
+                    height: eff_h
+                    mon_name: mon_name
+                    mon_desc: mon_desc
+                    refresh_mhz: disp.refresh_mhz
+                    scale_120: eff_scale_120
+                    config_path: cli.hypr_config_path
+                    home_dir: home_dir
+                    wl_socket_name: srv.socket_name.clone()
+                    hypr_sig: sig.clone()
+                    render_fb: cli.render_fb || disp.kind != .Headless
+                    draw_cursor_enabled: draw_cursor
+                },
                 move hypr_cfg,
-                cli.hypr_config_path,
-                home_dir,
-                cli.render_fb,
             )
-            let startup_us = (std.perf.now_ns() - start_ns) / 1000u64
+            if cli.run_exec_once { comp.run_exec_once_list() }
 
+            let startup_us = (std.perf.now_ns() - start_ns) / 1000u64
             let ipc_sock_str = ipc.sock1_path.clone()
             try {
-                std.sys.Stdio.write_out("READY socket=${srv.socket_name} sig=$sig ipc=$ipc_sock_str startup_us=$startup_us sources=${comp.config.sources_loaded} binds=${comp.config.binds.len()} rules=${comp.config.window_rules.len()}\n")?
+                std.sys.Stdio.write_out("READY socket=${srv.socket_name} sig=$sig ipc=$ipc_sock_str backend=${disp.kind} startup_us=$startup_us sources=${comp.config.sources_loaded} binds=${comp.config.binds.len()} rules=${comp.config.window_rules.len()} layerrules=${comp.config.layer_rules.len()}\n")?
             } catch {
                 e => { std.sys.Stdio.eprintln("osmund-wm: stdout error: $e") }
             }
@@ -268,6 +344,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
             let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
             let new_fds: Vec<i32> = Vec.with_capacity(16u64)
             let action_batch: Vec<osmund_wm.wl_server.WlAction> = Vec.with_capacity(64u64)
+            let backend_evs: Vec<osmund_wm.backend.BackendEvent> = Vec.with_capacity(32u64)
 
             while comp.running {
                 if osmund_wm.os_unix.PosixScm.quit_requested() != 0u32 {
@@ -275,9 +352,17 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                     break
                 }
 
-                let timeout_opt: Option<u64> = if comp.damage_dirty { .Some(0u64) } else { .Some(16_000_000u64) }
+                let anim_active = comp.tick_animations()
+                let timeout_opt: Option<u64> = if comp.damage_dirty {
+                    .Some(0u64)
+                } else if anim_active {
+                    .Some(8_000_000u64) // ~120Hz smooth animation pacing
+                } else {
+                    .Some(16_000_000u64) // VFR idle sleep
+                }
                 let ready_n = try { std.sys.Poll.wait(mut poller, mut events, timeout_opt)? } catch { _ => 0u64 }
 
+                let poll_backend = false
                 for ei in 0..ready_n {
                     let tok = events[ei].token.raw
                     if tok == TOK_WL_LISTEN {
@@ -298,7 +383,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                     } else if tok == TOK_IPC1_LISTEN {
                         loop () {
                             if ipc.accept_one_command() is .Some((cfd, cmd)) {
-                                let reply = comp.handle_ipc_command(mut srv, cmd)
+                                let reply = comp.handle_ipc_command(mut srv, mut ipc, cmd)
                                 osmund_wm.hypr_ipc.reply_and_close(cfd, reply)
                                 continue()
                             }
@@ -306,6 +391,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                         }
                     } else if tok == TOK_IPC2_LISTEN {
                         ipc.accept_event_subscribers()
+                    } else if tok == TOK_BACKEND_WL || (tok >= TOK_EVDEV_BASE && tok < TOK_CLIENT_BASE) {
+                        poll_backend = true
                     } else if tok >= TOK_CLIENT_BASE {
                         let cfd = (tok - TOK_CLIENT_BASE).to_i32()
                         let still_alive = srv.handle_client_readable(cfd)
@@ -315,7 +402,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                     }
                 }
 
-                // Zero-reallocation action drain via swap
+                if poll_backend {
+                    disp.poll_events(mut backend_evs)
+                    for bi in 0..backend_evs.len() {
+                        comp.handle_backend_event(mut srv, mut ipc, backend_evs[bi])
+                    }
+                }
+
                 if srv.actions.len() > 0u64 {
                     action_batch.clear()
                     let swapped = std.mem.replace(mut srv.actions, move action_batch)
@@ -327,6 +420,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
 
                 if comp.damage_dirty {
                     comp.composite_and_present(mut srv)
+                    if disp.kind != .Headless && comp.fb.len() == (comp.width.to_u64() * comp.height.to_u64()) {
+                        disp.present(comp.fb, comp.width, comp.height)
+                    }
                 }
                 srv.flush_all()
             }
@@ -341,7 +437,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 let avg_l = if comp.telemetry.layout_runs > 0u64 { comp.telemetry.layout_total_ns / comp.telemetry.layout_runs } else { 0u64 }
                 let avg_f = if comp.telemetry.frames_rendered > 0u64 { comp.telemetry.frame_total_ns / comp.telemetry.frames_rendered } else { 0u64 }
                 try {
-                    std.sys.Stdio.write_out("{\"startup_us\":$startup_us,\"frames\":${comp.telemetry.frames_rendered},\"full_frames\":${comp.telemetry.full_frames},\"partial_frames\":${comp.telemetry.partial_frames},\"commits\":${comp.telemetry.commits_handled},\"peak_windows\":${comp.telemetry.peak_windows},\"layout_runs\":${comp.telemetry.layout_runs},\"layout_avg_ns\":$avg_l,\"layout_max_ns\":${comp.telemetry.layout_max_ns},\"frame_avg_ns\":$avg_f,\"frame_max_ns\":${comp.telemetry.frame_max_ns},\"ipc_commands\":${comp.telemetry.ipc_commands}}\n")?
+                    std.sys.Stdio.write_out("{\"startup_us\":$startup_us,\"frames\":${comp.telemetry.frames_rendered},\"full_frames\":${comp.telemetry.full_frames},\"partial_frames\":${comp.telemetry.partial_frames},\"commits\":${comp.telemetry.commits_handled},\"screencopies\":${comp.telemetry.screencopies},\"peak_windows\":${comp.telemetry.peak_windows},\"layout_runs\":${comp.telemetry.layout_runs},\"layout_avg_ns\":$avg_l,\"layout_max_ns\":${comp.telemetry.layout_max_ns},\"frame_avg_ns\":$avg_f,\"frame_max_ns\":${comp.telemetry.frame_max_ns},\"ipc_commands\":${comp.telemetry.ipc_commands}}\n")?
                 } catch {
                     e => { std.sys.Stdio.eprintln("osmund-wm: stats write error: $e") }
                 }
@@ -350,6 +446,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
             try { std.sys.Poll.close(mut poller)? } catch { _ => {} }
             ipc.destroy()
             srv.destroy()
+            disp.close()
         }
     }
     0u8

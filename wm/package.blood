@@ -1,6 +1,6 @@
 Package {
     name: "osmund_wm"
-    version: "0.2.0"
+    version: "1.0.0"
     entry: "osmund_wm.main"
     ffi: Ffi {
         symbols: ["osw_sys_*"]

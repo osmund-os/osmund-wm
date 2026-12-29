@@ -286,6 +286,18 @@ pub fn DwindleTree.toggle_split(mut t: DwindleTree, win_id: u32) -> bool {
     true
 }
 
+pub fn DwindleTree.swap_split(mut t: DwindleTree, win_id: u32) -> bool {
+    let slot = t.find_window_slot(win_id)
+    if slot == INVALID_SLOT { return false }
+    let parent_idx = t.nodes[slot.to_u64()].parent
+    if parent_idx == INVALID_SLOT { return false }
+    let l = t.nodes[parent_idx.to_u64()].left
+    let r = t.nodes[parent_idx.to_u64()].right
+    t.nodes[parent_idx.to_u64()].left = r
+    t.nodes[parent_idx.to_u64()].right = l
+    true
+}
+
 pub fn DwindleTree.swap_windows(mut t: DwindleTree, win_a: u32, win_b: u32) -> bool {
     if win_a == 0u32 || win_b == 0u32 || win_a == win_b { return false }
     let sa = t.find_window_slot(win_a)
@@ -294,6 +306,258 @@ pub fn DwindleTree.swap_windows(mut t: DwindleTree, win_a: u32, win_b: u32) -> b
     t.nodes[sa.to_u64()].win_id = win_b
     t.nodes[sb.to_u64()].win_id = win_a
     true
+}
+
+/// Hyprland Master-Stack Layout Engine (zero-allocation recompute!)
+@derive(Copy, Eq, Show)
+pub enum MasterOrientation {
+    Left
+    Right
+    Top
+    Bottom
+    Center
+}
+
+pub struct MasterLayout {
+    pub windows: Vec<u32>
+    pub mfact_bp: i32
+    pub master_count: u32
+    pub orientation: MasterOrientation
+    pub new_is_master: bool
+}
+
+pub fn MasterLayout.new(mfact: f64, new_is_master: bool, orient: str) -> MasterLayout {
+    let o = if orient == "right" { MasterOrientation.Right }
+        else if orient == "top" { MasterOrientation.Top }
+        else if orient == "bottom" { MasterOrientation.Bottom }
+        else if orient == "center" { MasterOrientation.Center }
+        else { MasterOrientation.Left }
+    MasterLayout {
+        windows: Vec.with_capacity(32u64)
+        mfact_bp: std.num.clamp((mfact * 10000.0).to_i32(), MIN_RATIO_BP, MAX_RATIO_BP)
+        master_count: 1u32
+        orientation: o
+        new_is_master: new_is_master
+    }
+}
+
+pub fn MasterLayout.insert_window(mut m: MasterLayout, win_id: u32) {
+    if m.windows.contains(win_id) { return }
+    if m.new_is_master && m.windows.len() > 0u64 {
+        m.windows.push(win_id)
+        let i = m.windows.len() - 1u64
+        while i > 0u64 {
+            m.windows[i] = m.windows[i - 1u64]
+            i -= 1u64
+        }
+        m.windows[0u64] = win_id
+    } else {
+        m.windows.push(win_id)
+    }
+}
+
+pub fn MasterLayout.remove_window(mut m: MasterLayout, win_id: u32) -> bool {
+    let i = 0u64
+    while i < m.windows.len() {
+        if m.windows[i] == win_id {
+            let _ = try { let _ = m.windows.remove(i)?; true } catch { _ => false }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn MasterLayout.swap_with_master(mut m: MasterLayout, win_id: u32) -> bool {
+    if m.windows.len() < 2u64 { return false }
+    let idx: u64 = m.windows.len()
+    for i in 0..m.windows.len() {
+        if m.windows[i] == win_id { idx = i; break }
+    }
+    if idx >= m.windows.len() { return false }
+    let target = if idx == 0u64 { 1u64 } else { 0u64 }
+    let tmp = m.windows[target]
+    m.windows[target] = m.windows[idx]
+    m.windows[idx] = tmp
+    true
+}
+
+pub fn MasterLayout.swap_windows(mut m: MasterLayout, win_a: u32, win_b: u32) -> bool {
+    let ia = m.windows.len()
+    let ib = m.windows.len()
+    for i in 0..m.windows.len() {
+        if m.windows[i] == win_a { ia = i }
+        if m.windows[i] == win_b { ib = i }
+    }
+    if ia >= m.windows.len() || ib >= m.windows.len() || ia == ib { return false }
+    m.windows[ia] = win_b
+    m.windows[ib] = win_a
+    true
+}
+
+pub fn MasterLayout.adjust_mfact(mut m: MasterLayout, delta_bp: i32) {
+    m.mfact_bp = std.num.clamp(m.mfact_bp + delta_bp, MIN_RATIO_BP, MAX_RATIO_BP)
+}
+
+@inline @overflow(wrap)
+priv fn push_tiled(mut out: Vec<TiledRect>, win_id: u32, idx: u32, frame: Rect, border_size: i32) {
+    let b2 = border_size * 2i32
+    out.push(TiledRect {
+        win_id: win_id
+        node_idx: idx
+        node_gen: 1u32
+        frame: frame
+        client: Rect {
+            x: frame.x + border_size
+            y: frame.y + border_size
+            w: std.num.max(frame.w - b2, 1i32)
+            h: std.num.max(frame.h - b2, 1i32)
+        }
+    })
+}
+
+/// Zero-allocation Master-Stack recompute supporting Left/Right/Top/Bottom/Center orientations.
+@overflow(wrap)
+pub fn MasterLayout.recompute(
+    m: MasterLayout,
+    viewport: Rect,
+    gaps_in: i32,
+    gaps_out: i32,
+    border_size: i32,
+    mut out: Vec<TiledRect>,
+) {
+    out.clear()
+    let n = m.windows.len()
+    if n == 0u64 { return }
+
+    let u = Rect {
+        x: viewport.x + gaps_out
+        y: viewport.y + gaps_out
+        w: std.num.max(viewport.w - gaps_out * 2i32, 1i32)
+        h: std.num.max(viewport.h - gaps_out * 2i32, 1i32)
+    }
+
+    if n == 1u64 {
+        push_tiled(mut out, m.windows[0u64], 0u32, u, border_size)
+        return
+    }
+
+    let mc = std.num.clamp(m.master_count.to_u64(), 1u64, n)
+    let sc = n - mc
+
+    if sc == 0u64 {
+        // All windows are masters: stack evenly vertically
+        let total_gaps = gaps_in * (mc.to_i32() - 1i32)
+        let each_h = std.num.max((u.h - total_gaps) / mc.to_i32(), 1i32)
+        for i in 0..mc {
+            let y = u.y + i.to_i32() * (each_h + gaps_in)
+            let h = if i + 1u64 == mc { std.num.max(u.y + u.h - y, 1i32) } else { each_h }
+            push_tiled(mut out, m.windows[i], i.to_u32(), Rect { x: u.x, y: y, w: u.w, h: h }, border_size)
+        }
+        return
+    }
+
+    let vertical_split = m.orientation == .Left || m.orientation == .Right || m.orientation == .Center
+    if vertical_split {
+        let avail_w = std.num.max(u.w - gaps_in, 2i32)
+        let mw = std.num.max(((avail_w.to_i64() * m.mfact_bp.to_i64()) / 10000i64).to_i32(), 1i32)
+        let sw = std.num.max(avail_w - mw, 1i32)
+        let mx = if m.orientation == .Right { u.x + sw + gaps_in } else { u.x }
+        let sx = if m.orientation == .Right { u.x } else { u.x + mw + gaps_in }
+
+        let m_gaps = gaps_in * (mc.to_i32() - 1i32)
+        let mh = std.num.max((u.h - m_gaps) / mc.to_i32(), 1i32)
+        for i in 0..mc {
+            let y = u.y + i.to_i32() * (mh + gaps_in)
+            let h = if i + 1u64 == mc { std.num.max(u.y + u.h - y, 1i32) } else { mh }
+            push_tiled(mut out, m.windows[i], i.to_u32(), Rect { x: mx, y: y, w: mw, h: h }, border_size)
+        }
+
+        let s_gaps = gaps_in * (sc.to_i32() - 1i32)
+        let sh = std.num.max((u.h - s_gaps) / sc.to_i32(), 1i32)
+        for j in 0..sc {
+            let y = u.y + j.to_i32() * (sh + gaps_in)
+            let h = if j + 1u64 == sc { std.num.max(u.y + u.h - y, 1i32) } else { sh }
+            push_tiled(mut out, m.windows[mc + j], (mc + j).to_u32(), Rect { x: sx, y: y, w: sw, h: h }, border_size)
+        }
+    } else {
+        let avail_h = std.num.max(u.h - gaps_in, 2i32)
+        let mh = std.num.max(((avail_h.to_i64() * m.mfact_bp.to_i64()) / 10000i64).to_i32(), 1i32)
+        let sh = std.num.max(avail_h - mh, 1i32)
+        let my = if m.orientation == .Bottom { u.y + sh + gaps_in } else { u.y }
+        let sy = if m.orientation == .Bottom { u.y } else { u.y + mh + gaps_in }
+
+        let m_gaps = gaps_in * (mc.to_i32() - 1i32)
+        let mw = std.num.max((u.w - m_gaps) / mc.to_i32(), 1i32)
+        for i in 0..mc {
+            let x = u.x + i.to_i32() * (mw + gaps_in)
+            let w = if i + 1u64 == mc { std.num.max(u.x + u.w - x, 1i32) } else { mw }
+            push_tiled(mut out, m.windows[i], i.to_u32(), Rect { x: x, y: my, w: w, h: mh }, border_size)
+        }
+
+        let s_gaps = gaps_in * (sc.to_i32() - 1i32)
+        let sw = std.num.max((u.w - s_gaps) / sc.to_i32(), 1i32)
+        for j in 0..sc {
+            let x = u.x + j.to_i32() * (sw + gaps_in)
+            let w = if j + 1u64 == sc { std.num.max(u.x + u.w - x, 1i32) } else { sw }
+            push_tiled(mut out, m.windows[mc + j], (mc + j).to_u32(), Rect { x: x, y: sy, w: w, h: sh }, border_size)
+        }
+    }
+}
+
+/// Hyprland Tabbed Window Group (`togglegroup`, `changegroupactive`, `moveintogroup`, `moveoutofgroup`)
+pub struct WindowGroup {
+    pub id: u32
+    pub members: Vec<u32>
+    pub active_idx: u64
+    pub locked: bool
+}
+
+pub fn WindowGroup.new(id: u32, first_win: u32) -> WindowGroup {
+    WindowGroup {
+        id: id
+        members: [first_win]
+        active_idx: 0u64
+        locked: false
+    }
+}
+
+pub fn WindowGroup.active_win(g: WindowGroup) -> u32 {
+    if g.members.is_empty() { return 0u32 }
+    let idx = if g.active_idx < g.members.len() { g.active_idx } else { 0u64 }
+    g.members[idx]
+}
+
+pub fn WindowGroup.add_member(mut g: WindowGroup, win_id: u32) {
+    if g.members.contains(win_id) { return }
+    g.members.push(win_id)
+    g.active_idx = g.members.len() - 1u64
+}
+
+pub fn WindowGroup.remove_member(mut g: WindowGroup, win_id: u32) -> bool {
+    for i in 0..g.members.len() {
+        if g.members[i] == win_id {
+            let _ = try { let _ = g.members.remove(i)?; true } catch { _ => false }
+            if g.active_idx >= g.members.len() && !g.members.is_empty() {
+                g.active_idx = g.members.len() - 1u64
+            }
+            return true
+        }
+    }
+    false
+}
+
+pub fn WindowGroup.cycle_active(mut g: WindowGroup, delta: i32) -> u32 {
+    let n = g.members.len()
+    if n == 0u64 { return 0u32 }
+    if delta >= 0i32 {
+        g.active_idx = (g.active_idx + 1u64) % n
+    } else if g.active_idx == 0u64 {
+        g.active_idx = n - 1u64
+    } else {
+        g.active_idx -= 1u64
+    }
+    g.members[g.active_idx]
 }
 
 /// Zero-allocation iterative layout recompute with `@overflow(wrap)` trap-free math.
@@ -484,4 +748,36 @@ test "dwindle tiling, 2D directional neighbors, swaps, and zero-alloc recompute"
     }
     recompute_zero_alloc_probe(mut tree, vp, mut out)
     assert out.len() == 11u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn master_recompute_zero_alloc_probe(m: MasterLayout, vp: Rect, mut out: Vec<TiledRect>) {
+    m.recompute(vp, 4i32, 8i32, 2i32, mut out)
+}
+
+test "master layout and window groups support zero-alloc recompute, swaps, orientations, and tabs" {
+    let vp = Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1080i32 }
+    let m = MasterLayout.new(0.55, false, "left")
+    let out: Vec<TiledRect> = Vec.with_capacity(16u64)
+    m.insert_window(1u32)
+    m.insert_window(2u32)
+    m.insert_window(3u32)
+    master_recompute_zero_alloc_probe(m, vp, mut out)
+    assert out.len() == 3u64
+    // Master window 1 takes ~55% left; slaves 2 & 3 split right half vertically
+    assert out[0u64].win_id == 1u32 && out[0u64].frame.w > 1000i32
+    assert out[1u64].win_id == 2u32 && out[2u64].win_id == 3u32
+    assert out[1u64].frame.x == out[2u64].frame.x && out[2u64].frame.y > out[1u64].frame.y
+    assert m.swap_with_master(3u32)
+    m.recompute(vp, 4i32, 8i32, 2i32, mut out)
+    assert out[0u64].win_id == 3u32
+
+    let g = WindowGroup.new(1u32, 10u32)
+    g.add_member(11u32)
+    g.add_member(12u32)
+    assert g.active_win() == 12u32
+    assert g.cycle_active(1i32) == 10u32
+    assert g.cycle_active(-1i32) == 12u32
+    assert g.remove_member(12u32)
+    assert g.members.len() == 2u64
 }

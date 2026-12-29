@@ -1,0 +1,273 @@
+/// Pure Safe Bloodlang Linux Evdev Keycode & Runtime Hyprland Keybind Engine
+///
+/// Zero `std.Unsafe`, zero `libxkbcommon`.
+/// Maps Linux evdev scancodes (`<linux/input-event-codes.h>`) to Hyprland bind names,
+/// tracks modifier state, matches active submap + session-lock rules (`bind`/`bindl`/`bindr`/`bindm`),
+/// and converts `sendshortcut` key names back to evdev scancodes.
+namespace osmund_wm.input
+
+pub const BTN_LEFT: u32 = 272u32
+pub const BTN_RIGHT: u32 = 273u32
+pub const BTN_MIDDLE: u32 = 274u32
+
+// Linux evdev keycodes
+pub const KEY_ESC: u32 = 1u32
+pub const KEY_BACKSPACE: u32 = 14u32
+pub const KEY_TAB: u32 = 15u32
+pub const KEY_ENTER: u32 = 28u32
+pub const KEY_LCTRL: u32 = 29u32
+pub const KEY_LSHIFT: u32 = 42u32
+pub const KEY_RSHIFT: u32 = 54u32
+pub const KEY_LALT: u32 = 56u32
+pub const KEY_SPACE: u32 = 57u32
+pub const KEY_CAPSLOCK: u32 = 58u32
+pub const KEY_RCTRL: u32 = 97u32
+pub const KEY_RALT: u32 = 100u32
+pub const KEY_UP: u32 = 103u32
+pub const KEY_LEFT: u32 = 105u32
+pub const KEY_RIGHT: u32 = 106u32
+pub const KEY_DOWN: u32 = 108u32
+pub const KEY_INSERT: u32 = 110u32
+pub const KEY_DELETE: u32 = 111u32
+pub const KEY_LWIN: u32 = 125u32
+pub const KEY_RWIN: u32 = 126u32
+
+pub struct InputState {
+    pub mods: u32
+    pub caps_locked: bool
+    pub cursor_x: i32
+    pub cursor_y: i32
+    pub drag_active: bool
+    pub drag_is_resize: bool
+    pub drag_win_id: u32
+    pub drag_start_x: i32
+    pub drag_start_y: i32
+    pub drag_orig_rect: osmund_wm.layout.Rect
+    pub active_submap: str
+}
+
+pub fn InputState.new(w: i32, h: i32) -> InputState {
+    InputState {
+        mods: 0u32
+        caps_locked: false
+        cursor_x: w / 2i32
+        cursor_y: h / 2i32
+        drag_active: false
+        drag_is_resize: false
+        drag_win_id: 0u32
+        drag_start_x: 0i32
+        drag_start_y: 0i32
+        drag_orig_rect: osmund_wm.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+        active_submap: ""
+    }
+}
+
+/// Updates tracked modifier mask when an evdev modifier key changes. Returns `true` if modifier changed.
+pub fn InputState.update_modifier(mut st: InputState, keycode: u32, pressed: bool) -> bool {
+    let bit = if keycode == KEY_LSHIFT || keycode == KEY_RSHIFT {
+        osmund_wm.hypr_config.MOD_SHIFT
+    } else if keycode == KEY_LCTRL || keycode == KEY_RCTRL {
+        osmund_wm.hypr_config.MOD_CTRL
+    } else if keycode == KEY_LALT || keycode == KEY_RALT {
+        osmund_wm.hypr_config.MOD_ALT
+    } else if keycode == KEY_LWIN || keycode == KEY_RWIN {
+        osmund_wm.hypr_config.MOD_SUPER
+    } else if keycode == KEY_CAPSLOCK {
+        if pressed { st.caps_locked = !st.caps_locked }
+        return true
+    } else {
+        return false
+    }
+    if pressed { st.mods |= bit } else { st.mods &= (bit ^ 0xFFFF_FFFFu32) }
+    true
+}
+
+/// Converts tracked Hyprland mod mask to XKB `mods_depressed` bitmask (`Shift=1, Ctrl=4, Mod1=8, Mod4=64`).
+pub fn InputState.xkb_depressed(st: InputState) -> u32 {
+    let out = 0u32
+    if (st.mods & osmund_wm.hypr_config.MOD_SHIFT) != 0u32 { out |= 1u32 }
+    if (st.mods & osmund_wm.hypr_config.MOD_CTRL) != 0u32 { out |= 4u32 }
+    if (st.mods & osmund_wm.hypr_config.MOD_ALT) != 0u32 { out |= 8u32 }
+    if (st.mods & osmund_wm.hypr_config.MOD_SUPER) != 0u32 { out |= 64u32 }
+    out
+}
+
+pub fn InputState.xkb_locked(st: InputState) -> u32 {
+    if st.caps_locked { 2u32 } else { 0u32 }
+}
+
+pub fn evdev_to_hypr_key(code: u32) -> str {
+    if code == 1u32 { return "Escape" }
+    if code == 2u32 { return "1" }
+    if code == 3u32 { return "2" }
+    if code == 4u32 { return "3" }
+    if code == 5u32 { return "4" }
+    if code == 6u32 { return "5" }
+    if code == 7u32 { return "6" }
+    if code == 8u32 { return "7" }
+    if code == 9u32 { return "8" }
+    if code == 10u32 { return "9" }
+    if code == 11u32 { return "0" }
+    if code == 12u32 { return "minus" }
+    if code == 13u32 { return "equal" }
+    if code == 14u32 { return "Backspace" }
+    if code == 15u32 { return "Tab" }
+    if code == 16u32 { return "Q" }
+    if code == 17u32 { return "W" }
+    if code == 18u32 { return "E" }
+    if code == 19u32 { return "R" }
+    if code == 20u32 { return "T" }
+    if code == 21u32 { return "Y" }
+    if code == 22u32 { return "U" }
+    if code == 23u32 { return "I" }
+    if code == 24u32 { return "O" }
+    if code == 25u32 { return "P" }
+    if code == 26u32 { return "bracketleft" }
+    if code == 27u32 { return "bracketright" }
+    if code == 28u32 { return "Return" }
+    if code == 30u32 { return "A" }
+    if code == 31u32 { return "S" }
+    if code == 32u32 { return "D" }
+    if code == 33u32 { return "F" }
+    if code == 34u32 { return "G" }
+    if code == 35u32 { return "H" }
+    if code == 36u32 { return "J" }
+    if code == 37u32 { return "K" }
+    if code == 38u32 { return "L" }
+    if code == 39u32 { return "semicolon" }
+    if code == 40u32 { return "apostrophe" }
+    if code == 41u32 { return "grave" }
+    if code == 44u32 { return "Z" }
+    if code == 45u32 { return "X" }
+    if code == 46u32 { return "C" }
+    if code == 47u32 { return "V" }
+    if code == 48u32 { return "B" }
+    if code == 49u32 { return "N" }
+    if code == 50u32 { return "M" }
+    if code == 51u32 { return "comma" }
+    if code == 52u32 { return "period" }
+    if code == 53u32 { return "slash" }
+    if code == 57u32 { return "Space" }
+    if code == 59u32 { return "F1" }
+    if code == 60u32 { return "F2" }
+    if code == 61u32 { return "F3" }
+    if code == 62u32 { return "F4" }
+    if code == 63u32 { return "F5" }
+    if code == 64u32 { return "F6" }
+    if code == 65u32 { return "F7" }
+    if code == 66u32 { return "F8" }
+    if code == 67u32 { return "F9" }
+    if code == 68u32 { return "F10" }
+    if code == 87u32 { return "F11" }
+    if code == 88u32 { return "F12" }
+    if code == 102u32 { return "Home" }
+    if code == 103u32 { return "Up" }
+    if code == 104u32 { return "Prior" }
+    if code == 105u32 { return "Left" }
+    if code == 106u32 { return "Right" }
+    if code == 107u32 { return "End" }
+    if code == 108u32 { return "Down" }
+    if code == 109u32 { return "Next" }
+    if code == 110u32 { return "Insert" }
+    if code == 111u32 { return "Delete" }
+    if code == 272u32 { return "mouse:272" }
+    if code == 273u32 { return "mouse:273" }
+    if code == 274u32 { return "mouse:274" }
+    ""
+}
+
+pub fn hypr_key_to_evdev(name: str) -> u32 {
+    let k = name.trim()
+    if k == "Escape" || k == "ESC" { return 1u32 }
+    if k == "Return" || k == "ENTER" { return 28u32 }
+    if k == "Space" || k == "space" { return 57u32 }
+    if k == "Tab" { return 15u32 }
+    if k == "Backspace" || k == "BackSpace" { return 14u32 }
+    if k == "Insert" { return 110u32 }
+    if k == "Delete" { return 111u32 }
+    if k == "Left" { return 105u32 }
+    if k == "Right" { return 106u32 }
+    if k == "Up" { return 103u32 }
+    if k == "Down" { return 108u32 }
+    if k == "grave" { return 41u32 }
+    for code in 2..=120u32 {
+        let nm = evdev_to_hypr_key(code)
+        if !nm.is_empty() && key_eq_icase(nm, k) { return code }
+    }
+    0u32
+}
+
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn key_eq_icase(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    for i in 0..ab.len() {
+        if to_lower_ascii(ab[i]) != to_lower_ascii(bb[i]) { return false }
+    }
+    true
+}
+
+@derive(Copy)
+pub struct KeyMatchCtx {
+    pub mods: u32
+    pub keycode: u32
+    pub pressed: bool
+    pub session_locked: bool
+}
+
+/// Finds a matching Hyprland keybinding index in `binds` for `(ctx, submap)`.
+pub fn match_keybind(
+    binds: [osmund_wm.hypr_config.KeyBind],
+    ctx: KeyMatchCtx,
+    submap: str,
+) -> Option<u64> {
+    let kname = evdev_to_hypr_key(ctx.keycode)
+    if kname.is_empty() { return .None }
+    let is_mouse = ctx.keycode >= 272u32 && ctx.keycode <= 279u32
+    let i = binds.len()
+    while i > 0u64 {
+        i -= 1u64
+        let b = binds[i]
+        if b.submap != submap { continue }
+        if ctx.session_locked && !b.locked { continue }
+        if b.mouse != is_mouse { continue }
+        if b.release {
+            if ctx.pressed { continue }
+        } else {
+            if !ctx.pressed { continue }
+        }
+        if b.mods == ctx.mods && key_eq_icase(b.key, kname) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "evdev keycode engine tracks modifiers and matches Obuntu Hyprland binds" {
+    let st = InputState.new(1920i32, 1080i32)
+    assert st.update_modifier(KEY_LWIN, true)
+    assert st.mods == osmund_wm.hypr_config.MOD_SUPER
+    assert st.xkb_depressed() == 64u32
+
+    let binds: Vec<osmund_wm.hypr_config.KeyBind> = [
+        osmund_wm.hypr_config.KeyBind {
+            mods: osmund_wm.hypr_config.MOD_SUPER
+            key: "Q"
+            dispatcher: "killactive"
+            arg: ""
+            desc: ""
+            submap: ""
+            locked: false
+            repeat: false
+            release: false
+            mouse: false
+        }
+    ]
+    assert match_keybind(binds, KeyMatchCtx { mods: st.mods, keycode: 16u32, pressed: true, session_locked: false }, "") is .Some(0u64)
+    assert match_keybind(binds, KeyMatchCtx { mods: st.mods, keycode: 16u32, pressed: true, session_locked: true }, "") is .None
+    assert hypr_key_to_evdev("Insert") == 110u32
+}

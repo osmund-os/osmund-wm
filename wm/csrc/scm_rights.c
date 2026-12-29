@@ -1,23 +1,39 @@
 /*
- * Minimal 70-line POSIX libc-only shim for Linux syscalls not yet in Bloodlang
- * v0.0.26's safe std.os:
- *   - recvmsg / sendmsg with SCM_RIGHTS ancillary file-descriptor passing
- *   - memfd_create (for Wayland wl_keyboard keymap sharing)
- *   - SIGINT / SIGTERM flag + SIGPIPE ignore
+ * Minimal POSIX + Linux Kernel UAPI shim for syscalls/ioctls absent from Bloodlang
+ * v0.0.26 safe `std.os`:
+ *   - recvmsg / sendmsg with SCM_RIGHTS fd passing + SO_PEERCRED client PID
+ *   - memfd_create + SHM pool pixel copy (for zwlr_screencopy & nested Wayland client)
+ *   - AF_UNIX client connect (for nested Wayland backend)
+ *   - Detached /bin/sh process spawn with Wayland/Hyprland env (for exec / exec-once)
+ *   - Direct Linux DRM/KMS dumb-buffer double-buffered scanout (zero libdrm!)
+ *   - Direct Linux evdev /dev/input/event* reader (zero libinput!)
+ *   - SIGINT / SIGTERM / SIGCHLD / SIGPIPE handling
  *
- * ZERO third-party libraries (no libwayland, no libxkbcommon, no libffi).
- * Every single line of Wayland protocol marshaling, SHM mmap, tiling layout,
- * SIMD compositing, Hyprland config/IPC, and mods is 100% safe Bloodlang.
+ * ZERO third-party libraries (links strictly libc.so.6 + ld-linux-x86-64.so.2).
+ * Every single line of Wayland protocol logic, tiling/master/group layouts,
+ * Hyprland 0.53 config/regex/mods/IPC, animations, and AVX2 compositing is
+ * 100% pure zero-unsafe Bloodlang.
  */
 
 #define _GNU_SOURCE
+#include <drm/drm.h>
+#include <drm/drm_mode.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/input.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t g_quit_flag = 0;
@@ -27,6 +43,13 @@ static void on_quit_signal(int sig) {
     g_quit_flag = 1;
 }
 
+static void on_sigchld(int sig) {
+    (void)sig;
+    int saved = errno;
+    while (waitpid(-1, NULL, WNOHANG) > 0) {}
+    errno = saved;
+}
+
 void osw_sys_install_signals(void) {
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
@@ -34,6 +57,13 @@ void osw_sys_install_signals(void) {
     sa.sa_handler = on_quit_signal;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+
+    struct sigaction sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.sa_handler = on_sigchld;
+    sc.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+    sigaction(SIGCHLD, &sc, NULL);
+
     g_quit_flag = 0;
 }
 
@@ -120,7 +150,18 @@ int64_t osw_sys_send_with_fds(int32_t fd,
     return (int64_t)n;
 }
 
-/* Creates an anonymous sealed memfd populated with `data[0..len]` for XKB keymap sharing. */
+/* Returns peer process PID for an AF_UNIX client socket via SO_PEERCRED (0 on error). */
+int32_t osw_sys_get_peer_pid(int32_t fd) {
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    memset(&cred, 0, sizeof(cred));
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0) {
+        return (int32_t)cred.pid;
+    }
+    return 0;
+}
+
+/* Creates an anonymous memfd populated with `data[0..len]` for XKB keymap sharing. */
 int32_t osw_sys_create_memfd_with(const uint8_t *data, size_t len) {
     int32_t fd = (int32_t)syscall(__NR_memfd_create, "osmund-wm-keymap", 0x0001u /* MFD_CLOEXEC */);
     if (fd < 0) return -1;
@@ -135,4 +176,451 @@ int32_t osw_sys_create_memfd_with(const uint8_t *data, size_t len) {
         off += (size_t)w;
     }
     return fd;
+}
+
+/* Creates an anonymous memfd sized to `size` bytes (for nested Wayland SHM buffers). */
+int32_t osw_sys_create_memfd_sized(uint64_t size) {
+    int32_t fd = (int32_t)syscall(__NR_memfd_create, "osmund-wm-shm", 0x0001u);
+    if (fd < 0) return -1;
+    if (ftruncate(fd, (off_t)size) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/*
+ * Copies compositor ARGB/XRGB pixels into a client or nested Wayland SHM fd
+ * at `dst_offset` with `dst_stride` bytes/row. Returns 1 on success, 0 on error.
+ */
+uint32_t osw_sys_write_shm_fd(int32_t fd,
+                              uint64_t dst_offset,
+                              const uint32_t *pixels, size_t pixels_len,
+                              uint32_t src_w, uint32_t src_h,
+                              uint32_t src_x, uint32_t src_y,
+                              uint32_t dst_w, uint32_t dst_h,
+                              uint32_t dst_stride) {
+    if (fd < 0 || !pixels || dst_w == 0 || dst_h == 0 || dst_stride < dst_w * 4u) return 0u;
+    if ((uint64_t)src_w * (uint64_t)src_h > (uint64_t)pixels_len) return 0u;
+    uint64_t map_len = dst_offset + (uint64_t)dst_h * (uint64_t)dst_stride;
+    void *ptr = mmap(NULL, (size_t)map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) return 0u;
+
+    uint8_t *dst_base = (uint8_t *)ptr + dst_offset;
+    uint32_t copy_w = dst_w;
+    if (src_x >= src_w) copy_w = 0;
+    else if (src_x + copy_w > src_w) copy_w = src_w - src_x;
+
+    uint32_t copy_h = dst_h;
+    if (src_y >= src_h) copy_h = 0;
+    else if (src_y + copy_h > src_h) copy_h = src_h - src_y;
+
+    for (uint32_t y = 0; y < copy_h; y++) {
+        const uint32_t *src_row = pixels + (size_t)(src_y + y) * (size_t)src_w + (size_t)src_x;
+        memcpy(dst_base + (size_t)y * (size_t)dst_stride, src_row, (size_t)copy_w * 4u);
+    }
+    munmap(ptr, (size_t)map_len);
+    return 1u;
+}
+
+/* Connects a nonblocking AF_UNIX client socket to `path[0..len]` (returns fd >= 0 or -1). */
+int32_t osw_sys_connect_unix(const uint8_t *path, size_t len) {
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (len == 0 || len >= sizeof(addr.sun_path)) return -1;
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, len);
+    addr.sun_path[len] = '\0';
+
+    int32_t fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    return fd;
+}
+
+/* Spawns `/bin/sh -c <cmd>` detached with Wayland/Hyprland environment variables. */
+int32_t osw_sys_spawn_sh(const uint8_t *cmd, size_t cmd_len,
+                         const uint8_t *wl_disp, size_t wl_len,
+                         const uint8_t *hypr_sig, size_t sig_len,
+                         const uint8_t *env_lines, size_t env_len) {
+    if (!cmd || cmd_len == 0 || cmd_len > 4096) return -1;
+    char cmd_buf[4097];
+    memcpy(cmd_buf, cmd, cmd_len);
+    cmd_buf[cmd_len] = '\0';
+
+    char wl_buf[256];
+    size_t wcl = wl_len < 255 ? wl_len : 255;
+    if (wl_disp && wcl > 0) memcpy(wl_buf, wl_disp, wcl);
+    wl_buf[wcl] = '\0';
+
+    char sig_buf[256];
+    size_t scl = sig_len < 255 ? sig_len : 255;
+    if (hypr_sig && scl > 0) memcpy(sig_buf, hypr_sig, scl);
+    sig_buf[scl] = '\0';
+
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        setsid();
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        if (wcl > 0) setenv("WAYLAND_DISPLAY", wl_buf, 1);
+        if (scl > 0) setenv("HYPRLAND_INSTANCE_SIGNATURE", sig_buf, 1);
+        setenv("XDG_CURRENT_DESKTOP", "Hyprland", 1);
+        setenv("XDG_SESSION_TYPE", "wayland", 1);
+        if (env_lines && env_len > 0) {
+            size_t pos = 0;
+            while (pos < env_len) {
+                size_t nl = pos;
+                while (nl < env_len && env_lines[nl] != '\n') nl++;
+                size_t eq = pos;
+                while (eq < nl && env_lines[eq] != '=') eq++;
+                if (eq > pos && eq < nl && (nl - pos) < 512) {
+                    char k[256], v[512];
+                    size_t kl = eq - pos < 255 ? eq - pos : 255;
+                    size_t vl = (nl - eq - 1) < 511 ? (nl - eq - 1) : 511;
+                    memcpy(k, env_lines + pos, kl);
+                    k[kl] = '\0';
+                    memcpy(v, env_lines + eq + 1, vl);
+                    v[vl] = '\0';
+                    setenv(k, v, 1);
+                }
+                pos = nl + 1;
+            }
+        }
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            close(devnull);
+        }
+        execl("/bin/sh", "sh", "-c", cmd_buf, (char *)NULL);
+        _exit(127);
+    }
+    return (int32_t)pid;
+}
+
+/* ============================================================================
+ * Direct Linux Kernel DRM/KMS Dumb-Buffer Double-Buffered Scanout (Zero libdrm)
+ * ============================================================================ */
+
+typedef struct {
+    int in_use;
+    int fd;
+    uint32_t crtc_id;
+    uint32_t conn_id;
+    struct drm_mode_modeinfo mode;
+    uint32_t fb_id[2];
+    uint32_t handle[2];
+    uint32_t pitch[2];
+    uint64_t size[2];
+    uint8_t *map[2];
+    int front;
+    uint32_t saved_fb_id;
+    uint32_t saved_x, saved_y;
+    struct drm_mode_modeinfo saved_mode;
+    int has_saved;
+} DrmOutput;
+
+static DrmOutput g_drm[4];
+
+static const char *drm_conn_type_name(uint32_t t) {
+    switch (t) {
+        case DRM_MODE_CONNECTOR_eDP: return "eDP";
+        case DRM_MODE_CONNECTOR_DisplayPort: return "DP";
+        case DRM_MODE_CONNECTOR_HDMIA:
+        case DRM_MODE_CONNECTOR_HDMIB: return "HDMI-A";
+        case DRM_MODE_CONNECTOR_VGA: return "VGA";
+        case DRM_MODE_CONNECTOR_DSI: return "DSI";
+        case DRM_MODE_CONNECTOR_VIRTUAL: return "Virtual";
+        default: return "OUT";
+    }
+}
+
+static int drm_create_dumb_fb(int fd, uint32_t w, uint32_t h,
+                              uint32_t *handle_out, uint32_t *pitch_out,
+                              uint64_t *size_out, uint32_t *fb_out, uint8_t **map_out) {
+    struct drm_mode_create_dumb creq;
+    memset(&creq, 0, sizeof(creq));
+    creq.width = w;
+    creq.height = h;
+    creq.bpp = 32;
+    if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0) return -1;
+
+    struct drm_mode_fb_cmd fb;
+    memset(&fb, 0, sizeof(fb));
+    fb.width = w;
+    fb.height = h;
+    fb.pitch = creq.pitch;
+    fb.bpp = 32;
+    fb.depth = 24;
+    fb.handle = creq.handle;
+    if (ioctl(fd, DRM_IOCTL_MODE_ADDFB, &fb) < 0) {
+        struct drm_mode_destroy_dumb dreq = { .handle = creq.handle };
+        ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+        return -1;
+    }
+
+    struct drm_mode_map_dumb mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    mreq.handle = creq.handle;
+    if (ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) {
+        ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id);
+        struct drm_mode_destroy_dumb dreq = { .handle = creq.handle };
+        ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+        return -1;
+    }
+
+    void *m = mmap(NULL, (size_t)creq.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)mreq.offset);
+    if (m == MAP_FAILED) {
+        ioctl(fd, DRM_IOCTL_MODE_RMFB, &fb.fb_id);
+        struct drm_mode_destroy_dumb dreq = { .handle = creq.handle };
+        ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+        return -1;
+    }
+
+    *handle_out = creq.handle;
+    *pitch_out = creq.pitch;
+    *size_out = creq.size;
+    *fb_out = fb.fb_id;
+    *map_out = (uint8_t *)m;
+    return 0;
+}
+
+int32_t osw_sys_drm_open(int32_t *out_w, int32_t *out_h, int32_t *out_refresh_mhz,
+                         uint8_t *name_buf, size_t name_cap, uint64_t *name_len) {
+    if (name_len) *name_len = 0;
+    int slot = -1;
+    for (int i = 0; i < 4; i++) {
+        if (!g_drm[i].in_use) { slot = i; break; }
+    }
+    if (slot < 0) return -1;
+
+    for (int card = 0; card < 8; card++) {
+        char path[32];
+        snprintf(path, sizeof(path), "/dev/dri/card%d", card);
+        int fd = open(path, O_RDWR | O_CLOEXEC);
+        if (fd < 0) continue;
+
+        struct drm_mode_card_res res;
+        memset(&res, 0, sizeof(res));
+        if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0 || res.count_connectors == 0 || res.count_crtcs == 0) {
+            close(fd);
+            continue;
+        }
+        uint32_t conns[32], crtcs[16], encs[32], fbs[32];
+        res.connector_id_ptr = (uint64_t)(uintptr_t)conns;
+        res.crtc_id_ptr = (uint64_t)(uintptr_t)crtcs;
+        res.encoder_id_ptr = (uint64_t)(uintptr_t)encs;
+        res.fb_id_ptr = (uint64_t)(uintptr_t)fbs;
+        if (res.count_connectors > 32) res.count_connectors = 32;
+        if (res.count_crtcs > 16) res.count_crtcs = 16;
+        if (res.count_encoders > 32) res.count_encoders = 32;
+        if (res.count_fbs > 32) res.count_fbs = 32;
+        if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
+            close(fd);
+            continue;
+        }
+
+        for (uint32_t ci = 0; ci < res.count_connectors; ci++) {
+            struct drm_mode_get_connector conn;
+            memset(&conn, 0, sizeof(conn));
+            conn.connector_id = conns[ci];
+            if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) < 0) continue;
+            if (conn.connection != 1 /* DRM_MODE_CONNECTED */ || conn.count_modes == 0) continue;
+
+            struct drm_mode_modeinfo modes[64];
+            uint32_t c_encs[16];
+            uint32_t props[32];
+            uint64_t prop_vals[32];
+            conn.modes_ptr = (uint64_t)(uintptr_t)modes;
+            conn.encoders_ptr = (uint64_t)(uintptr_t)c_encs;
+            conn.props_ptr = (uint64_t)(uintptr_t)props;
+            conn.prop_values_ptr = (uint64_t)(uintptr_t)prop_vals;
+            if (conn.count_modes > 64) conn.count_modes = 64;
+            if (conn.count_encoders > 16) conn.count_encoders = 16;
+            if (conn.count_props > 32) conn.count_props = 32;
+            if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) < 0 || conn.count_modes == 0) continue;
+
+            uint32_t chosen_crtc = crtcs[0];
+            if (conn.encoder_id != 0) {
+                struct drm_mode_get_encoder enc;
+                memset(&enc, 0, sizeof(enc));
+                enc.encoder_id = conn.encoder_id;
+                if (ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &enc) == 0 && enc.crtc_id != 0) {
+                    chosen_crtc = enc.crtc_id;
+                }
+            }
+
+            DrmOutput *o = &g_drm[slot];
+            memset(o, 0, sizeof(*o));
+            o->fd = fd;
+            o->crtc_id = chosen_crtc;
+            o->conn_id = conn.connector_id;
+            o->mode = modes[0];
+
+            struct drm_mode_crtc cur_crtc;
+            memset(&cur_crtc, 0, sizeof(cur_crtc));
+            cur_crtc.crtc_id = chosen_crtc;
+            if (ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &cur_crtc) == 0) {
+                o->saved_fb_id = cur_crtc.fb_id;
+                o->saved_x = cur_crtc.x;
+                o->saved_y = cur_crtc.y;
+                o->saved_mode = cur_crtc.mode;
+                o->has_saved = 1;
+            }
+
+            if (drm_create_dumb_fb(fd, o->mode.hdisplay, o->mode.vdisplay,
+                                   &o->handle[0], &o->pitch[0], &o->size[0], &o->fb_id[0], &o->map[0]) < 0 ||
+                drm_create_dumb_fb(fd, o->mode.hdisplay, o->mode.vdisplay,
+                                   &o->handle[1], &o->pitch[1], &o->size[1], &o->fb_id[1], &o->map[1]) < 0) {
+                close(fd);
+                return -1;
+            }
+
+            /* Try initial modeset (verifies DRM master permission cleanly!) */
+            struct drm_mode_crtc set;
+            memset(&set, 0, sizeof(set));
+            set.crtc_id = o->crtc_id;
+            set.fb_id = o->fb_id[0];
+            set.set_connectors_ptr = (uint64_t)(uintptr_t)&o->conn_id;
+            set.count_connectors = 1;
+            set.mode = o->mode;
+            set.mode_valid = 1;
+            if (ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &set) < 0) {
+                /* Not DRM master (e.g. running under active desktop) — clean up safely */
+                for (int b = 0; b < 2; b++) {
+                    if (o->map[b]) munmap(o->map[b], (size_t)o->size[b]);
+                    if (o->fb_id[b]) ioctl(fd, DRM_IOCTL_MODE_RMFB, &o->fb_id[b]);
+                    if (o->handle[b]) {
+                        struct drm_mode_destroy_dumb dreq = { .handle = o->handle[b] };
+                        ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+                    }
+                }
+                close(fd);
+                return -1;
+            }
+
+            o->in_use = 1;
+            o->front = 0;
+            if (out_w) *out_w = (int32_t)o->mode.hdisplay;
+            if (out_h) *out_h = (int32_t)o->mode.vdisplay;
+            if (out_refresh_mhz) *out_refresh_mhz = (int32_t)(o->mode.vrefresh ? o->mode.vrefresh * 1000u : 60000u);
+            if (name_buf && name_cap > 0) {
+                int n = snprintf((char *)name_buf, name_cap, "%s-%u",
+                                 drm_conn_type_name(conn.connector_type), conn.connector_type_id);
+                if (name_len) *name_len = (n > 0 && (size_t)n < name_cap) ? (uint64_t)n : 0;
+            }
+            return slot;
+        }
+        close(fd);
+    }
+    return -1;
+}
+
+uint32_t osw_sys_drm_present(int32_t handle, const uint32_t *pixels, size_t pixels_len,
+                             uint32_t w, uint32_t h) {
+    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use || !pixels) return 0u;
+    DrmOutput *o = &g_drm[handle];
+    if ((uint64_t)w * (uint64_t)h > (uint64_t)pixels_len) return 0u;
+    int back = 1 - o->front;
+    uint32_t cw = w < o->mode.hdisplay ? w : o->mode.hdisplay;
+    uint32_t ch = h < o->mode.vdisplay ? h : o->mode.vdisplay;
+    for (uint32_t y = 0; y < ch; y++) {
+        memcpy(o->map[back] + (size_t)y * (size_t)o->pitch[back],
+               pixels + (size_t)y * (size_t)w,
+               (size_t)cw * 4u);
+    }
+    struct drm_mode_crtc_page_flip flip;
+    memset(&flip, 0, sizeof(flip));
+    flip.crtc_id = o->crtc_id;
+    flip.fb_id = o->fb_id[back];
+    if (ioctl(o->fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip) < 0) {
+        struct drm_mode_crtc set;
+        memset(&set, 0, sizeof(set));
+        set.crtc_id = o->crtc_id;
+        set.fb_id = o->fb_id[back];
+        set.set_connectors_ptr = (uint64_t)(uintptr_t)&o->conn_id;
+        set.count_connectors = 1;
+        set.mode = o->mode;
+        set.mode_valid = 1;
+        if (ioctl(o->fd, DRM_IOCTL_MODE_SETCRTC, &set) < 0) return 0u;
+    }
+    o->front = back;
+    return 1u;
+}
+
+void osw_sys_drm_close(int32_t handle) {
+    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use) return;
+    DrmOutput *o = &g_drm[handle];
+    if (o->has_saved && o->saved_fb_id != 0) {
+        struct drm_mode_crtc set;
+        memset(&set, 0, sizeof(set));
+        set.crtc_id = o->crtc_id;
+        set.fb_id = o->saved_fb_id;
+        set.x = o->saved_x;
+        set.y = o->saved_y;
+        set.set_connectors_ptr = (uint64_t)(uintptr_t)&o->conn_id;
+        set.count_connectors = 1;
+        set.mode = o->saved_mode;
+        set.mode_valid = 1;
+        ioctl(o->fd, DRM_IOCTL_MODE_SETCRTC, &set);
+    }
+    for (int b = 0; b < 2; b++) {
+        if (o->map[b]) munmap(o->map[b], (size_t)o->size[b]);
+        if (o->fb_id[b]) ioctl(o->fd, DRM_IOCTL_MODE_RMFB, &o->fb_id[b]);
+        if (o->handle[b]) {
+            struct drm_mode_destroy_dumb dreq = { .handle = o->handle[b] };
+            ioctl(o->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+        }
+    }
+    close(o->fd);
+    memset(o, 0, sizeof(*o));
+}
+
+/* ============================================================================
+ * Direct Linux evdev Input (/dev/input/event*) — Zero libinput!
+ * ============================================================================ */
+
+uint64_t osw_sys_evdev_open_all(int32_t *fds_out, size_t max_fds) {
+    uint64_t count = 0;
+    for (int i = 0; i < 32 && count < max_fds; i++) {
+        char path[32];
+        snprintf(path, sizeof(path), "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        unsigned long evbits[2] = {0, 0};
+        if (ioctl(fd, EVIOCGBIT(0, sizeof(evbits)), evbits) < 0) {
+            close(fd);
+            continue;
+        }
+        int useful = ((evbits[0] & (1UL << EV_KEY)) != 0) ||
+                     ((evbits[0] & (1UL << EV_REL)) != 0) ||
+                     ((evbits[0] & (1UL << EV_SW)) != 0);
+        if (!useful) {
+            close(fd);
+            continue;
+        }
+        fds_out[count++] = fd;
+    }
+    return count;
+}
+
+int32_t osw_sys_evdev_read(int32_t fd, uint16_t *type_out, uint16_t *code_out, int32_t *val_out) {
+    struct input_event ev;
+    ssize_t n = read(fd, &ev, sizeof(ev));
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+        return -1;
+    }
+    if ((size_t)n < sizeof(ev)) return 0;
+    if (type_out) *type_out = ev.type;
+    if (code_out) *code_out = ev.code;
+    if (val_out) *val_out = ev.value;
+    return 1;
 }
