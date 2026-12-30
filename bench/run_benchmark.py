@@ -572,17 +572,66 @@ def bench_real_hyprland_ecosystem() -> dict:
                     "nested_ready": nready,
                 }
 
-            # 6b. Headless virtual-output snapshot, BGRA readback, hitbox, & declarative layout.json presets
+            # 6b. Headless virtual-output snapshot, BGRA readback, hitbox, & modular 1:1 layout packages
             if ipc_sock_eco:
                 snap_j = json.loads(ipc_send(ipc_sock_eco, "j/snapshot"))
                 rb_j = json.loads(ipc_send(ipc_sock_eco, "j/readback"))
                 hb_j = json.loads(ipc_send(ipc_sock_eco, "j/hitbox 100 100"))
-                ipc_send(ipc_sock_eco, "dispatch layoutpreset windows-11")
+
+                # Hot-switch: osmund-layout-windows -> osmund-layout-macos -> omarchy -> reload_layout clean reset
+                ipc_send(ipc_sock_eco, "dispatch layoutpreset osmund-layout-windows")
                 lp_win = json.loads(ipc_send(ipc_sock_eco, "j/layoutpreset"))
-                ipc_send(ipc_sock_eco, "dispatch layoutpreset macos")
+                mon_win = json.loads(ipc_send(ipc_sock_eco, "j/monitors"))
+                opt_pkg_win = json.loads(ipc_send(ipc_sock_eco, "j/getoption general:layout_package"))
+                opt_sty_win = json.loads(ipc_send(ipc_sock_eco, "j/getoption general:titlebar_buttons_style"))
+                opt_bb_win = json.loads(ipc_send(ipc_sock_eco, "j/getoption general:layout_bar_bottom"))
+
+                ipc_send(ipc_sock_eco, "dispatch layoutpreset osmund-layout-macos")
                 lp_mac = json.loads(ipc_send(ipc_sock_eco, "j/layoutpreset"))
-                ipc_send(ipc_sock_eco, "dispatch layoutpreset osmund")
-                lp_osm = json.loads(ipc_send(ipc_sock_eco, "j/layoutpreset"))
+                mon_mac = json.loads(ipc_send(ipc_sock_eco, "j/monitors"))
+                opt_bt_mac = json.loads(ipc_send(ipc_sock_eco, "j/getoption general:layout_bar_top"))
+
+                ipc_send(ipc_sock_eco, "dispatch layoutpreset omarchy")
+                lp_om = json.loads(ipc_send(ipc_sock_eco, "j/layoutpreset"))
+                mon_om = json.loads(ipc_send(ipc_sock_eco, "j/monitors"))
+
+                # Isolated on-disk layout.json install -> switch -> uninstall (delete) -> reload_layout clean reset
+                with tempfile.TemporaryDirectory(prefix="osw_lpkg_") as lrt:
+                    os.chmod(lrt, 0o700)
+                    fake_home = Path(lrt) / "home"
+                    lay_file = fake_home / ".config" / "osmund" / "current" / "layout.json"
+                    lay_file.parent.mkdir(parents=True, exist_ok=True)
+                    lenv = env.copy()
+                    lenv["XDG_RUNTIME_DIR"] = lrt
+                    lenv["HOME"] = str(fake_home)
+                    lenv.pop("WAYLAND_DISPLAY", None)
+                    lenv.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
+                    lcomp = subprocess.Popen(
+                        [str(WM_BIN), "--no-fb"],
+                        env=lenv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    )
+                    try:
+                        lready = lcomp.stdout.readline().strip()
+                        lsock = re.search(r"ipc=(\S*)", lready).group(1)
+                        lay_file.write_text('{"package":"osmund-layout-macos"}\n', encoding="utf-8")
+                        ipc_send(lsock, "reload_layout")
+                        lp_disk_mac = json.loads(ipc_send(lsock, "j/layoutpreset"))
+                        lay_file.unlink()
+                        ipc_send(lsock, "reload_layout")
+                        lp_disk_rst = json.loads(ipc_send(lsock, "j/layoutpreset"))
+                    finally:
+                        lcomp.send_signal(signal.SIGTERM)
+                        lcomp.wait(timeout=3)
+
+                # Also exercise live `reload_layout` on primary eco compositor
+                ipc_send(ipc_sock_eco, "reload_layout")
+                lp_rst = json.loads(ipc_send(ipc_sock_eco, "j/layoutpreset"))
+                mon_rst = json.loads(ipc_send(ipc_sock_eco, "j/monitors"))
+                if (Path.home() / ".config" / "osmund" / "current" / "layout.json").exists():
+                    ipc_send(ipc_sock_eco, "dispatch layoutpreset none")
+                    lp_rst = json.loads(ipc_send(ipc_sock_eco, "j/layoutpreset"))
+                    mon_rst = json.loads(ipc_send(ipc_sock_eco, "j/monitors"))
+
                 # Test live <1ms Display Safe Area / Broken Screen Dead-Zone Masking reload!
                 t_sa0 = time.perf_counter_ns()
                 ipc_send(ipc_sock_eco, "dispatch safearea HEADLESS-1 20 60 10 80")
@@ -595,18 +644,71 @@ def bench_real_hyprland_ecosystem() -> dict:
                         and rb_j.get("frame_hash") == snap_j.get("frame_hash")
                         and snap_j.get("blur_allocated_bytes") == 0
                         and "hit" in hb_j
+                        and lp_win.get("id") == "windows-11"
+                        and lp_win.get("package_id") == "osmund-layout-windows"
                         and lp_win.get("wm_mode") == "freedom"
                         and lp_win.get("aero_snap") is True
+                        and lp_win.get("titlebar_buttons_style") == "right-icons"
+                        and lp_win.get("titlebar_buttons_side") == "right"
+                        and lp_win.get("bar_top") == 0
+                        and lp_win.get("bar_bottom") == 48
+                        and lp_win.get("dock_floating") is False
+                        and mon_win[0]["reserved"] == [0, 0, 0, 48]
+                        and opt_pkg_win.get("str") == "osmund-layout-windows"
+                        and opt_sty_win.get("str") == "right-icons"
+                        and opt_bb_win.get("int") == 48
+                        and lp_mac.get("id") == "macos"
+                        and lp_mac.get("package_id") == "osmund-layout-macos"
+                        and lp_mac.get("wm_mode") == "freedom"
+                        and lp_mac.get("titlebar_buttons_style") == "left-dots"
                         and lp_mac.get("titlebar_buttons_side") == "left"
+                        and lp_mac.get("bar_top") == 26
+                        and lp_mac.get("bar_bottom") == 0
+                        and lp_mac.get("dock_floating") is True
+                        and lp_mac.get("dock_height") == 64
+                        and lp_mac.get("dock_margin") == 8
                         and lp_mac.get("rounding") == 12
-                        and lp_osm.get("wm_mode") == "dwindle"
+                        and mon_mac[0]["reserved"] == [0, 26, 0, 0]
+                        and opt_bt_mac.get("int") == 26
+                        and lp_om.get("id") == "omarchy"
+                        and lp_om.get("package_id") == ""
+                        and lp_om.get("wm_mode") == "dwindle"
+                        and lp_om.get("aero_snap") is False
+                        and lp_om.get("titlebar_buttons_style") == "none"
+                        and lp_om.get("titlebar_buttons_side") == "none"
+                        and lp_om.get("bar_top") == 0
+                        and lp_om.get("bar_bottom") == 0
+                        and lp_om.get("dock_floating") is False
+                        and mon_om[0]["reserved"] == [0, 0, 0, 0]
+                        and lp_disk_mac.get("package_id") == "osmund-layout-macos"
+                        and lp_disk_mac.get("bar_top") == 26
+                        and lp_disk_rst.get("id") == "osmund"
+                        and lp_disk_rst.get("package_id") == ""
+                        and lp_disk_rst.get("wm_mode") == "dwindle"
+                        and lp_disk_rst.get("bar_top") == 0
+                        and lp_disk_rst.get("bar_bottom") == 0
+                        and lp_disk_rst.get("dock_floating") is False
+                        and lp_rst.get("id") == "osmund"
+                        and lp_rst.get("package_id") == ""
+                        and lp_rst.get("wm_mode") == "dwindle"
+                        and lp_rst.get("titlebar_buttons_style") == "right-icons"
+                        and lp_rst.get("bar_top") == 0
+                        and lp_rst.get("bar_bottom") == 0
+                        and lp_rst.get("dock_floating") is False
+                        and mon_rst[0]["reserved"] == [0, 0, 0, 0]
                         and len(sa_j.get("monitors", [])) == 1
                         and sa_j["monitors"][0]["insets"]["right"] == 80
                     ),
                     "frame_hash": snap_j.get("frame_hash"),
                     "blur_allocated_bytes": snap_j.get("blur_allocated_bytes"),
-                    "win11_mode": lp_win.get("wm_mode"),
-                    "macos_buttons": lp_mac.get("titlebar_buttons_side"),
+                    "win11_package": lp_win.get("package_id"),
+                    "win11_bar_bottom": lp_win.get("bar_bottom"),
+                    "macos_package": lp_mac.get("package_id"),
+                    "macos_buttons_style": lp_mac.get("titlebar_buttons_style"),
+                    "macos_dock_floating": lp_mac.get("dock_floating"),
+                    "omarchy_buttons_style": lp_om.get("titlebar_buttons_style"),
+                    "reload_reset_id": lp_rst.get("id"),
+                    "reload_reset_package": lp_rst.get("package_id"),
                     "safe_area_ipc_us": round(sa_rtt_us, 1),
                 }
 

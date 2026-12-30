@@ -178,9 +178,17 @@ priv fn WinCompositor.primary_work_area(c: WinCompositor) -> osmund_wm_core.layo
         mname = c.monitors[0u64].name.clone()
     }
     let ins = c.safe_areas.insets_for(mname)
-    if ins.is_zero() { return base }
-    let sr = osmund_wm_core.safe_area.safe_rect_for(base.w, base.h, ins)
-    osmund_wm_core.layout.Rect { x: base.x + sr.x, y: base.y + sr.y, w: sr.w, h: sr.h }
+    if !ins.is_zero() {
+        let sr = osmund_wm_core.safe_area.safe_rect_for(base.w, base.h, ins)
+        base = osmund_wm_core.layout.Rect { x: base.x + sr.x, y: base.y + sr.y, w: sr.w, h: sr.h }
+    }
+    osmund_wm_core.layout_preset.apply_bar_insets(
+        base,
+        c.config.layout_bar_top,
+        c.config.layout_bar_bottom,
+        c.config.layout_bar_left,
+        c.config.layout_bar_right,
+    )
 }
 
 priv fn WinCompositor.refresh_monitors(mut c: WinCompositor) needs { Win32Platform } {
@@ -454,7 +462,19 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
             let m = c.monitors[i]
             if i > 0u64 { out.push_str(",") }
             let foc = if m.primary { "true" } else { "false" }
-            out.push_str("{\"id\":${m.id},\"name\":\"${m.name}\",\"width\":${m.full_w},\"height\":${m.full_h},\"workArea\":[${m.work.x},${m.work.y},${m.work.w},${m.work.h}],\"activeWorkspace\":{\"id\":${c.ws_idx()},\"name\":\"${c.ws_idx()}\"},\"focused\":$foc}")
+            let wa = if m.primary {
+                c.primary_work_area()
+            } else {
+                let ins = c.safe_areas.insets_for(m.name)
+                let mb = if ins.is_zero() { m.work } else {
+                    let sr = osmund_wm_core.safe_area.safe_rect_for(m.work.w, m.work.h, ins)
+                    osmund_wm_core.layout.Rect { x: m.work.x + sr.x, y: m.work.y + sr.y, w: sr.w, h: sr.h }
+                }
+                osmund_wm_core.layout_preset.apply_bar_insets(
+                    mb, c.config.layout_bar_top, c.config.layout_bar_bottom, c.config.layout_bar_left, c.config.layout_bar_right,
+                )
+            }
+            out.push_str("{\"id\":${m.id},\"name\":\"${m.name}\",\"width\":${m.full_w},\"height\":${m.full_h},\"workArea\":[${wa.x},${wa.y},${wa.w},${wa.h}],\"activeWorkspace\":{\"id\":${c.ws_idx()},\"name\":\"${c.ws_idx()}\"},\"focused\":$foc}")
         }
         out.push_str("]")
         return out.to_str() ?? "[]"
@@ -510,7 +530,14 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
         return osmund_wm_core.hypr_config.get_option_json(c.config, cmd[10u64..cmd.len()].trim())
     }
     if cmd == "layoutpreset" {
-        return "{\"id\":\"${c.config.layout_preset_id}\",\"wm_mode\":\"${c.config.layout_name}\",\"gaps_in\":${c.config.palette.gaps_in},\"gaps_out\":${c.config.palette.gaps_out},\"border_size\":${c.config.palette.border_size},\"rounding\":${c.config.palette.rounding},\"titlebar_buttons_side\":\"${c.config.titlebar_buttons_side}\",\"aero_snap\":${c.config.aero_snap_enabled},\"blur_enabled\":${c.config.blur_enabled},\"shadow_enabled\":${c.config.shadow_enabled}}"
+        return osmund_wm_core.layout_preset.layout_preset_json(c.config)
+    }
+    if cmd == "reload_layout" {
+        let dl = osmund_wm_core.layout_preset.load_current_layout_json(c.home_dir)
+            ?? osmund_wm_core.layout_preset.DeclarativeLayout.for_preset("osmund")
+        osmund_wm_core.layout_preset.apply_to_hypr_config(dl, mut c.config)
+        c.recompute_and_apply()
+        return "ok"
     }
     if cmd == "takeover" {
         return c.takeover.to_json()
@@ -577,7 +604,13 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
         }
         if osmund_wm_core.layout_preset.load_current_layout_json(c.home_dir) is .Some(dl) {
             osmund_wm_core.layout_preset.apply_to_hypr_config(dl, mut fresh)
+        } else if fresh.sources_loaded == 0u32 {
+            osmund_wm_core.layout_preset.apply_to_hypr_config(
+                osmund_wm_core.layout_preset.DeclarativeLayout.for_preset("osmund"),
+                mut fresh,
+            )
         }
+        c.safe_areas = osmund_wm_core.safe_area.load_safe_areas(c.home_dir)
         c.config = move fresh
         c.recompute_and_apply()
         return "ok"
@@ -1303,7 +1336,7 @@ priv fn WinCompositor.handle_ai_action(mut c: WinCompositor, raw: str) -> str ne
         } else {
             let _ = c.run_dispatcher("layoutpreset", a)
         }
-        return "{\"ok\":true,\"action\":\"set_layout\",\"preset\":\"${c.config.layout_preset_id}\",\"wm_mode\":\"${c.config.layout_name}\"}"
+        return "{\"ok\":true,\"action\":\"set_layout\",\"preset\":\"${c.config.layout_preset_id}\",\"package_id\":\"${c.config.layout_package_id}\",\"wm_mode\":\"${c.config.layout_name}\"}"
     }
     if verb == "move" || verb == "resize" {
         let parts = arg.split("|")
@@ -1377,6 +1410,85 @@ test "WinCompositor executes shared Dwindle/Master tiling, Hyprland batch IPC, a
             assert diag.contains("\"schema_version\":\"1.0.0\"")
             let _ = comp.handle_ipc("dispatch ai_mcp off")
             assert comp.handle_ipc("j/semantic_tree").contains("ai_mcp_disabled")
+            }
+        }
+    }
+}
+
+test "WinCompositor modular 1:1 layout packages hot-switch cleanly and reset with zero leftover state on uninstall" {
+    let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+    provide { std.sys.MemFs } {
+        provide { std.sys.SystemEnv } {
+            provide { Win32Platform } {
+            let comp = WinCompositor.new(move cfg, "", "/home/wintest", true)
+            comp.refresh_monitors()
+            let base_wa = comp.primary_work_area()
+            assert base_wa.x == 0i32 && base_wa.y == 0i32 && base_wa.w == 1920i32 && base_wa.h == 1040i32
+
+            // 1. osmund-layout-windows -> right-icons, freedom, aero_snap=true, bar_bottom=48, work area -48px
+            assert comp.handle_ipc("dispatch layoutpreset osmund-layout-windows") == "ok"
+            assert comp.config.layout_preset_id == "windows-11" && comp.config.layout_package_id == "osmund-layout-windows"
+            assert comp.config.layout_name == "freedom" && comp.config.aero_snap_enabled
+            assert comp.config.titlebar_buttons_style == "right-icons" && comp.config.titlebar_buttons_side == "right"
+            assert comp.config.layout_bar_top == 0i32 && comp.config.layout_bar_bottom == 48i32 && !comp.config.layout_dock_floating
+            let wa_win = comp.primary_work_area()
+            assert wa_win.y == 0i32 && wa_win.h == 992i32
+            let lp_win = comp.handle_ipc("j/layoutpreset")
+            assert lp_win.contains("\"package_id\":\"osmund-layout-windows\"") && lp_win.contains("\"titlebar_buttons_style\":\"right-icons\"") && lp_win.contains("\"bar_bottom\":48")
+
+            // 2. osmund-layout-macos -> left-dots, freedom, aero_snap=true, bar_top=26, bar_bottom=0, dock_floating=true, y+=26 / h-=26
+            assert comp.handle_ipc("dispatch layoutpreset osmund-layout-macos") == "ok"
+            assert comp.config.layout_preset_id == "macos" && comp.config.layout_package_id == "osmund-layout-macos"
+            assert comp.config.layout_name == "freedom" && comp.config.aero_snap_enabled
+            assert comp.config.titlebar_buttons_style == "left-dots" && comp.config.titlebar_buttons_side == "left"
+            assert comp.config.layout_bar_top == 26i32 && comp.config.layout_bar_bottom == 0i32
+            assert comp.config.layout_dock_floating && comp.config.layout_dock_height == 64i32 && comp.config.layout_dock_margin == 8i32
+            let wa_mac = comp.primary_work_area()
+            assert wa_mac.y == 26i32 && wa_mac.h == 1014i32
+            let lp_mac = comp.handle_ipc("j/layoutpreset")
+            assert lp_mac.contains("\"package_id\":\"osmund-layout-macos\"") && lp_mac.contains("\"titlebar_buttons_style\":\"left-dots\"") && lp_mac.contains("\"bar_top\":26") && lp_mac.contains("\"dock_floating\":true")
+
+            // 3. omarchy -> none, dwindle, 0px bars, dock_floating=false
+            assert comp.handle_ipc("dispatch layoutpreset omarchy") == "ok"
+            assert comp.config.layout_preset_id == "omarchy" && comp.config.layout_package_id == ""
+            assert comp.config.layout_name == "dwindle" && !comp.config.aero_snap_enabled
+            assert comp.config.titlebar_buttons_style == "none" && comp.config.titlebar_buttons_side == "none"
+            assert comp.config.layout_bar_top == 0i32 && comp.config.layout_bar_bottom == 0i32
+            assert !comp.config.layout_dock_floating && comp.config.layout_dock_height == 0i32 && comp.config.layout_dock_margin == 0i32
+            let wa_om = comp.primary_work_area()
+            assert wa_om.y == 0i32 && wa_om.h == 1040i32
+
+            // 4. On-disk install via layout.json + reload_layout, then uninstall (delete layout.json) + reload_layout clean reset
+            let json_s = "{\"package\":\"osmund-layout-macos\"}"
+            let jb: Vec<u8> = Vec.with_capacity(json_s.len())
+            let raw: [u8] = json_s
+            for i in 0..raw.len() { jb.push(raw[i]) }
+            let wrote = try {
+                std.sys.Fs.make_dir_all("/home/wintest/.config/osmund/current")?
+                std.sys.Fs.write("/home/wintest/.config/osmund/current/layout.json", jb)?
+                true
+            } catch { _ => false }
+            assert wrote
+            assert comp.handle_ipc("reload_layout") == "ok"
+            assert comp.config.layout_package_id == "osmund-layout-macos" && comp.config.layout_bar_top == 26i32 && comp.config.layout_dock_floating
+
+            let removed = try { std.sys.Fs.remove("/home/wintest/.config/osmund/current/layout.json")?; true } catch { _ => false }
+            assert removed
+            assert comp.handle_ipc("reload_layout") == "ok"
+            assert comp.config.layout_preset_id == "osmund" && comp.config.layout_package_id == ""
+            assert comp.config.layout_name == "dwindle" && comp.config.aero_snap_enabled
+            assert comp.config.titlebar_buttons_style == "right-icons" && comp.config.titlebar_buttons_side == "right"
+            assert comp.config.layout_bar_top == 0i32 && comp.config.layout_bar_bottom == 0i32 && comp.config.layout_bar_left == 0i32 && comp.config.layout_bar_right == 0i32
+            assert !comp.config.layout_dock_floating && comp.config.layout_dock_height == 0i32 && comp.config.layout_dock_margin == 0i32
+            assert comp.config.palette.gaps_in == 4i32 && comp.config.palette.gaps_out == 8i32 && comp.config.palette.border_size == 2i32 && comp.config.palette.rounding == 8i32
+            let wa_rst = comp.primary_work_area()
+            assert wa_rst.y == 0i32 && wa_rst.h == 1040i32
+
+            // 5. Also verify full `reload` resets to default osmund when layout.json is absent
+            assert comp.handle_ipc("dispatch layoutpreset osmund-layout-windows") == "ok"
+            assert comp.config.layout_bar_bottom == 48i32
+            assert comp.handle_ipc("reload") == "ok"
+            assert comp.config.layout_preset_id == "osmund" && comp.config.layout_package_id == "" && comp.config.layout_bar_bottom == 0i32 && !comp.config.layout_dock_floating
             }
         }
     }

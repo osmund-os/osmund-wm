@@ -1,14 +1,14 @@
-/// Declarative Layout Support (`~/.config/osmund/current/layout.json`) for `osmund-wm`
+/// Declarative Layout & Modular 1:1 Layout Package Support (`~/.config/osmund/current/layout.json`)
 ///
 /// 100% Pure Safe Bloodlang — ZERO `std.Unsafe`, zero external JSON libs, shared by
 /// BOTH Linux (`osmund-wm`) and Windows (`osmund-wm-win.exe`).
 ///
-/// Supports `osmund-core::ShellLayoutAdapter` presets cleanly on startup and config reload:
-///  - `osmund`     : Dwindle tiling, 4/8 gaps, 2px border, 8px rounding, right buttons, Aero Snap, Liquid Glass blur
-///  - `windows-11` : Freedom floating + Aero Snap (halves/quarters/max), 0/0 gaps, 1px border, 8px rounding, right buttons
-///  - `omarchy`    : Dwindle tiling, 4/8 gaps, 2px border, 0px sharp corners, right buttons, blur
-///  - `ubuntu`     : Freedom floating + Aero Snap halves, 0/0 gaps, 1px border, 10px rounding, right buttons
-///  - `macos`      : Freedom floating + Aero Snap, 0/0 gaps, 1px border, 12px rounding, left traffic-light buttons, glass blur
+/// Supports modular install-on-switch / uninstall-on-change 1:1 Layout Packages and built-in presets:
+///  - `osmund-layout-windows` (`windows-11`/`win11`/`windows`): freedom + Aero Snap, 48px bottom taskbar, right-icons
+///  - `osmund-layout-macos` (`macos`)                         : freedom + Aero Snap, 26px top menubar, floating dock (64px/8px), left-dots
+///  - `omarchy`                                               : dwindle tiling, 4/8 gaps, 2px border, 0px corners, no titlebar buttons
+///  - `ubuntu`                                                : freedom + Aero Snap, 0/0 gaps, 1px border, 10px rounding, right-icons
+///  - `osmund` / `none` / default                             : dwindle tiling, 4/8 gaps, 2px border, 8px rounding, right-icons, Aero Snap
 namespace osmund_wm_core.layout_preset
 
 @derive(Copy, Eq, Show)
@@ -27,30 +27,86 @@ pub enum AeroSnapEdge {
 
 pub struct DeclarativeLayout {
     pub id: str
-    pub wm_mode: str               // "dwindle" | "master" | "freedom"
+    pub package_id: str              // "osmund-layout-windows" | "osmund-layout-macos" | ""
+    pub wm_mode: str                 // "dwindle" | "master" | "freedom"
     pub gaps_in: i32
     pub gaps_out: i32
     pub border_size: i32
     pub rounding: i32
-    pub titlebar_buttons_side: str // "right" | "left"
+    pub titlebar_buttons_style: str  // "left-dots" | "right-icons" | "none"
+    pub titlebar_buttons_side: str   // "left" | "right" | "none"
+    pub bar_top: i32
+    pub bar_bottom: i32
+    pub bar_left: i32
+    pub bar_right: i32
+    pub dock_floating: bool
+    pub dock_height: i32
+    pub dock_margin: i32
     pub aero_snap: bool
     pub blur_enabled: bool
     pub shadow_enabled: bool
     pub loaded_from_file: bool
 }
 
-/// Built-in canonical presets matching `osmund-core::ShellLayoutAdapter`.
+priv fn side_for_button_style(style: str) -> str {
+    if style == "left-dots" { return "left" }
+    if style == "right-icons" { return "right" }
+    if style == "none" { return "none" }
+    "right"
+}
+
+priv fn style_for_button_side(side: str) -> str {
+    if side == "left" { return "left-dots" }
+    if side == "right" { return "right-icons" }
+    if side == "none" { return "none" }
+    "right-icons"
+}
+
+/// Built-in canonical presets & 1:1 modular layout packages matching `osmund-core::ShellLayoutAdapter`.
 pub fn DeclarativeLayout.for_preset(name: str) -> DeclarativeLayout {
     let key = name.trim()
-    if key == "windows-11" || key == "win11" || key == "windows" {
+    if key == "osmund-layout-windows" || key == "windows-11" || key == "win11" || key == "windows" {
         return DeclarativeLayout {
             id: "windows-11"
+            package_id: "osmund-layout-windows"
             wm_mode: "freedom"
             gaps_in: 0i32
             gaps_out: 0i32
             border_size: 1i32
             rounding: 8i32
+            titlebar_buttons_style: "right-icons"
             titlebar_buttons_side: "right"
+            bar_top: 0i32
+            bar_bottom: 48i32
+            bar_left: 0i32
+            bar_right: 0i32
+            dock_floating: false
+            dock_height: 0i32
+            dock_margin: 0i32
+            aero_snap: true
+            blur_enabled: true
+            shadow_enabled: true
+            loaded_from_file: false
+        }
+    }
+    if key == "osmund-layout-macos" || key == "macos" {
+        return DeclarativeLayout {
+            id: "macos"
+            package_id: "osmund-layout-macos"
+            wm_mode: "freedom"
+            gaps_in: 0i32
+            gaps_out: 0i32
+            border_size: 1i32
+            rounding: 12i32
+            titlebar_buttons_style: "left-dots"
+            titlebar_buttons_side: "left"
+            bar_top: 26i32
+            bar_bottom: 0i32
+            bar_left: 0i32
+            bar_right: 0i32
+            dock_floating: true
+            dock_height: 64i32
+            dock_margin: 8i32
             aero_snap: true
             blur_enabled: true
             shadow_enabled: true
@@ -60,12 +116,21 @@ pub fn DeclarativeLayout.for_preset(name: str) -> DeclarativeLayout {
     if key == "omarchy" {
         return DeclarativeLayout {
             id: "omarchy"
+            package_id: ""
             wm_mode: "dwindle"
             gaps_in: 4i32
             gaps_out: 8i32
             border_size: 2i32
             rounding: 0i32
-            titlebar_buttons_side: "right"
+            titlebar_buttons_style: "none"
+            titlebar_buttons_side: "none"
+            bar_top: 0i32
+            bar_bottom: 0i32
+            bar_left: 0i32
+            bar_right: 0i32
+            dock_floating: false
+            dock_height: 0i32
+            dock_margin: 0i32
             aero_snap: false
             blur_enabled: true
             shadow_enabled: false
@@ -75,41 +140,44 @@ pub fn DeclarativeLayout.for_preset(name: str) -> DeclarativeLayout {
     if key == "ubuntu" {
         return DeclarativeLayout {
             id: "ubuntu"
+            package_id: ""
             wm_mode: "freedom"
             gaps_in: 0i32
             gaps_out: 0i32
             border_size: 1i32
             rounding: 10i32
+            titlebar_buttons_style: "right-icons"
             titlebar_buttons_side: "right"
+            bar_top: 0i32
+            bar_bottom: 0i32
+            bar_left: 0i32
+            bar_right: 0i32
+            dock_floating: false
+            dock_height: 0i32
+            dock_margin: 0i32
             aero_snap: true
             blur_enabled: false
             shadow_enabled: true
             loaded_from_file: false
         }
     }
-    if key == "macos" {
-        return DeclarativeLayout {
-            id: "macos"
-            wm_mode: "freedom"
-            gaps_in: 0i32
-            gaps_out: 0i32
-            border_size: 1i32
-            rounding: 12i32
-            titlebar_buttons_side: "left"
-            aero_snap: true
-            blur_enabled: true
-            shadow_enabled: true
-            loaded_from_file: false
-        }
-    }
     DeclarativeLayout {
         id: "osmund"
+        package_id: ""
         wm_mode: "dwindle"
         gaps_in: 4i32
         gaps_out: 8i32
         border_size: 2i32
         rounding: 8i32
+        titlebar_buttons_style: "right-icons"
         titlebar_buttons_side: "right"
+        bar_top: 0i32
+        bar_bottom: 0i32
+        bar_left: 0i32
+        bar_right: 0i32
+        dock_floating: false
+        dock_height: 0i32
+        dock_margin: 0i32
         aero_snap: true
         blur_enabled: true
         shadow_enabled: true
@@ -145,19 +213,39 @@ priv fn json_find_value(text: str, key: str) -> Option<str> {
     .Some(after[0u64..end].trim())
 }
 
+priv fn json_find_nonempty(text: str, key: str) -> Option<str> {
+    if json_find_value(text, key) is .Some(v) {
+        if !v.is_empty() { return .Some(v) }
+    }
+    .None
+}
+
 priv fn parse_json_bool(raw: str) -> Option<bool> {
     if raw == "true" || raw == "1" { return .Some(true) }
     if raw == "false" || raw == "0" { return .Some(false) }
     .None
 }
 
-/// Parses `~/.config/osmund/current/layout.json` into a `DeclarativeLayout`, starting
-/// from the named preset (`id`/`preset`/`layout`) and applying any explicit field overrides!
+/// Parses `~/.config/osmund/current/layout.json` into a `DeclarativeLayout`, resolving
+/// the base preset from `package`/`package_id`/`id`/`preset`/`layout` and applying explicit overrides.
 pub fn parse_layout_json(text: str) -> DeclarativeLayout {
-    let preset_name = json_find_value(text, "id")
-        ?? (json_find_value(text, "preset") ?? (json_find_value(text, "layout") ?? "osmund"))
+    let preset_name = json_find_nonempty(text, "package")
+        ?? (json_find_nonempty(text, "package_id")
+            ?? (json_find_nonempty(text, "id")
+                ?? (json_find_nonempty(text, "preset")
+                    ?? (json_find_nonempty(text, "layout") ?? "osmund"))))
     let dl = DeclarativeLayout.for_preset(preset_name)
     dl.loaded_from_file = true
+
+    if json_find_value(text, "package_id") is .Some(pid) {
+        dl.package_id = pid
+    } else if json_find_value(text, "package") is .Some(pkg) {
+        if pkg == "none" || pkg == "osmund" || pkg.is_empty() {
+            dl.package_id = ""
+        } else if dl.package_id.is_empty() {
+            dl.package_id = pkg
+        }
+    }
 
     if json_find_value(text, "wm_mode") is .Some(m) {
         if m == "freedom" || m == "dwindle" || m == "master" { dl.wm_mode = m }
@@ -183,7 +271,43 @@ pub fn parse_layout_json(text: str) -> DeclarativeLayout {
         if n >= 0i64 { dl.rounding = std.num.clamp(n, 0i64, 64i64).to_i32() }
     }
     if json_find_value(text, "titlebar_buttons_side") is .Some(s) {
-        if s == "left" || s == "right" { dl.titlebar_buttons_side = s }
+        if s == "left" || s == "right" || s == "none" {
+            dl.titlebar_buttons_style = style_for_button_side(s)
+            dl.titlebar_buttons_side = s
+        }
+    }
+    if json_find_value(text, "titlebar_buttons_style") is .Some(st) {
+        if st == "left-dots" || st == "right-icons" || st == "none" {
+            dl.titlebar_buttons_side = side_for_button_style(st)
+            dl.titlebar_buttons_style = st
+        }
+    }
+    if json_find_value(text, "bar_top") is .Some(v) {
+        let n = std.num.parse_i64(v) ?? -1i64
+        if n >= 0i64 { dl.bar_top = std.num.clamp(n, 0i64, 512i64).to_i32() }
+    }
+    if json_find_value(text, "bar_bottom") is .Some(v) {
+        let n = std.num.parse_i64(v) ?? -1i64
+        if n >= 0i64 { dl.bar_bottom = std.num.clamp(n, 0i64, 512i64).to_i32() }
+    }
+    if json_find_value(text, "bar_left") is .Some(v) {
+        let n = std.num.parse_i64(v) ?? -1i64
+        if n >= 0i64 { dl.bar_left = std.num.clamp(n, 0i64, 512i64).to_i32() }
+    }
+    if json_find_value(text, "bar_right") is .Some(v) {
+        let n = std.num.parse_i64(v) ?? -1i64
+        if n >= 0i64 { dl.bar_right = std.num.clamp(n, 0i64, 512i64).to_i32() }
+    }
+    if json_find_value(text, "dock_floating") is .Some(v) {
+        if parse_json_bool(v) is .Some(b) { dl.dock_floating = b }
+    }
+    if json_find_value(text, "dock_height") is .Some(v) {
+        let n = std.num.parse_i64(v) ?? -1i64
+        if n >= 0i64 { dl.dock_height = std.num.clamp(n, 0i64, 256i64).to_i32() }
+    }
+    if json_find_value(text, "dock_margin") is .Some(v) {
+        let n = std.num.parse_i64(v) ?? -1i64
+        if n >= 0i64 { dl.dock_margin = std.num.clamp(n, 0i64, 128i64).to_i32() }
     }
     if json_find_value(text, "aero_snap") is .Some(v) {
         if parse_json_bool(v) is .Some(b) { dl.aero_snap = b }
@@ -216,7 +340,31 @@ pub fn load_current_layout_json(home: str) -> Option<DeclarativeLayout> needs { 
     .None
 }
 
-/// Applies a `DeclarativeLayout` cleanly onto a live `HyprConfig` (zero bloat, hot-reload safe!).
+/// Zero-allocation reserved bar/taskbar/menubar geometry inset helper (clamped safely so `w >= 160`, `h >= 120`).
+@budget(max_heap_allocs: 0)
+pub fn apply_bar_insets(
+    wa: osmund_wm_core.layout.Rect,
+    top: i32,
+    bottom: i32,
+    left: i32,
+    right: i32,
+) -> osmund_wm_core.layout.Rect {
+    let avail_w = std.num.max(wa.w - 160i32, 0i32)
+    let avail_h = std.num.max(wa.h - 120i32, 0i32)
+    let l = std.num.clamp(left, 0i32, avail_w)
+    let r = std.num.clamp(right, 0i32, std.num.max(avail_w - l, 0i32))
+    let t = std.num.clamp(top, 0i32, avail_h)
+    let b = std.num.clamp(bottom, 0i32, std.num.max(avail_h - t, 0i32))
+    osmund_wm_core.layout.Rect {
+        x: wa.x + l
+        y: wa.y + t
+        w: std.num.max(wa.w - l - r, 160i32)
+        h: std.num.max(wa.h - t - b, 120i32)
+    }
+}
+
+/// Overwrites every layout-package field on a live `HyprConfig` so switching packages
+/// or resetting to default leaves ZERO stale bar/dock/button/snap/tiling state!
 pub fn apply_to_hypr_config(dl: DeclarativeLayout, mut cfg: osmund_wm_core.hypr_config.HyprConfig) {
     cfg.layout_name = dl.wm_mode.clone()
     cfg.palette.gaps_in = dl.gaps_in
@@ -226,12 +374,26 @@ pub fn apply_to_hypr_config(dl: DeclarativeLayout, mut cfg: osmund_wm_core.hypr_
     cfg.blur_enabled = dl.blur_enabled
     cfg.shadow_enabled = dl.shadow_enabled
     cfg.layout_preset_id = dl.id.clone()
+    cfg.layout_package_id = dl.package_id.clone()
+    cfg.titlebar_buttons_style = dl.titlebar_buttons_style.clone()
     cfg.titlebar_buttons_side = dl.titlebar_buttons_side.clone()
+    cfg.layout_bar_top = dl.bar_top
+    cfg.layout_bar_bottom = dl.bar_bottom
+    cfg.layout_bar_left = dl.bar_left
+    cfg.layout_bar_right = dl.bar_right
+    cfg.layout_dock_floating = dl.dock_floating
+    cfg.layout_dock_height = dl.dock_height
+    cfg.layout_dock_margin = dl.dock_margin
     cfg.aero_snap_enabled = dl.aero_snap
 }
 
 pub fn DeclarativeLayout.to_json(dl: DeclarativeLayout) -> str {
-    "{\"id\":\"${dl.id}\",\"wm_mode\":\"${dl.wm_mode}\",\"gaps_in\":${dl.gaps_in},\"gaps_out\":${dl.gaps_out},\"border_size\":${dl.border_size},\"rounding\":${dl.rounding},\"titlebar_buttons_side\":\"${dl.titlebar_buttons_side}\",\"aero_snap\":${dl.aero_snap},\"blur_enabled\":${dl.blur_enabled},\"shadow_enabled\":${dl.shadow_enabled},\"loaded_from_file\":${dl.loaded_from_file}}"
+    "{\"id\":\"${dl.id}\",\"package_id\":\"${dl.package_id}\",\"wm_mode\":\"${dl.wm_mode}\",\"gaps_in\":${dl.gaps_in},\"gaps_out\":${dl.gaps_out},\"border_size\":${dl.border_size},\"rounding\":${dl.rounding},\"titlebar_buttons_style\":\"${dl.titlebar_buttons_style}\",\"titlebar_buttons_side\":\"${dl.titlebar_buttons_side}\",\"bar_top\":${dl.bar_top},\"bar_bottom\":${dl.bar_bottom},\"bar_left\":${dl.bar_left},\"bar_right\":${dl.bar_right},\"dock_floating\":${dl.dock_floating},\"dock_height\":${dl.dock_height},\"dock_margin\":${dl.dock_margin},\"aero_snap\":${dl.aero_snap},\"blur_enabled\":${dl.blur_enabled},\"shadow_enabled\":${dl.shadow_enabled},\"loaded_from_file\":${dl.loaded_from_file}}"
+}
+
+/// Canonical `j/layoutpreset` JSON payload shared identically by Linux `osmund-wm` and Windows `osmund-wm-win`.
+pub fn layout_preset_json(cfg: osmund_wm_core.hypr_config.HyprConfig) -> str {
+    "{\"id\":\"${cfg.layout_preset_id}\",\"package_id\":\"${cfg.layout_package_id}\",\"wm_mode\":\"${cfg.layout_name}\",\"gaps_in\":${cfg.palette.gaps_in},\"gaps_out\":${cfg.palette.gaps_out},\"border_size\":${cfg.palette.border_size},\"rounding\":${cfg.palette.rounding},\"titlebar_buttons_style\":\"${cfg.titlebar_buttons_style}\",\"titlebar_buttons_side\":\"${cfg.titlebar_buttons_side}\",\"bar_top\":${cfg.layout_bar_top},\"bar_bottom\":${cfg.layout_bar_bottom},\"bar_left\":${cfg.layout_bar_left},\"bar_right\":${cfg.layout_bar_right},\"dock_floating\":${cfg.layout_dock_floating},\"dock_height\":${cfg.layout_dock_height},\"dock_margin\":${cfg.layout_dock_margin},\"aero_snap\":${cfg.aero_snap_enabled},\"blur_enabled\":${cfg.blur_enabled},\"shadow_enabled\":${cfg.shadow_enabled}}"
 }
 
 pub fn parse_aero_snap_edge(arg: str) -> Option<AeroSnapEdge> {
@@ -285,18 +447,71 @@ pub fn aero_snap_rect(
     }
 }
 
-test "Declarative layout.json supports osmund, windows-11, omarchy, ubuntu, macos presets and zero-alloc Aero Snap" {
-    let win11 = parse_layout_json("{\"id\":\"windows-11\"}")
-    assert win11.wm_mode == "freedom" && win11.gaps_in == 0i32 && win11.rounding == 8i32 && win11.titlebar_buttons_side == "right" && win11.aero_snap
+test "Declarative layout.json supports modular 1:1 layout packages, presets, bar insets, and zero-alloc Aero Snap" {
+    let win11 = parse_layout_json("{\"package\":\"osmund-layout-windows\"}")
+    assert win11.id == "windows-11" && win11.package_id == "osmund-layout-windows"
+    assert win11.wm_mode == "freedom" && win11.gaps_in == 0i32 && win11.gaps_out == 0i32
+    assert win11.border_size == 1i32 && win11.rounding == 8i32 && win11.aero_snap
+    assert win11.titlebar_buttons_style == "right-icons" && win11.titlebar_buttons_side == "right"
+    assert win11.bar_top == 0i32 && win11.bar_bottom == 48i32 && win11.bar_left == 0i32 && win11.bar_right == 0i32
+    assert !win11.dock_floating && win11.dock_height == 0i32 && win11.dock_margin == 0i32
 
-    let mac = parse_layout_json("{\"id\":\"macos\"}")
-    assert mac.wm_mode == "freedom" && mac.titlebar_buttons_side == "left" && mac.rounding == 12i32 && mac.blur_enabled
+    let mac = parse_layout_json("{\"package_id\":\"osmund-layout-macos\"}")
+    assert mac.id == "macos" && mac.package_id == "osmund-layout-macos"
+    assert mac.wm_mode == "freedom" && mac.aero_snap && mac.rounding == 12i32 && mac.blur_enabled && mac.shadow_enabled
+    assert mac.titlebar_buttons_style == "left-dots" && mac.titlebar_buttons_side == "left"
+    assert mac.bar_top == 26i32 && mac.bar_bottom == 0i32 && mac.bar_left == 0i32 && mac.bar_right == 0i32
+    assert mac.dock_floating && mac.dock_height == 64i32 && mac.dock_margin == 8i32
 
-    let omar = parse_layout_json("{\"id\":\"omarchy\",\"gaps_in\":6,\"rounding\":2}")
-    assert omar.wm_mode == "dwindle" && omar.gaps_in == 6i32 && omar.rounding == 2i32 && !omar.aero_snap
+    let omar = parse_layout_json("{\"id\":\"omarchy\",\"package_id\":\"\",\"gaps_in\":6,\"rounding\":2}")
+    assert omar.id == "omarchy" && omar.package_id == "" && omar.wm_mode == "dwindle"
+    assert omar.titlebar_buttons_style == "none" && omar.titlebar_buttons_side == "none"
+    assert omar.gaps_in == 6i32 && omar.rounding == 2i32 && !omar.aero_snap
+    assert omar.bar_top == 0i32 && omar.bar_bottom == 0i32 && !omar.dock_floating
 
     let ubu = DeclarativeLayout.for_preset("ubuntu")
-    assert ubu.wm_mode == "freedom" && ubu.rounding == 10i32 && ubu.aero_snap
+    assert ubu.id == "ubuntu" && ubu.package_id == "" && ubu.wm_mode == "freedom" && ubu.rounding == 10i32 && ubu.aero_snap
+    assert ubu.titlebar_buttons_style == "right-icons" && ubu.titlebar_buttons_side == "right"
+
+    let none_dl = DeclarativeLayout.for_preset("none")
+    assert none_dl.id == "osmund" && none_dl.package_id == "" && none_dl.wm_mode == "dwindle"
+    assert none_dl.titlebar_buttons_style == "right-icons" && none_dl.titlebar_buttons_side == "right"
+    assert none_dl.bar_top == 0i32 && none_dl.bar_bottom == 0i32 && !none_dl.dock_floating
+
+    // Style <-> side automatic synchronization & explicit bar/dock overrides
+    let ov1 = parse_layout_json("{\"id\":\"osmund\",\"titlebar_buttons_style\":\"left-dots\",\"bar_top\":30,\"bar_left\":12,\"dock_floating\":true,\"dock_height\":56,\"dock_margin\":6}")
+    assert ov1.titlebar_buttons_style == "left-dots" && ov1.titlebar_buttons_side == "left"
+    assert ov1.bar_top == 30i32 && ov1.bar_left == 12i32 && ov1.dock_floating && ov1.dock_height == 56i32 && ov1.dock_margin == 6i32
+    let ov2 = parse_layout_json("{\"id\":\"windows-11\",\"titlebar_buttons_side\":\"none\",\"bar_bottom\":0}")
+    assert ov2.titlebar_buttons_side == "none" && ov2.titlebar_buttons_style == "none" && ov2.bar_bottom == 0i32
+
+    // Zero-alloc bar insets clamping (w >= 160, h >= 120)
+    let full = osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1080i32 }
+    let wa_win = apply_bar_insets(full, win11.bar_top, win11.bar_bottom, win11.bar_left, win11.bar_right)
+    assert wa_win.x == 0i32 && wa_win.y == 0i32 && wa_win.w == 1920i32 && wa_win.h == 1032i32
+    let wa_mac = apply_bar_insets(full, mac.bar_top, mac.bar_bottom, mac.bar_left, mac.bar_right)
+    assert wa_mac.x == 0i32 && wa_mac.y == 26i32 && wa_mac.w == 1920i32 && wa_mac.h == 1054i32
+    let clamped = apply_bar_insets(osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 200i32, h: 150i32 }, 100i32, 100i32, 100i32, 100i32)
+    assert clamped.w == 160i32 && clamped.h == 120i32 && clamped.x == 40i32 && clamped.y == 30i32
+
+    // Hot-switch sequence: osmund-layout-windows -> osmund-layout-macos -> omarchy -> uninstall clean reset
+    let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+    apply_to_hypr_config(DeclarativeLayout.for_preset("osmund-layout-windows"), mut cfg)
+    assert cfg.layout_package_id == "osmund-layout-windows" && cfg.layout_bar_bottom == 48i32 && cfg.layout_bar_top == 0i32
+    assert osmund_wm_core.hypr_config.get_option_json(cfg, "general:layout_package").contains("\"osmund-layout-windows\"")
+    assert osmund_wm_core.hypr_config.get_option_json(cfg, "general:titlebar_buttons_style").contains("\"right-icons\"")
+    assert osmund_wm_core.hypr_config.get_option_json(cfg, "general:layout_bar_bottom").contains(":48,")
+
+    apply_to_hypr_config(DeclarativeLayout.for_preset("osmund-layout-macos"), mut cfg)
+    assert cfg.layout_package_id == "osmund-layout-macos" && cfg.layout_bar_top == 26i32 && cfg.layout_bar_bottom == 0i32
+    assert cfg.titlebar_buttons_style == "left-dots" && cfg.titlebar_buttons_side == "left"
+    assert cfg.layout_dock_floating && cfg.layout_dock_height == 64i32 && cfg.layout_dock_margin == 8i32
+    assert osmund_wm_core.hypr_config.get_option_json(cfg, "general:layout_bar_top").contains(":26,")
+
+    apply_to_hypr_config(DeclarativeLayout.for_preset("omarchy"), mut cfg)
+    assert cfg.layout_preset_id == "omarchy" && cfg.layout_package_id == "" && cfg.layout_name == "dwindle"
+    assert cfg.titlebar_buttons_style == "none" && cfg.titlebar_buttons_side == "none"
+    assert cfg.layout_bar_top == 0i32 && cfg.layout_bar_bottom == 0i32 && !cfg.layout_dock_floating && cfg.layout_dock_height == 0i32 && cfg.layout_dock_margin == 0i32
 
     let wa = osmund_wm_core.layout.Rect { x: 0i32, y: 24i32, w: 1920i32, h: 1056i32 }
     let left_half = aero_snap_rect(wa, .Left, 0i32, 0i32)
@@ -308,9 +523,9 @@ test "Declarative layout.json supports osmund, windows-11, omarchy, ubuntu, maco
     assert tl_q.w == 960i32 && tl_q.h == 528i32
     assert br_q.x == 960i32 && br_q.y == 24i32 + 528i32 && br_q.w == 960i32 && br_q.h == 528i32
 
-    // Verify canonical ~/.config/osmund/current/layout.json file loading via MemFs
+    // Verify canonical ~/.config/osmund/current/layout.json install -> uninstall lifecycle via MemFs
     provide { std.sys.MemFs } {
-        let json_s = "{\"id\":\"macos\",\"wm_mode\":\"freedom\",\"rounding\":14,\"aero_snap\":true}"
+        let json_s = "{\"package\":\"osmund-layout-macos\",\"rounding\":14,\"aero_snap\":true}"
         let jb: Vec<u8> = Vec.with_capacity(json_s.len())
         let raw: [u8] = json_s
         for i in 0..raw.len() { jb.push(raw[i]) }
@@ -321,6 +536,17 @@ test "Declarative layout.json supports osmund, windows-11, omarchy, ubuntu, maco
         } catch { _ => false }
         assert ok
         let loaded = load_current_layout_json("/home/test")
-        assert loaded is .Some(dl) && dl.id == "macos" && dl.rounding == 14i32 && dl.titlebar_buttons_side == "left" && dl.loaded_from_file
+        assert loaded is .Some(dl) && dl.id == "macos" && dl.package_id == "osmund-layout-macos" && dl.rounding == 14i32 && dl.titlebar_buttons_style == "left-dots" && dl.bar_top == 26i32 && dl.dock_floating && dl.loaded_from_file
+        if loaded is .Some(dl2) { apply_to_hypr_config(dl2, mut cfg) }
+        assert cfg.layout_package_id == "osmund-layout-macos" && cfg.layout_bar_top == 26i32
+
+        let rm_ok = try { std.sys.Fs.remove("/home/test/.config/osmund/current/layout.json")?; true } catch { _ => false }
+        assert rm_ok
+        let after_uninstall = load_current_layout_json("/home/test")
+        assert after_uninstall is .None
+        apply_to_hypr_config(after_uninstall ?? DeclarativeLayout.for_preset("osmund"), mut cfg)
+        assert cfg.layout_preset_id == "osmund" && cfg.layout_package_id == "" && cfg.layout_name == "dwindle"
+        assert cfg.titlebar_buttons_style == "right-icons" && cfg.titlebar_buttons_side == "right"
+        assert cfg.layout_bar_top == 0i32 && cfg.layout_bar_bottom == 0i32 && !cfg.layout_dock_floating && cfg.layout_dock_height == 0i32 && cfg.layout_dock_margin == 0i32
     }
 }

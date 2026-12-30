@@ -151,7 +151,16 @@ pub struct HyprConfig {
     pub palette: osmund_wm_core.theme.Palette
     pub layout_name: str
     pub layout_preset_id: str
+    pub layout_package_id: str
+    pub titlebar_buttons_style: str
     pub titlebar_buttons_side: str
+    pub layout_bar_top: i32
+    pub layout_bar_bottom: i32
+    pub layout_bar_left: i32
+    pub layout_bar_right: i32
+    pub layout_dock_floating: bool
+    pub layout_dock_height: i32
+    pub layout_dock_margin: i32
     pub aero_snap_enabled: bool
     pub kb_layout: str
     pub kb_variant: str
@@ -219,7 +228,16 @@ pub fn HyprConfig.default_osmund(kind: osmund_wm_core.theme.ThemeKind) -> HyprCo
         palette: pal
         layout_name: "dwindle"
         layout_preset_id: "osmund"
+        layout_package_id: ""
+        titlebar_buttons_style: "right-icons"
         titlebar_buttons_side: "right"
+        layout_bar_top: 0i32
+        layout_bar_bottom: 0i32
+        layout_bar_left: 0i32
+        layout_bar_right: 0i32
+        layout_dock_floating: false
+        layout_dock_height: 0i32
+        layout_dock_margin: 0i32
         aero_snap_enabled: true
         kb_layout: "gb"
         kb_variant: ""
@@ -927,7 +945,13 @@ pub fn get_option_json(cfg: HyprConfig, opt: str) -> str {
     if opt == "general:border_size" { return "{\"option\":\"general:border_size\",\"int\":${cfg.palette.border_size},\"set\":true}" }
     if opt == "general:layout" { return "{\"option\":\"general:layout\",\"str\":\"${cfg.layout_name}\",\"set\":true}" }
     if opt == "general:layout_preset" { return "{\"option\":\"general:layout_preset\",\"str\":\"${cfg.layout_preset_id}\",\"set\":true}" }
+    if opt == "general:layout_package" { return "{\"option\":\"general:layout_package\",\"str\":\"${cfg.layout_package_id}\",\"set\":true}" }
+    if opt == "general:titlebar_buttons_style" { return "{\"option\":\"general:titlebar_buttons_style\",\"str\":\"${cfg.titlebar_buttons_style}\",\"set\":true}" }
     if opt == "general:titlebar_buttons_side" { return "{\"option\":\"general:titlebar_buttons_side\",\"str\":\"${cfg.titlebar_buttons_side}\",\"set\":true}" }
+    if opt == "general:layout_bar_top" { return "{\"option\":\"general:layout_bar_top\",\"int\":${cfg.layout_bar_top},\"set\":true}" }
+    if opt == "general:layout_bar_bottom" { return "{\"option\":\"general:layout_bar_bottom\",\"int\":${cfg.layout_bar_bottom},\"set\":true}" }
+    if opt == "general:layout_bar_left" { return "{\"option\":\"general:layout_bar_left\",\"int\":${cfg.layout_bar_left},\"set\":true}" }
+    if opt == "general:layout_bar_right" { return "{\"option\":\"general:layout_bar_right\",\"int\":${cfg.layout_bar_right},\"set\":true}" }
     if opt == "general:aero_snap" {
         let v = if cfg.aero_snap_enabled { 1i32 } else { 0i32 }
         return "{\"option\":\"general:aero_snap\",\"int\":$v,\"set\":true}"

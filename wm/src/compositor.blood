@@ -310,16 +310,17 @@ priv fn Compositor.special_slot_for(mut c: Compositor, name: str) -> u32 {
     slot
 }
 
-/// Work area after subtracting per-monitor display safe-area insets AND exclusive zones of mapped layer-shell surfaces!
+/// Work area after subtracting per-monitor display safe-area insets, layer-shell exclusive zones,
+/// and active layout package bar geometry (`layout_bar_{top,bottom,left,right}`).
 pub fn Compositor.work_area(c: Compositor) -> osmund_wm_core.layout.Rect {
     let m = c.monitors[c.focused_monitor]
     let ins = c.safe_areas.insets_for(m.name)
     let sr = osmund_wm_core.safe_area.safe_rect_for(m.width, m.height, ins)
-    let x = sr.x + m.reserved_l
-    let y = sr.y + m.reserved_t
-    let w = std.num.max(sr.w - m.reserved_l - m.reserved_r, 64i32)
-    let h = std.num.max(sr.h - m.reserved_t - m.reserved_b, 64i32)
-    osmund_wm_core.layout.Rect { x: x, y: y, w: w, h: h }
+    let eff_t = std.num.max(m.reserved_t, c.config.layout_bar_top)
+    let eff_b = std.num.max(m.reserved_b, c.config.layout_bar_bottom)
+    let eff_l = std.num.max(m.reserved_l, c.config.layout_bar_left)
+    let eff_r = std.num.max(m.reserved_r, c.config.layout_bar_right)
+    osmund_wm_core.layout_preset.apply_bar_insets(sr, eff_t, eff_b, eff_l, eff_r)
 }
 
 pub fn Compositor.viewport(c: Compositor) -> osmund_wm_core.layout.Rect {
@@ -1353,7 +1354,11 @@ priv fn Compositor.handle_single_ipc(
             let vrr = if m.vrr { "true" } else { "false" }
             let cur_ws = c.ws_idx()
             let wname = c.ws_name(cur_ws.to_u32())
-            out.push_str("{\"id\":${m.id},\"name\":\"${m.name}\",\"description\":\"${m.desc}\",\"width\":${m.width},\"height\":${m.height},\"refreshRate\":$hz,\"x\":${m.x},\"y\":${m.y},\"activeWorkspace\":{\"id\":$cur_ws,\"name\":\"$wname\"},\"specialWorkspace\":{\"id\":0,\"name\":\"${m.special_ws_name}\"},\"reserved\":[${m.reserved_l},${m.reserved_t},${m.reserved_r},${m.reserved_b}],\"scale\":$sc,\"transform\":${m.transform},\"focused\":$foc,\"dpmsStatus\":$dpms,\"vrr\":$vrr}")
+            let rl = std.num.max(m.reserved_l, c.config.layout_bar_left)
+            let rt = std.num.max(m.reserved_t, c.config.layout_bar_top)
+            let rr = std.num.max(m.reserved_r, c.config.layout_bar_right)
+            let rb = std.num.max(m.reserved_b, c.config.layout_bar_bottom)
+            out.push_str("{\"id\":${m.id},\"name\":\"${m.name}\",\"description\":\"${m.desc}\",\"width\":${m.width},\"height\":${m.height},\"refreshRate\":$hz,\"x\":${m.x},\"y\":${m.y},\"activeWorkspace\":{\"id\":$cur_ws,\"name\":\"$wname\"},\"specialWorkspace\":{\"id\":0,\"name\":\"${m.special_ws_name}\"},\"reserved\":[$rl,$rt,$rr,$rb],\"scale\":$sc,\"transform\":${m.transform},\"focused\":$foc,\"dpmsStatus\":$dpms,\"vrr\":$vrr}")
         }
         out.push_str("]")
         return out.to_str() ?? "[]"
@@ -1497,7 +1502,19 @@ priv fn Compositor.handle_single_ipc(
     }
 
     if cmd == "layoutpreset" {
-        return "{\"id\":\"${c.config.layout_preset_id}\",\"wm_mode\":\"${c.config.layout_name}\",\"gaps_in\":${c.config.palette.gaps_in},\"gaps_out\":${c.config.palette.gaps_out},\"border_size\":${c.config.palette.border_size},\"rounding\":${c.config.palette.rounding},\"titlebar_buttons_side\":\"${c.config.titlebar_buttons_side}\",\"aero_snap\":${c.config.aero_snap_enabled},\"blur_enabled\":${c.config.blur_enabled},\"shadow_enabled\":${c.config.shadow_enabled}}"
+        return osmund_wm_core.layout_preset.layout_preset_json(c.config)
+    }
+
+    if cmd == "reload_layout" {
+        let dl = osmund_wm_core.layout_preset.load_current_layout_json(c.home_dir)
+            ?? osmund_wm_core.layout_preset.DeclarativeLayout.for_preset("osmund")
+        osmund_wm_core.layout_preset.apply_to_hypr_config(dl, mut c.config)
+        c.recompute_layers()
+        c.apply_layout_to_clients(mut srv)
+        c.bg_dirty = true
+        c.damage_dirty = true
+        ipc.broadcast_event("configreloaded>>")
+        return "ok"
     }
 
     if cmd == "takeover" {
@@ -1584,12 +1601,19 @@ priv fn Compositor.handle_single_ipc(
         }
         if osmund_wm_core.layout_preset.load_current_layout_json(c.home_dir) is .Some(dl) {
             osmund_wm_core.layout_preset.apply_to_hypr_config(dl, mut fresh)
+        } else if fresh.sources_loaded == 0u32 {
+            osmund_wm_core.layout_preset.apply_to_hypr_config(
+                osmund_wm_core.layout_preset.DeclarativeLayout.for_preset("osmund"),
+                mut fresh,
+            )
         }
         c.safe_areas = osmund_wm_core.safe_area.load_safe_areas(c.home_dir)
         c.config = move fresh
         c.anim.enabled = c.config.animations_enabled && c.mods.animations_mod_enabled
         c.recompute_layers()
         c.apply_layout_to_clients(mut srv)
+        c.bg_dirty = true
+        c.damage_dirty = true
         ipc.broadcast_event("configreloaded>>")
         return "ok"
     }
@@ -1964,7 +1988,10 @@ pub fn Compositor.run_dispatcher(
     if disp == "layoutpreset" {
         let dl = osmund_wm_core.layout_preset.DeclarativeLayout.for_preset(arg)
         osmund_wm_core.layout_preset.apply_to_hypr_config(dl, mut c.config)
+        c.recompute_layers()
         c.apply_layout_to_clients(mut srv)
+        c.bg_dirty = true
+        c.damage_dirty = true
         ipc.broadcast_event("configreloaded>>")
         return "ok"
     }
@@ -2760,11 +2787,12 @@ priv fn Compositor.handle_ai_action(
         let a = arg.trim()
         if a == "dwindle" || a == "master" || a == "freedom" {
             c.config.layout_name = a.clone()
+            c.recompute_layers()
             c.apply_layout_to_clients(mut srv)
         } else {
             let _ = c.run_dispatcher(mut srv, mut ipc, "layoutpreset", a)
         }
-        return "{\"ok\":true,\"action\":\"set_layout\",\"preset\":\"${c.config.layout_preset_id}\",\"wm_mode\":\"${c.config.layout_name}\"}"
+        return "{\"ok\":true,\"action\":\"set_layout\",\"preset\":\"${c.config.layout_preset_id}\",\"package_id\":\"${c.config.layout_package_id}\",\"wm_mode\":\"${c.config.layout_name}\"}"
     }
 
     if verb == "ipc_call" {
@@ -2813,4 +2841,26 @@ test "Compositor handles layer exclusive zones, Master+Dwindle layouts, and name
     let s1 = comp.special_slot_for("dropdown")
     let s2 = comp.special_slot_for("custom-notes")
     assert s1 == 11u32 && s2 == 13u32
+
+    // Modular 1:1 Layout Packages fold bar geometry cleanly into work_area without double-counting layer exclusive zones
+    comp.layers.clear()
+    comp.recompute_layers()
+    osmund_wm_core.layout_preset.apply_to_hypr_config(
+        osmund_wm_core.layout_preset.DeclarativeLayout.for_preset("osmund-layout-windows"),
+        mut comp.config,
+    )
+    let wa_win = comp.work_area()
+    assert wa_win.x == 0i32 && wa_win.y == 0i32 && wa_win.w == 1920i32 && wa_win.h == 1152i32
+    osmund_wm_core.layout_preset.apply_to_hypr_config(
+        osmund_wm_core.layout_preset.DeclarativeLayout.for_preset("osmund-layout-macos"),
+        mut comp.config,
+    )
+    let wa_mac = comp.work_area()
+    assert wa_mac.x == 0i32 && wa_mac.y == 26i32 && wa_mac.w == 1920i32 && wa_mac.h == 1174i32
+    osmund_wm_core.layout_preset.apply_to_hypr_config(
+        osmund_wm_core.layout_preset.DeclarativeLayout.for_preset("omarchy"),
+        mut comp.config,
+    )
+    let wa_om = comp.work_area()
+    assert wa_om.x == 0i32 && wa_om.y == 0i32 && wa_om.w == 1920i32 && wa_om.h == 1200i32
 }
