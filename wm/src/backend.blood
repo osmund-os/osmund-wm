@@ -460,6 +460,9 @@ pub fn DisplayBackend.poll_events(mut b: DisplayBackend, mut out: Vec<BackendEve
                         // EV_REL (mouse motion)
                         if ec == 0u16 { out.push(.PointerMotionRel { dx: ev, dy: 0i32 }) }
                         else if ec == 1u16 { out.push(.PointerMotionRel { dx: 0i32, dy: ev }) }
+                    } else if et == 0x7001u16 {
+                        // Touchscreen finger position in output pixels (`OSW_EV_TOUCH_POS`)
+                        out.push(.PointerMotionAbs { x: ec.to_i32(), y: ev })
                     } else if et == 5u16 && ec == 0u16 {
                         // EV_SW + SW_LID
                         out.push(.LidSwitch { closed: ev != 0i32 })

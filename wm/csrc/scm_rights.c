@@ -587,8 +587,120 @@ void osw_sys_drm_close(int32_t handle) {
  * Direct Linux evdev Input (/dev/input/event*) — Zero libinput!
  * ============================================================================ */
 
+/* Touchscreens: the first finger drives the pointer. Each report (up to
+ * SYN_REPORT) becomes a position in output pixels, then a left press or release,
+ * so a tap always lands where the finger is. Other fingers are ignored. */
+#define OSW_EV_TOUCH_POS 0x7001u /* code = x, value = y */
+#define OSW_BITS_PER_LONG (8u * sizeof(unsigned long))
+#define OSW_NLONGS(n) (((n) + OSW_BITS_PER_LONG) / OSW_BITS_PER_LONG)
+
+typedef struct {
+    int in_use;
+    int fd;
+    int multitouch;
+    int32_t min_x, max_x, min_y, max_y;
+    int32_t x, y;
+    int32_t slot;       /* slot the kernel is describing */
+    int32_t track_slot; /* slot of the finger we follow, -1 = none */
+    int down, sent_down, moved;
+    int dropped;        /* after SYN_DROPPED, skip to the next SYN_REPORT */
+    int pending_button; /* -1 = none, else 0 or 1 */
+} TouchDev;
+
+static TouchDev g_touch[8];
+
+static int osw_test_bit(const unsigned long *bits, unsigned n) {
+    return (int)((bits[n / OSW_BITS_PER_LONG] >> (n % OSW_BITS_PER_LONG)) & 1UL);
+}
+
+static TouchDev *osw_touch_find(int fd) {
+    for (int i = 0; i < 8; i++) {
+        if (g_touch[i].in_use && g_touch[i].fd == fd) return &g_touch[i];
+    }
+    return NULL;
+}
+
+static void osw_touch_probe(int fd) {
+    unsigned long abs[OSW_NLONGS(ABS_MAX)] = {0}, props[OSW_NLONGS(INPUT_PROP_MAX)] = {0};
+    if (ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs)), abs) < 0) return;
+    if (ioctl(fd, EVIOCGPROP(sizeof(props)), props) < 0) return;
+    if (!osw_test_bit(props, INPUT_PROP_DIRECT)) return; /* touchpads, tablets */
+    int mt = osw_test_bit(abs, ABS_MT_POSITION_X) && osw_test_bit(abs, ABS_MT_POSITION_Y);
+    if (!mt && !(osw_test_bit(abs, ABS_X) && osw_test_bit(abs, ABS_Y))) return;
+    struct input_absinfo ax, ay;
+    if (ioctl(fd, EVIOCGABS(mt ? ABS_MT_POSITION_X : ABS_X), &ax) < 0 ||
+        ioctl(fd, EVIOCGABS(mt ? ABS_MT_POSITION_Y : ABS_Y), &ay) < 0) return;
+    if (ax.maximum <= ax.minimum || ay.maximum <= ay.minimum) return;
+    for (int i = 0; i < 8; i++) {
+        TouchDev *t = &g_touch[i];
+        if (t->in_use) continue;
+        memset(t, 0, sizeof(*t));
+        t->in_use = 1;
+        t->fd = fd;
+        t->multitouch = mt;
+        t->min_x = ax.minimum; t->max_x = ax.maximum;
+        t->min_y = ay.minimum; t->max_y = ay.maximum;
+        t->track_slot = -1;
+        t->pending_button = -1;
+        struct input_absinfo sl;
+        if (mt && ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &sl) == 0) t->slot = sl.value;
+        return;
+    }
+}
+
+static int32_t osw_touch_scale(int32_t v, int32_t lo, int32_t hi, int32_t size) {
+    int64_t r = ((int64_t)v - lo) * size / ((int64_t)hi - lo + 1);
+    if (r < 0) r = 0;
+    if (r >= size) r = size - 1;
+    return (int32_t)r;
+}
+
+/* Feed one kernel event. Returns 1 when a report is complete and has news. */
+static int osw_touch_feed(TouchDev *t, const struct input_event *ev) {
+    if (ev->type == EV_SYN && ev->code == SYN_DROPPED) {
+        t->dropped = 1;
+        return 0;
+    }
+    if (t->dropped) {
+        if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
+            /* State is unknown: lift the finger rather than leave it stuck down */
+            t->dropped = 0;
+            t->down = 0;
+            t->track_slot = -1;
+            t->moved = 0;
+            return t->sent_down;
+        }
+        return 0;
+    }
+    if (ev->type == EV_ABS && t->multitouch) {
+        switch (ev->code) {
+            case ABS_MT_SLOT: t->slot = ev->value; break;
+            case ABS_MT_TRACKING_ID:
+                if (ev->value >= 0) {
+                    if (t->track_slot < 0) { t->track_slot = t->slot; t->down = 1; t->moved = 1; }
+                } else if (t->slot == t->track_slot) {
+                    t->track_slot = -1;
+                    t->down = 0;
+                }
+                break;
+            case ABS_MT_POSITION_X: if (t->slot == t->track_slot) { t->x = ev->value; t->moved = 1; } break;
+            case ABS_MT_POSITION_Y: if (t->slot == t->track_slot) { t->y = ev->value; t->moved = 1; } break;
+            default: break;
+        }
+    } else if (ev->type == EV_ABS) {
+        if (ev->code == ABS_X) { t->x = ev->value; t->moved = 1; }
+        else if (ev->code == ABS_Y) { t->y = ev->value; t->moved = 1; }
+    } else if (ev->type == EV_KEY && ev->code == BTN_TOUCH && !t->multitouch) {
+        t->down = ev->value != 0;
+    } else if (ev->type == EV_SYN && ev->code == SYN_REPORT) {
+        return t->moved || t->down != t->sent_down;
+    }
+    return 0;
+}
+
 uint64_t osw_sys_evdev_open_all(int32_t *fds_out, size_t max_fds) {
     uint64_t count = 0;
+    memset(g_touch, 0, sizeof(g_touch));
     for (int i = 0; i < 32 && count < max_fds; i++) {
         char path[32];
         snprintf(path, sizeof(path), "/dev/input/event%d", i);
@@ -606,6 +718,7 @@ uint64_t osw_sys_evdev_open_all(int32_t *fds_out, size_t max_fds) {
             close(fd);
             continue;
         }
+        osw_touch_probe(fd);
         fds_out[count++] = fd;
     }
     return count;
@@ -613,12 +726,37 @@ uint64_t osw_sys_evdev_open_all(int32_t *fds_out, size_t max_fds) {
 
 int32_t osw_sys_evdev_read(int32_t fd, uint16_t *type_out, uint16_t *code_out, int32_t *val_out) {
     struct input_event ev;
-    ssize_t n = read(fd, &ev, sizeof(ev));
-    if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
-        return -1;
+    TouchDev *t = osw_touch_find(fd);
+    if (t && t->pending_button >= 0) {
+        if (type_out) *type_out = EV_KEY;
+        if (code_out) *code_out = BTN_LEFT;
+        if (val_out) *val_out = t->pending_button;
+        t->pending_button = -1;
+        return 1;
     }
-    if ((size_t)n < sizeof(ev)) return 0;
+    for (;;) {
+        ssize_t n = read(fd, &ev, sizeof(ev));
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
+            return -1;
+        }
+        if ((size_t)n < sizeof(ev)) return 0;
+        if (!t) break;
+        if (!osw_touch_feed(t, &ev)) continue;
+        int32_t w = 1, h = 1;
+        for (int i = 0; i < 4; i++) {
+            if (g_drm[i].in_use) { w = g_drm[i].mode.hdisplay; h = g_drm[i].mode.vdisplay; break; }
+        }
+        if (t->down != t->sent_down) {
+            t->pending_button = t->down;
+            t->sent_down = t->down;
+        }
+        t->moved = 0;
+        if (type_out) *type_out = OSW_EV_TOUCH_POS;
+        if (code_out) *code_out = (uint16_t)osw_touch_scale(t->x, t->min_x, t->max_x, w);
+        if (val_out) *val_out = osw_touch_scale(t->y, t->min_y, t->max_y, h);
+        return 1;
+    }
     if (type_out) *type_out = ev.type;
     if (code_out) *code_out = ev.code;
     if (val_out) *val_out = ev.value;
