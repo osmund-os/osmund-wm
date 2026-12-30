@@ -952,6 +952,28 @@ pub fn Compositor.handle_wl_action(
             c.apply_layout_to_clients(mut srv)
             ipc.broadcast_event("openlayer>>$ns")
         }
+        .LayerSurfaceUpdate { win_id, layer, w, h, anchor, exclusive_zone, m_top, m_right, m_bottom, m_left, kb_interactivity } => {
+            for i in 0..c.layers.len() {
+                if c.layers[i].win_id != win_id { continue }
+                let reserve = c.layers[i].exclusive_zone != exclusive_zone || exclusive_zone > 0i32
+                c.layers[i].layer = layer
+                c.layers[i].width = w
+                c.layers[i].height = h
+                c.layers[i].anchor = anchor
+                c.layers[i].exclusive_zone = exclusive_zone
+                c.layers[i].m_top = m_top
+                c.layers[i].m_right = m_right
+                c.layers[i].m_bottom = m_bottom
+                c.layers[i].m_left = m_left
+                c.layers[i].kb_interactivity = kb_interactivity
+                c.recompute_layers()
+                // Windows move only when the space panels keep for themselves may have changed
+                if reserve { c.apply_layout_to_clients(mut srv) }
+                break
+            }
+            c.bg_dirty = true
+            c.damage_dirty = true
+        }
         .LayerSurfaceCommit { .. } => {
             c.bg_dirty = true
             c.damage_dirty = true

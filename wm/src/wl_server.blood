@@ -158,6 +158,12 @@ pub enum WlAction {
         anchor: u32, exclusive_zone: i32, m_top: i32, m_right: i32, m_bottom: i32, m_left: i32,
         kb_interactivity: u32,
     }
+    /// A mapped panel changed its size, edges, margins, reserved space, layer or keyboard use
+    LayerSurfaceUpdate {
+        win_id: u32, layer: u32, w: u32, h: u32,
+        anchor: u32, exclusive_zone: i32, m_top: i32, m_right: i32, m_bottom: i32, m_left: i32,
+        kb_interactivity: u32,
+    }
     LayerSurfaceCommit { win_id: u32 }
     LayerSurfaceDestroy { win_id: u32 }
     ScreencopyRequest { client_id: u32, frame_obj_id: u32, buf_id: u32, x: i32, y: i32, w: i32, h: i32 }
@@ -271,6 +277,9 @@ pub struct SurfaceState {
     pub layer_m_bottom: i32
     pub layer_m_left: i32
     pub layer_kb_interactivity: u32
+    pub layer_sent_w: u32   // size last sent to the client
+    pub layer_sent_h: u32
+    pub layer_changed: bool // something above changed since the last commit
     pub dmg_has_rect: bool
     pub dmg_x0: i32
     pub dmg_y0: i32
@@ -842,6 +851,9 @@ priv fn dispatch_compositor(mut c: WlClient, opcode: u16, payload: [u8]) {
                 layer_m_bottom: 0i32
                 layer_m_left: 0i32
                 layer_kb_interactivity: 0u32
+                layer_sent_w: 0u32
+                layer_sent_h: 0u32
+                layer_changed: false
                 dmg_has_rect: false
                 dmg_x0: 0i32
                 dmg_y0: 0i32
@@ -944,38 +956,17 @@ priv fn dispatch_surface(
         } else if c.surfaces[si].has_layer {
             if !c.surfaces[si].initial_commit_done {
                 c.surfaces[si].initial_commit_done = true
-                let ls_id = c.surfaces[si].layer_surface_id
-                let anc = c.surfaces[si].layer_anchor
-                // If anchored left+right (bit 4 | bit 8 = 12) and width==0, span full monitor width
-                let lw = if c.surfaces[si].layer_w > 0u32 {
-                    c.surfaces[si].layer_w
-                } else if (anc & 12u32) == 12u32 {
-                    sc.width.to_u32()
-                } else {
-                    320u32
-                }
-                let lh = if c.surfaces[si].layer_h > 0u32 {
-                    c.surfaces[si].layer_h
-                } else if (anc & 3u32) == 3u32 {
-                    sc.height.to_u32()
-                } else {
-                    36u32
-                }
-                c.surfaces[si].layer_w = lw
-                c.surfaces[si].layer_h = lh
+                let (lw, lh) = layer_size(c.surfaces[si], sc)
                 let ser = sc.bump_serial()
-                let h = osmund_wm.wl_wire.begin_msg(mut c.out_buf, ls_id, 0u16)
-                c.out_buf.push_u32_le(ser)
-                c.out_buf.push_u32_le(lw)
-                c.out_buf.push_u32_le(lh)
-                osmund_wm.wl_wire.finish_msg(mut c.out_buf, h, 0u16)
+                send_layer_configure(mut c, ser, si, lw, lh)
+                c.surfaces[si].layer_changed = false
                 actions.push(.LayerSurfaceMap {
                     win_id: c.surfaces[si].win_id
                     layer: c.surfaces[si].layer_kind
                     ns: c.surfaces[si].app_id.clone()
                     w: lw
                     h: lh
-                    anchor: anc
+                    anchor: c.surfaces[si].layer_anchor
                     exclusive_zone: c.surfaces[si].layer_exclusive_zone
                     m_top: c.surfaces[si].layer_m_top
                     m_right: c.surfaces[si].layer_m_right
@@ -984,10 +975,52 @@ priv fn dispatch_surface(
                     kb_interactivity: c.surfaces[si].layer_kb_interactivity
                 })
             } else {
+                if c.surfaces[si].layer_changed {
+                    c.surfaces[si].layer_changed = false
+                    let (lw, lh) = layer_size(c.surfaces[si], sc)
+                    if lw != c.surfaces[si].layer_sent_w || lh != c.surfaces[si].layer_sent_h {
+                        let ser = sc.bump_serial()
+                        send_layer_configure(mut c, ser, si, lw, lh)
+                    }
+                    actions.push(.LayerSurfaceUpdate {
+                        win_id: c.surfaces[si].win_id
+                        layer: c.surfaces[si].layer_kind
+                        w: lw
+                        h: lh
+                        anchor: c.surfaces[si].layer_anchor
+                        exclusive_zone: c.surfaces[si].layer_exclusive_zone
+                        m_top: c.surfaces[si].layer_m_top
+                        m_right: c.surfaces[si].layer_m_right
+                        m_bottom: c.surfaces[si].layer_m_bottom
+                        m_left: c.surfaces[si].layer_m_left
+                        kb_interactivity: c.surfaces[si].layer_kb_interactivity
+                    })
+                }
                 actions.push(.LayerSurfaceCommit { win_id: c.surfaces[si].win_id })
             }
         }
     }
+}
+
+/// The size a panel gets: what it asked for, or the whole span between two opposite edges.
+priv fn layer_size(sf: SurfaceState, sc: ServerCounters) -> (u32, u32) {
+    let w = if sf.layer_w > 0u32 { sf.layer_w }
+        else if (sf.layer_anchor & 12u32) == 12u32 { std.num.max(sc.width - sf.layer_m_left - sf.layer_m_right, 1i32).to_u32() }
+        else { 320u32 }
+    let h = if sf.layer_h > 0u32 { sf.layer_h }
+        else if (sf.layer_anchor & 3u32) == 3u32 { std.num.max(sc.height - sf.layer_m_top - sf.layer_m_bottom, 1i32).to_u32() }
+        else { 36u32 }
+    (w, h)
+}
+
+priv fn send_layer_configure(mut c: WlClient, serial: u32, si: u64, w: u32, h: u32) {
+    let h0 = osmund_wm.wl_wire.begin_msg(mut c.out_buf, c.surfaces[si].layer_surface_id, 0u16)
+    c.out_buf.push_u32_le(serial)
+    c.out_buf.push_u32_le(w)
+    c.out_buf.push_u32_le(h)
+    osmund_wm.wl_wire.finish_msg(mut c.out_buf, h0, 0u16)
+    c.surfaces[si].layer_sent_w = w
+    c.surfaces[si].layer_sent_h = h
 }
 
 priv fn dispatch_seat(mut c: WlClient, sc: ServerCounters, obj_id: u32, opcode: u16, payload: [u8]) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
@@ -1319,6 +1352,9 @@ priv fn dispatch_xdg_and_ext(
             }
         }
         .LayerSurface { surface_id, win_id, .. } => {
+            if opcode <= 4u16 || opcode == 8u16 {
+                if find_surface_idx(c, surface_id) is .Some(si) { c.surfaces[si].layer_changed = true }
+            }
             if opcode == 0u16 {
                 // set_size(uint width, uint height)
                 let .Some(w) = r.u32(payload) else { return }
@@ -1658,6 +1694,11 @@ priv fn dispatch_one_on_client(
             if opcode == 0u16 {
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
+                // Its number may soon name something else, so nothing may point at it any more
+                for si in 0..c.surfaces.len() {
+                    if c.surfaces[si].current_buf_id == obj_id { c.surfaces[si].current_buf_id = 0u32 }
+                    if c.surfaces[si].pending_buf_id == obj_id { c.surfaces[si].pending_buf_id = 0u32 }
+                }
                 return .BufferRemoved { pool_id: pool_id }
             }
             .None
