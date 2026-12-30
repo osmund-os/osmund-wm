@@ -176,10 +176,21 @@ pub struct HyprConfig {
     // Decoration
     pub active_opacity: f64
     pub inactive_opacity: f64
+    pub fullscreen_opacity: f64
+    pub dim_inactive: bool
+    pub dim_strength: f64
+    pub screen_shader: str
     pub shadow_enabled: bool
     pub blur_enabled: bool
     pub blur_size: i32
     pub blur_passes: i32
+    // XWayland & Gestures
+    pub xwayland_enabled: bool
+    pub xwayland_force_zero_scaling: bool
+    pub workspace_swipe: bool
+    pub workspace_swipe_fingers: u32
+    pub workspace_swipe_distance: i32
+    pub workspace_swipe_invert: bool
     // Dwindle
     pub dwindle_pseudotile: bool
     pub dwindle_preserve_split: bool
@@ -252,10 +263,20 @@ pub fn HyprConfig.default_osmund(kind: osmund_wm_core.theme.ThemeKind) -> HyprCo
         allow_tearing: false
         active_opacity: 1.0
         inactive_opacity: 1.0
+        fullscreen_opacity: 1.0
+        dim_inactive: false
+        dim_strength: 0.2
+        screen_shader: ""
         shadow_enabled: false
         blur_enabled: false
         blur_size: 4i32
         blur_passes: 1i32
+        xwayland_enabled: true
+        xwayland_force_zero_scaling: true
+        workspace_swipe: true
+        workspace_swipe_fingers: 3u32
+        workspace_swipe_distance: 300i32
+        workspace_swipe_invert: true
         dwindle_pseudotile: true
         dwindle_preserve_split: true
         dwindle_smart_split: false
@@ -779,6 +800,26 @@ priv fn apply_scoped_setting(mut cfg: HyprConfig, full_key: str, val: str) {
         cfg.active_opacity = std.num.parse_f64(val) ?? cfg.active_opacity
     } else if full_key == "decoration:inactive_opacity" {
         cfg.inactive_opacity = std.num.parse_f64(val) ?? cfg.inactive_opacity
+    } else if full_key == "decoration:fullscreen_opacity" {
+        cfg.fullscreen_opacity = std.num.parse_f64(val) ?? cfg.fullscreen_opacity
+    } else if full_key == "decoration:dim_inactive" {
+        cfg.dim_inactive = parse_bool(val)
+    } else if full_key == "decoration:dim_strength" {
+        cfg.dim_strength = std.num.clamp(std.num.parse_f64(val) ?? cfg.dim_strength, 0.0, 1.0)
+    } else if full_key == "decoration:screen_shader" {
+        cfg.screen_shader = val.clone()
+    } else if full_key == "xwayland:enabled" {
+        cfg.xwayland_enabled = parse_bool(val)
+    } else if full_key == "xwayland:force_zero_scaling" {
+        cfg.xwayland_force_zero_scaling = parse_bool(val)
+    } else if full_key == "gestures:workspace_swipe" {
+        cfg.workspace_swipe = parse_bool(val)
+    } else if full_key == "gestures:workspace_swipe_fingers" {
+        cfg.workspace_swipe_fingers = std.num.clamp(std.num.parse_i64(val) ?? 3i64, 2i64, 5i64).to_u32()
+    } else if full_key == "gestures:workspace_swipe_distance" {
+        cfg.workspace_swipe_distance = std.num.clamp(std.num.parse_i64(val) ?? 300i64, 50i64, 2000i64).to_i32()
+    } else if full_key == "gestures:workspace_swipe_invert" {
+        cfg.workspace_swipe_invert = parse_bool(val)
     } else if full_key == "decoration:shadow:enabled" {
         cfg.shadow_enabled = parse_bool(val)
     } else if full_key == "decoration:blur:enabled" {

@@ -601,6 +601,7 @@ uint64_t osw_sys_evdev_open_all(int32_t *fds_out, size_t max_fds) {
         }
         int useful = ((evbits[0] & (1UL << EV_KEY)) != 0) ||
                      ((evbits[0] & (1UL << EV_REL)) != 0) ||
+                     ((evbits[0] & (1UL << EV_ABS)) != 0) ||
                      ((evbits[0] & (1UL << EV_SW)) != 0);
         if (!useful) {
             close(fd);
@@ -645,4 +646,109 @@ int32_t osw_sys_exec_mcp(void) {
     char *const fallback[] = { "osmund-wm-mcp", NULL };
     execvp("osmund-wm-mcp", fallback);
     return 127;
+}
+
+/* ============================================================================
+ * Milestone 13/14/16 Kernel UAPI Helpers: Hardware Gamma LUT, Hardware Cursor,
+ * Zero-Copy PRIME DMABUF Direct Scanout, Lazy XWayland Socket & VT Switching
+ * (Strictly libc.so.6 + Linux UAPI ioctls — ZERO third-party libraries!)
+ * ============================================================================ */
+
+uint32_t osw_sys_drm_set_gamma(int32_t handle, const uint16_t *r, size_t r_len,
+                               const uint16_t *g, size_t g_len,
+                               const uint16_t *b, size_t b_len) {
+    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use) return 0u;
+    if (!r || !g || !b || r_len == 0 || r_len != g_len || r_len != b_len) return 0u;
+    struct drm_mode_crtc_lut lut;
+    memset(&lut, 0, sizeof(lut));
+    lut.crtc_id = g_drm[handle].crtc_id;
+    lut.gamma_size = (uint32_t)r_len;
+    lut.red = (uint64_t)(uintptr_t)r;
+    lut.green = (uint64_t)(uintptr_t)g;
+    lut.blue = (uint64_t)(uintptr_t)b;
+    return ioctl(g_drm[handle].fd, DRM_IOCTL_MODE_SETGAMMA, &lut) == 0 ? 1u : 0u;
+}
+
+uint32_t osw_sys_drm_move_cursor(int32_t handle, int32_t x, int32_t y) {
+    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use) return 0u;
+    struct drm_mode_cursor cur;
+    memset(&cur, 0, sizeof(cur));
+    cur.flags = DRM_MODE_CURSOR_MOVE;
+    cur.crtc_id = g_drm[handle].crtc_id;
+    cur.x = x;
+    cur.y = y;
+    return ioctl(g_drm[handle].fd, DRM_IOCTL_MODE_CURSOR, &cur) == 0 ? 1u : 0u;
+}
+
+uint32_t osw_sys_drm_scanout_dmabuf(int32_t handle, int32_t dmabuf_fd,
+                                    uint32_t w, uint32_t h, uint32_t stride, uint32_t fourcc) {
+    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use || dmabuf_fd < 0) return 0u;
+    DrmOutput *o = &g_drm[handle];
+    struct drm_prime_handle prime;
+    memset(&prime, 0, sizeof(prime));
+    prime.fd = dmabuf_fd;
+    if (ioctl(o->fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &prime) < 0) return 0u;
+
+    struct drm_mode_fb_cmd2 fb2;
+    memset(&fb2, 0, sizeof(fb2));
+    fb2.width = w;
+    fb2.height = h;
+    fb2.pixel_format = fourcc;
+    fb2.handles[0] = prime.handle;
+    fb2.pitches[0] = stride;
+    if (ioctl(o->fd, DRM_IOCTL_MODE_ADDFB2, &fb2) < 0) {
+        struct drm_gem_close gc = { .handle = prime.handle };
+        ioctl(o->fd, DRM_IOCTL_GEM_CLOSE, &gc);
+        return 0u;
+    }
+
+    struct drm_mode_crtc_page_flip flip;
+    memset(&flip, 0, sizeof(flip));
+    flip.crtc_id = o->crtc_id;
+    flip.fb_id = fb2.fb_id;
+    uint32_t ok = (ioctl(o->fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip) == 0) ? 1u : 0u;
+    ioctl(o->fd, DRM_IOCTL_MODE_RMFB, &fb2.fb_id);
+    struct drm_gem_close gc = { .handle = prime.handle };
+    ioctl(o->fd, DRM_IOCTL_GEM_CLOSE, &gc);
+    return ok;
+}
+
+int32_t osw_sys_xwayland_spawn(const uint8_t *wl_disp, size_t wl_len, int32_t display_num) {
+    char wl_buf[256];
+    size_t wcl = wl_len < 255 ? wl_len : 255;
+    if (wl_disp && wcl > 0) memcpy(wl_buf, wl_disp, wcl);
+    wl_buf[wcl] = '\0';
+    char disp_arg[32];
+    snprintf(disp_arg, sizeof(disp_arg), ":%d", display_num);
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        setsid();
+        if (wcl > 0) setenv("WAYLAND_DISPLAY", wl_buf, 1);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        execlp("Xwayland", "Xwayland", disp_arg, "-rootless", "-noreset", "-terminate", (char *)NULL);
+        _exit(127);
+    }
+    return (int32_t)pid;
+}
+
+uint32_t osw_sys_vt_switch(int32_t handle, int32_t vt_num) {
+    if (vt_num < 1 || vt_num > 12) return 0u;
+    if (handle >= 0 && handle < 4 && g_drm[handle].in_use) {
+        ioctl(g_drm[handle].fd, DRM_IOCTL_DROP_MASTER, 0);
+    }
+    char cmd[64];
+    snprintf(cmd, sizeof(cmd), "chvt %d", vt_num);
+    pid_t pid = fork();
+    if (pid == 0) {
+        execlp("chvt", "chvt", cmd + 5, (char *)NULL);
+        _exit(127);
+    }
+    return pid > 0 ? 1u : 0u;
 }

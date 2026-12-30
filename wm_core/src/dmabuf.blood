@@ -1,0 +1,406 @@
+/// Milestone 13 Core: Zero-Copy DMABUF, Explicit GPU Sync, Atomic DRM/KMS, Direct Scanout,
+/// VRR/Tearing, Multi-Monitor Hotplug, Gamma LUTs & HDR Colour Management for `osmund-wm`.
+///
+/// 100% Pure Safe Bloodlang — ZERO `std.Unsafe`, zero external libraries.
+/// Hot-path scanout, VRR, and gamma ramp helpers are `@budget(max_heap_allocs: 0)`.
+namespace osmund_wm_core.dmabuf
+
+// Standard DRM FourCC pixel formats (little-endian ASCII packed)
+pub const DRM_FORMAT_XRGB8888: u32 = 0x34325258u32    // 'XR24'
+pub const DRM_FORMAT_ARGB8888: u32 = 0x34325241u32    // 'AR24'
+pub const DRM_FORMAT_XBGR8888: u32 = 0x34324258u32    // 'XB24'
+pub const DRM_FORMAT_ABGR8888: u32 = 0x34324241u32    // 'AB24'
+pub const DRM_FORMAT_XRGB2101010: u32 = 0x30335258u32 // 'XR30' (10-bit HDR/WCG)
+pub const DRM_FORMAT_ARGB2101010: u32 = 0x30335241u32 // 'AR30' (10-bit HDR/WCG)
+pub const DRM_FORMAT_XBGR2101010: u32 = 0x30334258u32 // 'XB30' (10-bit HDR/WCG)
+pub const DRM_FORMAT_ABGR2101010: u32 = 0x30334241u32 // 'AB30' (10-bit HDR/WCG)
+pub const DRM_FORMAT_ABGR16161616F: u32 = 0x48344241u32 // 'AB4H' (16-bit float HDR)
+pub const DRM_FORMAT_NV12: u32 = 0x3231564Eu32        // 'NV12' (video direct scanout)
+
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0u64
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00FF_FFFF_FFFF_FFFFu64
+
+@derive(Copy, Eq, Show)
+pub struct DmabufPlane {
+    pub plane_idx: u32
+    pub offset: u32
+    pub stride: u32
+    pub modifier: u64
+}
+
+pub struct DmabufBuffer {
+    pub id: u32
+    pub width: i32
+    pub height: i32
+    pub format: u32
+    pub flags: u32
+    pub planes: Vec<DmabufPlane>
+    pub acquire_point: u64
+    pub release_point: u64
+    pub has_explicit_sync: bool
+}
+
+pub fn DmabufBuffer.new(id: u32, width: i32, height: i32, format: u32, flags: u32) -> DmabufBuffer {
+    DmabufBuffer {
+        id: id
+        width: width
+        height: height
+        format: format
+        flags: flags
+        planes: Vec.with_capacity(4u64)
+        acquire_point: 0u64
+        release_point: 0u64
+        has_explicit_sync: false
+    }
+}
+
+pub fn DmabufBuffer.add_plane(mut b: DmabufBuffer, plane_idx: u32, offset: u32, stride: u32, modifier: u64) -> bool {
+    if plane_idx >= 4u32 || stride == 0u32 { return false }
+    b.planes.push(DmabufPlane { plane_idx: plane_idx, offset: offset, stride: stride, modifier: modifier })
+    true
+}
+
+pub fn DmabufBuffer.is_valid(b: DmabufBuffer) -> bool {
+    b.width > 0i32 && b.height > 0i32 && b.planes.len() > 0u64 && is_supported_format(b.format)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn is_supported_format(fmt: u32) -> bool {
+    fmt == DRM_FORMAT_XRGB8888
+        || fmt == DRM_FORMAT_ARGB8888
+        || fmt == DRM_FORMAT_XBGR8888
+        || fmt == DRM_FORMAT_ABGR8888
+        || fmt == DRM_FORMAT_XRGB2101010
+        || fmt == DRM_FORMAT_ARGB2101010
+        || fmt == DRM_FORMAT_XBGR2101010
+        || fmt == DRM_FORMAT_ABGR2101010
+        || fmt == DRM_FORMAT_ABGR16161616F
+        || fmt == DRM_FORMAT_NV12
+}
+
+@budget(max_heap_allocs: 0)
+pub fn is_hdr_format(fmt: u32) -> bool {
+    fmt == DRM_FORMAT_XRGB2101010
+        || fmt == DRM_FORMAT_ARGB2101010
+        || fmt == DRM_FORMAT_XBGR2101010
+        || fmt == DRM_FORMAT_ABGR2101010
+        || fmt == DRM_FORMAT_ABGR16161616F
+}
+
+/// Explicit GPU sync timeline state (`wp_linux_drm_syncobj_v1`).
+@derive(Copy, Eq, Show)
+pub struct SyncTimeline {
+    pub id: u32
+    pub acquire_point: u64
+    pub release_point: u64
+    pub signaled_point: u64
+}
+
+pub fn SyncTimeline.new(id: u32) -> SyncTimeline {
+    SyncTimeline { id: id, acquire_point: 0u64, release_point: 0u64, signaled_point: 0u64 }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SyncTimeline.is_ready(t: SyncTimeline) -> bool {
+    t.signaled_point >= t.acquire_point
+}
+
+/// Hyprland `misc:vrr` modes (0=off, 1=always, 2=fullscreen only, 3=fullscreen game/video).
+@derive(Copy, Eq, Show)
+pub enum VrrMode {
+    Off
+    Always
+    FullscreenOnly
+    FullscreenGameOrVideo
+}
+
+@derive(Copy, Eq, Show)
+pub enum ContentType {
+    None
+    Photo
+    Video
+    Game
+}
+
+/// Zero-alloc VRR & tearing eligibility decision per frame.
+@derive(Copy, Eq, Show)
+pub struct ScanoutDecision {
+    pub direct_scanout: bool
+    pub vrr_active: bool
+    pub tearing_active: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScanoutInput {
+    pub mon_w: i32
+    pub mon_h: i32
+    pub win_x: i32
+    pub win_y: i32
+    pub win_w: i32
+    pub win_h: i32
+    pub is_fullscreen: bool
+    pub has_overlays: bool
+    pub has_dead_zones: bool
+    pub has_dmabuf: bool
+    pub vrr_mode: VrrMode
+    pub content_type: ContentType
+    pub tearing_hint: bool
+    pub allow_tearing_config: bool
+}
+
+@budget(max_heap_allocs: 0)
+pub fn evaluate_scanout(inp: ScanoutInput) -> ScanoutDecision {
+    let covers_output = inp.is_fullscreen
+        && inp.win_x == 0i32
+        && inp.win_y == 0i32
+        && inp.win_w == inp.mon_w
+        && inp.win_h == inp.mon_h
+    let direct = covers_output && inp.has_dmabuf && !inp.has_overlays && !inp.has_dead_zones
+    let vrr = match inp.vrr_mode {
+        .Off => false
+        .Always => true
+        .FullscreenOnly => inp.is_fullscreen
+        .FullscreenGameOrVideo => inp.is_fullscreen && (inp.content_type == .Game || inp.content_type == .Video)
+    }
+    let tearing = inp.allow_tearing_config && inp.tearing_hint && inp.is_fullscreen && !vrr
+    ScanoutDecision { direct_scanout: direct, vrr_active: vrr, tearing_active: tearing }
+}
+
+/// Colour management / HDR transfer & primaries (`wp_color_management_v1`).
+@derive(Copy, Eq, Show)
+pub enum ColorPrimaries {
+    Srgb
+    DisplayP3
+    Bt2020
+}
+
+@derive(Copy, Eq, Show)
+pub enum TransferFunction {
+    Gamma22
+    Srgb
+    PqSt2084
+    Hlg
+    Linear
+}
+
+pub struct OutputColorState {
+    pub primaries: ColorPrimaries
+    pub transfer: TransferFunction
+    pub bitdepth: u32
+    pub max_luminance_nits: u32
+    pub min_luminance_mnits: u32
+    pub sdr_brightness: f64
+    pub icc_profile_path: str
+    pub gamma_temp_k: u32
+}
+
+pub fn OutputColorState.sdr_default() -> OutputColorState {
+    OutputColorState {
+        primaries: .Srgb
+        transfer: .Srgb
+        bitdepth: 8u32
+        max_luminance_nits: 250u32
+        min_luminance_mnits: 200u32
+        sdr_brightness: 1.0
+        icc_profile_path: ""
+        gamma_temp_k: 6500u32
+    }
+}
+
+pub fn OutputColorState.hdr10() -> OutputColorState {
+    OutputColorState {
+        primaries: .Bt2020
+        transfer: .PqSt2084
+        bitdepth: 10u32
+        max_luminance_nits: 1000u32
+        min_luminance_mnits: 50u32
+        sdr_brightness: 1.0
+        icc_profile_path: ""
+        gamma_temp_k: 6500u32
+    }
+}
+
+/// Computes RGB channel multipliers (0..65535 Q16) for `zwlr_gamma_control_v1` / `hyprsunset`
+/// colour temperature (1000K..10000K) using a zero-alloc approximation of Tanner Helland's curve.
+@derive(Copy, Eq, Show)
+pub struct GammaMultipliers {
+    pub r_q16: u32
+    pub g_q16: u32
+    pub b_q16: u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn gamma_multipliers_for_kelvin(kelvin: u32) -> GammaMultipliers {
+    let k = std.num.clamp(kelvin, 1000u32, 10000u32)
+    if k == 6500u32 {
+        return GammaMultipliers { r_q16: 65535u32, g_q16: 65535u32, b_q16: 65535u32 }
+    }
+    if k < 6500u32 {
+        // Warm shift: red stays 100%, green and blue attenuate smoothly
+        let t = (k - 1000u32) * 1000u32 / 5500u32 // 0..1000
+        let g = 34000u32 + (t * 31535u32) / 1000u32
+        let b = if k <= 1900u32 { 0u32 } else { ((k - 1900u32) * 65535u32) / 4600u32 }
+        return GammaMultipliers { r_q16: 65535u32, g_q16: std.num.min(g, 65535u32), b_q16: std.num.min(b, 65535u32) }
+    }
+    // Cool shift (>6500K): blue stays 100%, red/green attenuate mildly
+    let t = (k - 6500u32) * 1000u32 / 3500u32
+    let r = 65535u32 - (t * 14000u32) / 1000u32
+    let g = 65535u32 - (t * 6000u32) / 1000u32
+    GammaMultipliers { r_q16: r, g_q16: g, b_q16: 65535u32 }
+}
+
+/// Generates a 16-bit hardware DRM gamma LUT entry (`0..65535`) for index `i` of `size`.
+@budget(max_heap_allocs: 0)
+pub fn gamma_lut_entry(i: u32, size: u32, mult_q16: u32) -> u16 {
+    if size <= 1u32 { return 0u16 }
+    let base: u64 = (i.to_u64() * 65535u64) / (size - 1u32).to_u64()
+    let scaled: u64 = (base * mult_q16.to_u64()) / 65535u64
+    std.num.min(scaled, 65535u64).to_u16()
+}
+
+/// Parses Hyprland `monitor = name, WxH@Hz, XxY, scale[, transform, T][, bitdepth, B][, vrr, V][, mirror, M]`
+pub struct MonitorSpec {
+    pub name: str
+    pub width: i32
+    pub height: i32
+    pub refresh_mhz: u32
+    pub x: i32
+    pub y: i32
+    pub auto_pos: bool
+    pub scale_120: u32
+    pub transform: u32
+    pub bitdepth: u32
+    pub vrr: u32
+    pub mirror_of: str
+    pub disabled: bool
+}
+
+pub fn parse_monitor_rule(rule: str) -> MonitorSpec {
+    let spec = MonitorSpec {
+        name: ""
+        width: 1920i32
+        height: 1080i32
+        refresh_mhz: 60000u32
+        x: 0i32
+        y: 0i32
+        auto_pos: true
+        scale_120: 120u32
+        transform: 0u32
+        bitdepth: 8u32
+        vrr: 0u32
+        mirror_of: ""
+        disabled: false
+    }
+    let parts = rule.split(",")
+    if parts.len() > 0u64 { spec.name = parts[0u64].trim() }
+    if parts.len() > 1u64 {
+        let mode = parts[1u64].trim()
+        if mode == "disable" || mode == "disabled" {
+            spec.disabled = true
+            return spec
+        }
+        if mode != "preferred" && mode != "highres" && mode != "highrr" {
+            let at = mode.find("@") ?? mode.len()
+            let wh = mode[0u64..at].trim()
+            if at < mode.len() {
+                let hz_s = mode[at + 1u64..mode.len()].trim()
+                let hz = std.num.parse_f64(hz_s) ?? 60.0
+                if hz > 1.0 && hz <= 1000.0 {
+                    spec.refresh_mhz = (hz * 1000.0).to_u32()
+                }
+            }
+            let xp = wh.find("x") ?? wh.len()
+            if xp < wh.len() {
+                let w = std.num.parse_i64(wh[0u64..xp].trim()) ?? 1920i64
+                let h = std.num.parse_i64(wh[xp + 1u64..wh.len()].trim()) ?? 1080i64
+                if w >= 320i64 && h >= 240i64 {
+                    spec.width = w.to_i32()
+                    spec.height = h.to_i32()
+                }
+            }
+        }
+    }
+    if parts.len() > 2u64 {
+        let pos = parts[2u64].trim()
+        if pos != "auto" && !pos.starts_with("auto-") {
+            let xp = pos.find("x") ?? pos.len()
+            if xp < pos.len() {
+                let px = std.num.parse_i64(pos[0u64..xp].trim()) ?? 0i64
+                let py = std.num.parse_i64(pos[xp + 1u64..pos.len()].trim()) ?? 0i64
+                spec.x = px.to_i32()
+                spec.y = py.to_i32()
+                spec.auto_pos = false
+            }
+        }
+    }
+    if parts.len() > 3u64 {
+        let sc = parts[3u64].trim()
+        if sc != "auto" {
+            let sf = std.num.parse_f64(sc) ?? 1.0
+            if sf >= 0.5 && sf <= 4.0 {
+                spec.scale_120 = (sf * 120.0 + 0.5).to_u32()
+            }
+        }
+    }
+    let idx = 4u64
+    while idx + 1u64 < parts.len() {
+        let k = parts[idx].trim()
+        let v = parts[idx + 1u64].trim()
+        if k == "transform" {
+            spec.transform = std.num.clamp(std.num.parse_i64(v) ?? 0i64, 0i64, 7i64).to_u32()
+        } else if k == "bitdepth" {
+            spec.bitdepth = std.num.clamp(std.num.parse_i64(v) ?? 8i64, 8i64, 16i64).to_u32()
+        } else if k == "vrr" {
+            spec.vrr = std.num.clamp(std.num.parse_i64(v) ?? 0i64, 0i64, 3i64).to_u32()
+        } else if k == "mirror" {
+            spec.mirror_of = v
+        }
+        idx += 2u64
+    }
+    spec
+}
+
+test "Milestone 13 core: DMABUF, SyncTimeline, Direct Scanout/VRR/Tearing, Gamma LUT & MonitorSpec" {
+    let buf = DmabufBuffer.new(1u32, 2560i32, 1440i32, DRM_FORMAT_XRGB2101010, 0u32)
+    assert buf.add_plane(0u32, 0u32, 10240u32, DRM_FORMAT_MOD_LINEAR)
+    assert buf.is_valid()
+    assert is_hdr_format(buf.format) && !is_hdr_format(DRM_FORMAT_XRGB8888)
+
+    let tl = SyncTimeline.new(7u32)
+    tl.acquire_point = 5u64
+    assert !tl.is_ready()
+    tl.signaled_point = 5u64
+    assert tl.is_ready()
+
+    // Fullscreen game with DMABUF & VRR mode 3 -> direct scanout + VRR active, tearing suppressed
+    let d1 = evaluate_scanout(ScanoutInput {
+        mon_w: 2560i32, mon_h: 1440i32,
+        win_x: 0i32, win_y: 0i32, win_w: 2560i32, win_h: 1440i32,
+        is_fullscreen: true, has_overlays: false, has_dead_zones: false, has_dmabuf: true,
+        vrr_mode: .FullscreenGameOrVideo, content_type: .Game,
+        tearing_hint: true, allow_tearing_config: true,
+    })
+    assert d1.direct_scanout && d1.vrr_active && !d1.tearing_active
+
+    // Dead-zone mask active -> disables direct scanout so black mask renders safely
+    let d2 = evaluate_scanout(ScanoutInput {
+        mon_w: 2560i32, mon_h: 1440i32,
+        win_x: 0i32, win_y: 0i32, win_w: 2560i32, win_h: 1440i32,
+        is_fullscreen: true, has_overlays: false, has_dead_zones: true, has_dmabuf: true,
+        vrr_mode: .Off, content_type: .Game,
+        tearing_hint: true, allow_tearing_config: true,
+    })
+    assert !d2.direct_scanout && !d2.vrr_active && d2.tearing_active
+
+    // Warm night-light 3500K gamma multipliers + LUT ramp
+    let warm = gamma_multipliers_for_kelvin(3500u32)
+    assert warm.r_q16 == 65535u32 && warm.g_q16 < 65535u32 && warm.b_q16 < warm.g_q16
+    assert gamma_lut_entry(0u32, 256u32, warm.r_q16) == 0u16
+    assert gamma_lut_entry(255u32, 256u32, warm.r_q16) == 65535u16
+
+    // Hyprland multi-monitor rule parser
+    let ms = parse_monitor_rule("DP-1, 3840x2160@144, 1920x0, 1.5, transform, 1, bitdepth, 10, vrr, 2")
+    assert ms.name == "DP-1" && ms.width == 3840i32 && ms.height == 2160i32 && ms.refresh_mhz == 144000u32
+    assert !ms.auto_pos && ms.x == 1920i32 && ms.y == 0i32 && ms.scale_120 == 180u32
+    assert ms.transform == 1u32 && ms.bitdepth == 10u32 && ms.vrr == 2u32
+}

@@ -1,0 +1,220 @@
+/// Milestone 14 Core: Lazy On-Demand XWayland Rootless Server State, X11 WM Pairing
+/// (`WL_SURFACE_ID`), Window Classification & X11 <-> Wayland Clipboard/DnD Bridge.
+///
+/// 100% Pure Safe Bloodlang — ZERO `std.Unsafe`, zero RAM cost when no X11 client is running.
+namespace osmund_wm_core.xwayland
+
+@derive(Copy, Eq, Show)
+pub enum X11WindowType {
+    Normal
+    Dialog
+    Utility
+    Toolbar
+    Splash
+    Menu
+    DropdownMenu
+    PopupMenu
+    Tooltip
+    Notification
+    Combo
+    Dnd
+}
+
+@derive(Copy, Eq, Show)
+pub enum XWaylandLifecycle {
+    Dormant      // Lazy: Xwayland not spawned (0 RAM!)
+    Starting     // Socket accepted first X11 client; spawning Xwayland -rootless
+    Running      // Connected to X11 WM + Wayland bridge
+    Disabled     // xwayland:enabled = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct XWaylandConfig {
+    pub enabled: bool
+    pub lazy: bool
+    pub force_zero_scaling: bool
+    pub use_nearest_neighbor: bool
+}
+
+pub fn XWaylandConfig.default() -> XWaylandConfig {
+    XWaylandConfig {
+        enabled: true
+        lazy: true
+        force_zero_scaling: true
+        use_nearest_neighbor: true
+    }
+}
+
+pub struct X11Window {
+    pub xid: u32
+    pub wl_surface_id: u32
+    pub win_id: u32
+    pub wm_class: str
+    pub wm_instance: str
+    pub wm_name: str
+    pub window_type: X11WindowType
+    pub override_redirect: bool
+    pub mapped: bool
+    pub floating: bool
+    pub fullscreen: bool
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+/// Decides whether an X11 window should default to floating (dialogs, tooltips, splash, override-redirect).
+@budget(max_heap_allocs: 0)
+pub fn should_float_x11(wtype: X11WindowType, override_redirect: bool) -> bool {
+    if override_redirect { return true }
+    match wtype {
+        .Normal => false
+        _ => true
+    }
+}
+
+/// Parses `_NET_WM_WINDOW_TYPE_*` atom name into `X11WindowType`.
+pub fn parse_net_wm_window_type(atom: str) -> X11WindowType {
+    let a = atom.trim()
+    if a == "_NET_WM_WINDOW_TYPE_DIALOG" { return .Dialog }
+    if a == "_NET_WM_WINDOW_TYPE_UTILITY" { return .Utility }
+    if a == "_NET_WM_WINDOW_TYPE_TOOLBAR" { return .Toolbar }
+    if a == "_NET_WM_WINDOW_TYPE_SPLASH" { return .Splash }
+    if a == "_NET_WM_WINDOW_TYPE_MENU" { return .Menu }
+    if a == "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU" { return .DropdownMenu }
+    if a == "_NET_WM_WINDOW_TYPE_POPUP_MENU" { return .PopupMenu }
+    if a == "_NET_WM_WINDOW_TYPE_TOOLTIP" { return .Tooltip }
+    if a == "_NET_WM_WINDOW_TYPE_NOTIFICATION" { return .Notification }
+    if a == "_NET_WM_WINDOW_TYPE_COMBO" { return .Combo }
+    if a == "_NET_WM_WINDOW_TYPE_DND" { return .Dnd }
+    .Normal
+}
+
+/// Translates X11 clipboard selection target atoms (`UTF8_STRING`, `STRING`, `TEXT`) to Wayland MIME types.
+pub fn x11_atom_to_mime(atom: str) -> str {
+    let a = atom.trim()
+    if a == "UTF8_STRING" || a == "text/plain;charset=utf-8" { return "text/plain;charset=utf-8" }
+    if a == "STRING" || a == "TEXT" { return "text/plain" }
+    if a == "image/png" { return "image/png" }
+    if a == "text/uri-list" { return "text/uri-list" }
+    a
+}
+
+pub struct XWaylandManager {
+    pub config: XWaylandConfig
+    pub state: XWaylandLifecycle
+    pub display_num: i32
+    pub pid: i32
+    pub windows: Vec<X11Window>
+    pub clipboard_owner_x11: bool
+    pub clipboard_mime: str
+}
+
+pub fn XWaylandManager.new(cfg: XWaylandConfig) -> XWaylandManager {
+    let st: XWaylandLifecycle = if cfg.enabled { .Dormant } else { .Disabled }
+    XWaylandManager {
+        config: cfg
+        state: st
+        display_num: 0i32
+        pid: -1i32
+        windows: Vec.with_capacity(8u64)
+        clipboard_owner_x11: false
+        clipboard_mime: ""
+    }
+}
+
+/// Triggered on first connection to `/tmp/.X11-unix/X<N>`: transitions `Dormant -> Starting`.
+pub fn XWaylandManager.on_x11_socket_readable(mut m: XWaylandManager) -> bool {
+    if !m.config.enabled { return false }
+    if m.state == .Dormant {
+        m.state = .Starting
+        return true
+    }
+    false
+}
+
+pub fn XWaylandManager.mark_running(mut m: XWaylandManager, display_num: i32, pid: i32) {
+    m.display_num = display_num
+    m.pid = pid
+    m.state = .Running
+}
+
+/// Registers an X11 window and automatically classifies floating/override-redirect state.
+pub fn XWaylandManager.register_window(
+    mut m: XWaylandManager,
+    xid: u32,
+    wm_class: str,
+    wm_name: str,
+    wtype: X11WindowType,
+    override_redirect: bool,
+) {
+    let fl = should_float_x11(wtype, override_redirect)
+    m.windows.push(X11Window {
+        xid: xid
+        wl_surface_id: 0u32
+        win_id: 0u32
+        wm_class: wm_class.clone()
+        wm_instance: ""
+        wm_name: wm_name.clone()
+        window_type: wtype
+        override_redirect: override_redirect
+        mapped: true
+        floating: fl
+        fullscreen: false
+        x: 0i32
+        y: 0i32
+        w: 800i32
+        h: 600i32
+    })
+}
+
+/// Pairs an X11 window with its Wayland `wl_surface` via the `WL_SURFACE_ID` client message.
+pub fn XWaylandManager.pair_surface(mut m: XWaylandManager, xid: u32, wl_surface_id: u32, win_id: u32) -> bool {
+    for i in 0..m.windows.len() {
+        if m.windows[i].xid == xid {
+            m.windows[i].wl_surface_id = wl_surface_id
+            m.windows[i].win_id = win_id
+            return true
+        }
+    }
+    false
+}
+
+pub fn XWaylandManager.unmap_window(mut m: XWaylandManager, xid: u32) {
+    for i in 0..m.windows.len() {
+        if m.windows[i].xid == xid {
+            let _ = try { let _ = m.windows.remove(i)?; true } catch { _ => false }
+            return
+        }
+    }
+}
+
+pub fn XWaylandManager.to_json(m: XWaylandManager) -> str {
+    let st = match m.state {
+        .Dormant => "dormant"
+        .Starting => "starting"
+        .Running => "running"
+        .Disabled => "disabled"
+    }
+    "{\"enabled\":${m.config.enabled},\"lazy\":${m.config.lazy},\"state\":\"$st\",\"display\":\":${m.display_num}\",\"pid\":${m.pid},\"force_zero_scaling\":${m.config.force_zero_scaling},\"windows\":${m.windows.len()}}"
+}
+
+test "Milestone 14 core: lazy XWayland lifecycle, WL_SURFACE_ID pairing & X11 clipboard bridge" {
+    let mgr = XWaylandManager.new(XWaylandConfig.default())
+    assert mgr.state == .Dormant
+    assert mgr.on_x11_socket_readable()
+    assert mgr.state == .Starting
+    mgr.mark_running(0i32, 4242i32)
+    assert mgr.state == .Running
+
+    mgr.register_window(0x200001u32, "steam", "Steam", .Normal, false)
+    mgr.register_window(0x200002u32, "steam", "Menu", .PopupMenu, true)
+    assert !mgr.windows[0u64].floating && mgr.windows[1u64].floating && mgr.windows[1u64].override_redirect
+    assert mgr.pair_surface(0x200001u32, 17u32, 3u32)
+    assert mgr.windows[0u64].wl_surface_id == 17u32 && mgr.windows[0u64].win_id == 3u32
+
+    assert x11_atom_to_mime("UTF8_STRING") == "text/plain;charset=utf-8"
+    assert parse_net_wm_window_type("_NET_WM_WINDOW_TYPE_DIALOG") == .Dialog
+    mgr.unmap_window(0x200002u32)
+    assert mgr.windows.len() == 1u64
+}

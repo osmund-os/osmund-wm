@@ -41,6 +41,8 @@ typedef struct BenchClient {
     struct wl_buffer *buffer;
     uint32_t *pixels;
     size_t pool_size;
+    int32_t buf_w;
+    int32_t buf_h;
     int32_t width;
     int32_t height;
 
@@ -102,7 +104,7 @@ static const struct wl_callback_listener g_frame_listener = {
 static bool ensure_shm_buffer(BenchClient *c, int32_t w, int32_t h) {
     if (w <= 0) w = 640;
     if (h <= 0) h = 480;
-    if (c->buffer && c->width == w && c->height == h) return true;
+    if (c->buffer && c->buf_w == w && c->buf_h == h) return true;
 
     if (c->buffer) { wl_buffer_destroy(c->buffer); c->buffer = NULL; }
     if (c->pool) { wl_shm_pool_destroy(c->pool); c->pool = NULL; }
@@ -119,6 +121,8 @@ static bool ensure_shm_buffer(BenchClient *c, int32_t w, int32_t h) {
     c->buffer = wl_shm_pool_create_buffer(c->pool, 0, w, h, w * 4, WL_SHM_FORMAT_XRGB8888);
     c->pixels = pix;
     c->pool_size = sz;
+    c->buf_w = w;
+    c->buf_h = h;
     c->width = w;
     c->height = h;
     return c->buffer != NULL;
@@ -151,6 +155,7 @@ static const struct xdg_wm_base_listener g_wm_base_listener = { .ping = wm_base_
 static void xdg_surface_configure(void *data, struct xdg_surface *xs, uint32_t serial) {
     BenchClient *c = data;
     xdg_surface_ack_configure(xs, serial);
+    if (c->closed) return;
     bool first = !c->configured;
     c->configured = true;
     draw_and_commit(c);

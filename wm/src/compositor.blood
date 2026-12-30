@@ -112,6 +112,30 @@ pub struct LayerMeta {
     pub rect: osmund_wm_core.layout.Rect
 }
 
+pub struct PopupMeta {
+    pub client_id: u32
+    pub xdg_popup_id: u32
+    pub xdg_surface_id: u32
+    pub surface_id: u32
+    pub parent_surface_id: u32
+    pub parent_win_id: u32
+    pub positioner: osmund_wm_core.surface_tree.XdgPositionerState
+    pub rel_rect: osmund_wm_core.layout.Rect
+    pub screen_rect: osmund_wm_core.layout.Rect
+    pub grabbed: bool
+    pub mapped: bool
+}
+
+@derive(Copy)
+priv struct SurfaceHit {
+    win_id: u32
+    client_id: u32
+    surface_id: u32
+    local_x: i32
+    local_y: i32
+    is_popup: bool
+}
+
 pub struct Compositor {
     pub width: i32
     pub height: i32
@@ -139,6 +163,7 @@ pub struct Compositor {
     pub tiled: Vec<osmund_wm_core.layout.TiledRect>
     pub windows: Vec<WindowMeta>
     pub layers: Vec<LayerMeta>
+    pub popups: Vec<PopupMeta>
     pub focused_win: u32
     pub draw_cursor_enabled: bool
     pub session_locked: bool
@@ -242,6 +267,7 @@ pub fn Compositor.new(
         tiled: Vec.with_capacity(64u64)
         windows: Vec.with_capacity(32u64)
         layers: Vec.with_capacity(8u64)
+        popups: Vec.with_capacity(8u64)
         focused_win: 0u32
         draw_cursor_enabled: init.draw_cursor_enabled
         session_locked: false
@@ -510,7 +536,130 @@ pub fn Compositor.apply_layout_to_clients(
             srv.configure_toplevel(w.win_id, cw, ch, w.win_id == c.focused_win)
         }
     }
-    srv.set_keyboard_focus(c.focused_win)
+    if c.popups.len() > 0u64 {
+        c.recompute_popup_rects(mut srv, true)
+    }
+    if c.top_grabbed_popup_idx() is .None {
+        srv.set_keyboard_focus(c.focused_win)
+    }
+}
+
+priv fn Compositor.resolve_popup_parent_origin(
+    c: Compositor,
+    client_id: u32,
+    parent_surface_id: u32,
+    parent_win_id: u32,
+) -> (i32, i32) {
+    // 1. Nested submenu: parent is another popup on the same client
+    if parent_surface_id != 0u32 {
+        for pi in 0..c.popups.len() {
+            if c.popups[pi].client_id == client_id && c.popups[pi].surface_id == parent_surface_id {
+                return (c.popups[pi].screen_rect.x, c.popups[pi].screen_rect.y)
+            }
+        }
+    }
+    // 2. Tiled toplevel parent
+    if parent_win_id != 0u32 {
+        for ti in 0..c.tiled.len() {
+            if c.tiled[ti].win_id == parent_win_id {
+                return (c.tiled[ti].client.x, c.tiled[ti].client.y)
+            }
+        }
+        // 3. Floating toplevel parent
+        let b = c.config.palette.border_size
+        for wi in 0..c.windows.len() {
+            if c.windows[wi].win_id == parent_win_id {
+                return (c.windows[wi].float_rect.x + b, c.windows[wi].float_rect.y + b)
+            }
+        }
+        // 4. Layer-shell parent (panel/bar/dock popup)
+        for li in 0..c.layers.len() {
+            if c.layers[li].win_id == parent_win_id {
+                return (c.layers[li].rect.x, c.layers[li].rect.y)
+            }
+        }
+    }
+    let wa = c.work_area()
+    (wa.x, wa.y)
+}
+
+priv fn Compositor.recompute_popup_rects(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+    send_reactive_cfg: bool,
+) needs { osmund_wm.os_unix.PosixScm } {
+    let wa = c.work_area()
+    for i in 0..c.popups.len() {
+        let (px, py) = c.resolve_popup_parent_origin(
+            c.popups[i].client_id, c.popups[i].parent_surface_id, c.popups[i].parent_win_id,
+        )
+        let rel = osmund_wm_core.surface_tree.solve_popup_rect(c.popups[i].positioner, px, py, wa)
+        let changed = rel != c.popups[i].rel_rect
+        c.popups[i].rel_rect = rel
+        c.popups[i].screen_rect = osmund_wm_core.layout.Rect { x: px + rel.x, y: py + rel.y, w: rel.w, h: rel.h }
+        if send_reactive_cfg && changed && c.popups[i].positioner.reactive {
+            srv.configure_popup(c.popups[i].client_id, c.popups[i].xdg_popup_id, c.popups[i].xdg_surface_id, rel)
+        }
+    }
+}
+
+priv fn Compositor.top_grabbed_popup_idx(c: Compositor) -> Option<u64> {
+    let i = c.popups.len()
+    while i > 0u64 {
+        i -= 1u64
+        if c.popups[i].grabbed { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Compositor.restore_focus_after_popup_change(
+    c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+) needs { osmund_wm.os_unix.PosixScm } {
+    if c.top_grabbed_popup_idx() is .Some(pi) {
+        srv.set_keyboard_focus_surface(c.popups[pi].client_id, c.popups[pi].surface_id, 0u32)
+    } else {
+        srv.set_keyboard_focus(c.focused_win)
+    }
+}
+
+priv fn Compositor.dismiss_top_grabbed_popup(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+) -> bool needs { osmund_wm.os_unix.PosixScm } {
+    let .Some(pi) = c.top_grabbed_popup_idx() else { return false }
+    let cid = c.popups[pi].client_id
+    let pop_id = c.popups[pi].xdg_popup_id
+    srv.send_popup_done(cid, pop_id)
+    let _ = try { let _ = c.popups.remove(pi)?; true } catch { _ => false }
+    c.restore_focus_after_popup_change(mut srv)
+    c.bg_dirty = true
+    c.damage_dirty = true
+    true
+}
+
+priv fn Compositor.dismiss_all_grabbed_popups(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+) -> bool needs { osmund_wm.os_unix.PosixScm } {
+    let dismissed = false
+    let i = c.popups.len()
+    while i > 0u64 {
+        i -= 1u64
+        if c.popups[i].grabbed {
+            let cid = c.popups[i].client_id
+            let pop_id = c.popups[i].xdg_popup_id
+            srv.send_popup_done(cid, pop_id)
+            let _ = try { let _ = c.popups.remove(i)?; true } catch { _ => false }
+            dismissed = true
+        }
+    }
+    if dismissed {
+        c.restore_focus_after_popup_change(mut srv)
+        c.bg_dirty = true
+        c.damage_dirty = true
+    }
+    dismissed
 }
 
 /// Builds `KEY=VAL\n` env block from `hyprland.conf` `env = ...` entries for spawning processes.
@@ -553,6 +702,139 @@ priv fn Compositor.remove_from_ws(mut c: Compositor, ws: u64, win_id: u32) {
     let _ = c.ws_masters[ws].remove_window(win_id)
 }
 
+/// Recursively hit-tests a surface and its committed subsurface tree in top-to-bottom z-order!
+priv fn hit_test_surface_tree(
+    srv: osmund_wm.wl_server.WlServer,
+    client_id: u32,
+    surf_id: u32,
+    win_id: u32,
+    origin_x: i32,
+    origin_y: i32,
+    fallback_w: i32,
+    fallback_h: i32,
+    px: i32,
+    py: i32,
+    is_popup: bool,
+    depth: u32,
+) -> Option<SurfaceHit> {
+    if depth >= 16u32 || client_id == 0u32 || surf_id == 0u32 { return .None }
+    let .Some((ci, si)) = srv.find_surface_idx_on_client(client_id, surf_id) else {
+        if fallback_w > 0i32 && fallback_h > 0i32 && px >= origin_x && px < origin_x + fallback_w && py >= origin_y && py < origin_y + fallback_h {
+            return .Some(SurfaceHit { win_id: win_id, client_id: client_id, surface_id: surf_id, local_x: px - origin_x, local_y: py - origin_y, is_popup: is_popup })
+        }
+        return .None
+    }
+
+    let sw = fallback_w
+    let sh = fallback_h
+    if srv.surface_blit_info_by_obj(client_id, surf_id) is .Some(bi) {
+        if bi.is_single_pixel {
+            let (lw, lh) = osmund_wm_core.render.surface_logical_size(1i32, 1i32, bi.transform)
+            if sw <= 0i32 { sw = lw }
+            if sh <= 0i32 { sh = lh }
+        } else {
+            let (lw, lh) = osmund_wm_core.render.surface_logical_size(bi.width, bi.height, bi.transform)
+            if sw <= 0i32 { sw = lw }
+            if sh <= 0i32 { sh = lh }
+        }
+    }
+
+    let slen = srv.clients[ci].surfaces[si].current_sub_stack.len()
+    if slen > 1u64 {
+        let k = slen
+        while k > 0u64 {
+            k -= 1u64
+            let entry_id = srv.clients[ci].surfaces[si].current_sub_stack[k]
+            if entry_id == surf_id {
+                if sw > 0i32 && sh > 0i32 && px >= origin_x && px < origin_x + sw && py >= origin_y && py < origin_y + sh {
+                    return .Some(SurfaceHit { win_id: win_id, client_id: client_id, surface_id: surf_id, local_x: px - origin_x, local_y: py - origin_y, is_popup: is_popup })
+                }
+            } else if srv.find_surface_idx_on_client(client_id, entry_id) is .Some((_, csi)) {
+                let rx = srv.clients[ci].surfaces[csi].rel_x
+                let ry = srv.clients[ci].surfaces[csi].rel_y
+                if hit_test_surface_tree(srv, client_id, entry_id, win_id, origin_x + rx, origin_y + ry, 0i32, 0i32, px, py, is_popup, depth + 1u32) is .Some(h) {
+                    return .Some(h)
+                }
+            }
+        }
+        return .None
+    }
+
+    if sw > 0i32 && sh > 0i32 && px >= origin_x && px < origin_x + sw && py >= origin_y && py < origin_y + sh {
+        return .Some(SurfaceHit { win_id: win_id, client_id: client_id, surface_id: surf_id, local_x: px - origin_x, local_y: py - origin_y, is_popup: is_popup })
+    }
+    .None
+}
+
+/// Top-to-bottom surface tree hit-test across popups (incl. subsurfaces), floating windows, tiled windows, and layers.
+priv fn Compositor.hit_test_surface(
+    c: Compositor,
+    srv: osmund_wm.wl_server.WlServer,
+    px: i32,
+    py: i32,
+) -> SurfaceHit {
+    // 1. Popups (topmost first)
+    let pi = c.popups.len()
+    while pi > 0u64 {
+        pi -= 1u64
+        let p = c.popups[pi]
+        if hit_test_surface_tree(srv, p.client_id, p.surface_id, 0u32, p.screen_rect.x, p.screen_rect.y, p.screen_rect.w, p.screen_rect.h, px, py, true, 0u32) is .Some(h) {
+            return h
+        }
+    }
+
+    // 2. Floating & pinned windows (topmost last -> reverse scan)
+    let cur_ws = c.ws_idx().to_u32()
+    let b = c.config.palette.border_size
+    let wi = c.windows.len()
+    while wi > 0u64 {
+        wi -= 1u64
+        let w = c.windows[wi]
+        if w.floating && (w.workspace == cur_ws || w.pinned) {
+            let ox = w.float_rect.x + b
+            let oy = w.float_rect.y + b
+            let cw = std.num.max(w.float_rect.w - b * 2i32, 1i32)
+            let ch = std.num.max(w.float_rect.h - b * 2i32, 1i32)
+            if srv.find_win_surface(w.win_id) is .Some((cid, sid)) {
+                if hit_test_surface_tree(srv, cid, sid, w.win_id, ox, oy, cw, ch, px, py, false, 0u32) is .Some(h) {
+                    return h
+                }
+            } else if w.float_rect.contains(px, py) {
+                return SurfaceHit { win_id: w.win_id, client_id: 0u32, surface_id: 0u32, local_x: px - ox, local_y: py - oy, is_popup: false }
+            }
+        }
+    }
+
+    // 3. Tiled windows (including any subsurfaces extending outside/inside parent rect!)
+    for ti in 0..c.tiled.len() {
+        let r = c.tiled[ti]
+        if srv.find_win_surface(r.win_id) is .Some((cid, sid)) {
+            if hit_test_surface_tree(srv, cid, sid, r.win_id, r.client.x, r.client.y, r.client.w, r.client.h, px, py, false, 0u32) is .Some(h) {
+                return h
+            }
+        } else if r.frame.contains(px, py) {
+            return SurfaceHit { win_id: r.win_id, client_id: 0u32, surface_id: 0u32, local_x: px - r.client.x, local_y: py - r.client.y, is_popup: false }
+        }
+    }
+
+    // 4. Layer-shell surfaces (Overlay -> Top -> Bottom -> Background)
+    for band_rev in 0..4u32 {
+        let band = 3u32 - band_rev
+        for li in 0..c.layers.len() {
+            let l = c.layers[li]
+            if l.layer == band {
+                if srv.find_win_surface(l.win_id) is .Some((cid, sid)) {
+                    if hit_test_surface_tree(srv, cid, sid, l.win_id, l.rect.x, l.rect.y, l.rect.w, l.rect.h, px, py, false, 0u32) is .Some(h) {
+                        return h
+                    }
+                }
+            }
+        }
+    }
+
+    SurfaceHit { win_id: 0u32, client_id: 0u32, surface_id: 0u32, local_x: 0i32, local_y: 0i32, is_popup: false }
+}
+
 /// Hit-tests `(px, py)` top-to-bottom across floating windows then tiled windows, returning `(win_id, local_x, local_y)`.
 priv fn Compositor.hit_test_window(c: Compositor, px: i32, py: i32) -> (u32, i32, i32) {
     let cur_ws = c.ws_idx().to_u32()
@@ -591,7 +873,23 @@ pub fn Compositor.handle_backend_event(
                     ipc.broadcast_event("takeover>>escape_double_press")
                 }
             }
-            if c.input.update_modifier(keycode, pressed) {
+            let mod_changed = c.input.update_modifier(keycode, pressed)
+            // Popup grab stack: Escape dismisses topmost grabbed popup; other keys route to grabbed popup!
+            if !c.session_locked {
+                if c.top_grabbed_popup_idx() is .Some(pi) {
+                    if pressed && keycode == 1u32 {
+                        let _ = c.dismiss_top_grabbed_popup(mut srv)
+                        return
+                    }
+                    let pcid = c.popups[pi].client_id
+                    if mod_changed {
+                        srv.send_keyboard_modifiers_client(pcid, c.input.xkb_depressed(), 0u32, c.input.xkb_locked())
+                    }
+                    srv.send_keyboard_key_client(pcid, now_ms, keycode, pressed)
+                    return
+                }
+            }
+            if mod_changed {
                 srv.send_keyboard_modifiers(c.focused_win, c.input.xkb_depressed(), 0u32, c.input.xkb_locked())
             }
             let kctx = osmund_wm_core.input.KeyMatchCtx {
@@ -626,9 +924,26 @@ pub fn Compositor.handle_backend_event(
             c.handle_pointer_move(mut srv, mut ipc, nx, ny, now_ms)
         }
         .PointerButton { button, pressed } => {
+            // Active Wayland Drag-and-Drop: release drops or cancels!
+            if !pressed && srv.drag.active {
+                let _ = srv.end_drag_drop()
+                c.bg_dirty = true
+                c.damage_dirty = true
+                return
+            }
             if !pressed && c.input.drag_active {
                 c.input.drag_active = false
                 c.apply_layout_to_clients(mut srv)
+                return
+            }
+            // Grabbed xdg_popup stack: outside click dismisses popups (`popup_done`)!
+            if pressed && c.top_grabbed_popup_idx() is .Some(_) {
+                let hit = c.hit_test_surface(srv, c.input.cursor_x, c.input.cursor_y)
+                if hit.is_popup && hit.client_id != 0u32 {
+                    srv.send_pointer_button_client(hit.client_id, now_ms, button, true)
+                    return
+                }
+                let _ = c.dismiss_all_grabbed_popups(mut srv)
                 return
             }
             if pressed {
@@ -661,14 +976,16 @@ pub fn Compositor.handle_backend_event(
                         return
                     }
                 }
-                let (hit, _, _) = c.hit_test_window(c.input.cursor_x, c.input.cursor_y)
-                if hit != 0u32 && hit != c.focused_win {
-                    c.focus_window_id(mut srv, mut ipc, hit)
+                let hit = c.hit_test_surface(srv, c.input.cursor_x, c.input.cursor_y)
+                if !hit.is_popup && hit.win_id != 0u32 && hit.win_id != c.focused_win {
+                    c.focus_window_id(mut srv, mut ipc, hit.win_id)
                 }
             }
-            let (hit, _, _) = c.hit_test_window(c.input.cursor_x, c.input.cursor_y)
-            if hit != 0u32 {
-                srv.send_pointer_button(hit, now_ms, button, pressed)
+            let hit = c.hit_test_surface(srv, c.input.cursor_x, c.input.cursor_y)
+            if hit.client_id != 0u32 {
+                srv.send_pointer_button_client(hit.client_id, now_ms, button, pressed)
+            } else if hit.win_id != 0u32 {
+                srv.send_pointer_button(hit.win_id, now_ms, button, pressed)
             }
         }
         .LidSwitch { closed } => {
@@ -696,6 +1013,17 @@ priv fn Compositor.handle_pointer_move(
     c.input.cursor_y = ny
     if c.draw_cursor_enabled { c.bg_dirty = true; c.damage_dirty = true }
 
+    // Active Wayland Drag-and-Drop: route enter/motion/leave across clients & repaint drag icon!
+    if srv.drag.active {
+        let hit = c.hit_test_surface(srv, nx, ny)
+        srv.update_drag_motion(hit.client_id, hit.surface_id, now_ms, hit.local_x, hit.local_y)
+        if srv.drag.icon_surface_id != 0u32 {
+            c.bg_dirty = true
+            c.damage_dirty = true
+        }
+        return
+    }
+
     if c.input.drag_active {
         let dx = nx - c.input.drag_start_x
         let dy = ny - c.input.drag_start_y
@@ -713,12 +1041,12 @@ priv fn Compositor.handle_pointer_move(
         return
     }
 
-    let (hit, lx, ly) = c.hit_test_window(nx, ny)
-    if hit != 0u32 && hit != c.focused_win && c.config.follow_mouse == 1i32 {
-        let skip = if c.find_window_meta(hit) is .Some(mi) { c.windows[mi].no_follow_mouse } else { false }
-        if !skip { c.focus_window_id(mut srv, mut ipc, hit) }
+    let hit = c.hit_test_surface(srv, nx, ny)
+    if !hit.is_popup && hit.win_id != 0u32 && hit.win_id != c.focused_win && c.config.follow_mouse == 1i32 && c.top_grabbed_popup_idx() is .None {
+        let skip = if c.find_window_meta(hit.win_id) is .Some(mi) { c.windows[mi].no_follow_mouse } else { false }
+        if !skip { c.focus_window_id(mut srv, mut ipc, hit.win_id) }
     }
-    srv.send_pointer_motion(hit, now_ms, lx, ly)
+    srv.send_pointer_motion_surface(hit.client_id, hit.surface_id, hit.win_id, now_ms, hit.local_x, hit.local_y)
 }
 
 priv fn Compositor.focus_window_id(
@@ -807,6 +1135,7 @@ pub fn Compositor.handle_wl_action(
             }
             let total_w = c.windows.len().to_u32()
             if total_w > c.telemetry.peak_windows { c.telemetry.peak_windows = total_w }
+            srv.notify_win_output_scale(win_id, c.monitors[c.focused_monitor].scale_120)
             c.apply_layout_to_clients(mut srv)
             let wname = c.ws_name(target_ws)
             ipc.broadcast_event("openwindow>>$win_id,$wname,$app_id,$title")
@@ -866,6 +1195,15 @@ pub fn Compositor.handle_wl_action(
             c.remove_from_ws(ws_of_win, win_id)
             c.mods.on_close(win_id)
             c.anim.remove_window(win_id)
+            // Dismiss any xdg_popups parented to this destroyed toplevel
+            let pi = c.popups.len()
+            while pi > 0u64 {
+                pi -= 1u64
+                if c.popups[pi].parent_win_id == win_id {
+                    srv.send_popup_done(c.popups[pi].client_id, c.popups[pi].xdg_popup_id)
+                    let _ = try { let _ = c.popups.remove(pi)?; true } catch { _ => false }
+                }
+            }
             if c.ws_focused[ws_of_win] == win_id { c.ws_focused[ws_of_win] = 0u32 }
             if c.focused_win == win_id { c.focused_win = 0u32 }
             c.recompute_layout()
@@ -920,6 +1258,7 @@ pub fn Compositor.handle_wl_action(
                 rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: w.to_i32(), h: h.to_i32() }
             })
             c.recompute_layers()
+            srv.notify_win_output_scale(win_id, c.monitors[c.focused_monitor].scale_120)
             c.apply_layout_to_clients(mut srv)
             ipc.broadcast_event("openlayer>>$ns")
         }
@@ -980,7 +1319,213 @@ pub fn Compositor.handle_wl_action(
         .ActivateWindow { win_id } => {
             if c.config.focus_on_activate { c.focus_window_id(mut srv, mut ipc, win_id) }
         }
+        .SubsurfaceCommit { .. } => {
+            c.bg_dirty = true
+            c.damage_dirty = true
+        }
+        .PopupCreate { client_id, xdg_popup_id, xdg_surface_id, surface_id, parent_surface_id, parent_win_id, positioner } => {
+            let (px, py) = c.resolve_popup_parent_origin(client_id, parent_surface_id, parent_win_id)
+            let rel = osmund_wm_core.surface_tree.solve_popup_rect(positioner, px, py, c.work_area())
+            let scr = osmund_wm_core.layout.Rect { x: px + rel.x, y: py + rel.y, w: rel.w, h: rel.h }
+            c.popups.push(PopupMeta {
+                client_id: client_id
+                xdg_popup_id: xdg_popup_id
+                xdg_surface_id: xdg_surface_id
+                surface_id: surface_id
+                parent_surface_id: parent_surface_id
+                parent_win_id: parent_win_id
+                positioner: positioner
+                rel_rect: rel
+                screen_rect: scr
+                grabbed: false
+                mapped: false
+            })
+            if parent_surface_id != 0u32 || parent_win_id != 0u32 {
+                srv.configure_popup(client_id, xdg_popup_id, xdg_surface_id, rel)
+                srv.notify_surface_output_scale(client_id, surface_id, c.monitors[c.focused_monitor].scale_120)
+            }
+            c.bg_dirty = true
+            c.damage_dirty = true
+        }
+        .PopupParentAttach { client_id, xdg_popup_id, parent_surface_id, parent_win_id } => {
+            for i in 0..c.popups.len() {
+                if c.popups[i].client_id == client_id && c.popups[i].xdg_popup_id == xdg_popup_id {
+                    c.popups[i].parent_surface_id = parent_surface_id
+                    c.popups[i].parent_win_id = parent_win_id
+                    let (px, py) = c.resolve_popup_parent_origin(client_id, parent_surface_id, parent_win_id)
+                    let rel = osmund_wm_core.surface_tree.solve_popup_rect(c.popups[i].positioner, px, py, c.work_area())
+                    c.popups[i].rel_rect = rel
+                    c.popups[i].screen_rect = osmund_wm_core.layout.Rect { x: px + rel.x, y: py + rel.y, w: rel.w, h: rel.h }
+                    srv.configure_popup(client_id, xdg_popup_id, c.popups[i].xdg_surface_id, rel)
+                    srv.notify_surface_output_scale(client_id, c.popups[i].surface_id, c.monitors[c.focused_monitor].scale_120)
+                    break
+                }
+            }
+            c.bg_dirty = true
+            c.damage_dirty = true
+        }
+        .PopupCommit { client_id, xdg_popup_id, .. } => {
+            for i in 0..c.popups.len() {
+                if c.popups[i].client_id == client_id && c.popups[i].xdg_popup_id == xdg_popup_id {
+                    c.popups[i].mapped = true
+                    break
+                }
+            }
+            c.bg_dirty = true
+            c.damage_dirty = true
+        }
+        .PopupGrab { client_id, xdg_popup_id, surface_id, .. } => {
+            for i in 0..c.popups.len() {
+                if c.popups[i].client_id == client_id && c.popups[i].xdg_popup_id == xdg_popup_id {
+                    c.popups[i].grabbed = true
+                    srv.set_keyboard_focus_surface(client_id, surface_id, 0u32)
+                    break
+                }
+            }
+        }
+        .PopupReposition { client_id, xdg_popup_id, xdg_surface_id, positioner, token, .. } => {
+            for i in 0..c.popups.len() {
+                if c.popups[i].client_id == client_id && c.popups[i].xdg_popup_id == xdg_popup_id {
+                    c.popups[i].positioner = positioner
+                    let (px, py) = c.resolve_popup_parent_origin(
+                        client_id, c.popups[i].parent_surface_id, c.popups[i].parent_win_id,
+                    )
+                    let rel = osmund_wm_core.surface_tree.solve_popup_rect(positioner, px, py, c.work_area())
+                    c.popups[i].rel_rect = rel
+                    c.popups[i].screen_rect = osmund_wm_core.layout.Rect { x: px + rel.x, y: py + rel.y, w: rel.w, h: rel.h }
+                    srv.reposition_popup(client_id, xdg_popup_id, xdg_surface_id, token, rel)
+                    break
+                }
+            }
+            c.bg_dirty = true
+            c.damage_dirty = true
+        }
+        .PopupDestroy { client_id, xdg_popup_id, .. } => {
+            let removed = false
+            let i = c.popups.len()
+            while i > 0u64 {
+                i -= 1u64
+                if c.popups[i].client_id == client_id && c.popups[i].xdg_popup_id == xdg_popup_id {
+                    let _ = try { let _ = c.popups.remove(i)?; true } catch { _ => false }
+                    removed = true
+                    break
+                }
+            }
+            if removed {
+                c.restore_focus_after_popup_change(mut srv)
+                c.bg_dirty = true
+                c.damage_dirty = true
+            }
+        }
+        .DragStarted { .. } | .DragUpdated => {
+            c.bg_dirty = true
+            c.damage_dirty = true
+        }
     }
+}
+
+/// Blits a single Wayland surface object `(client_id, surface_obj_id)` using `blit_surface_transformed`,
+/// preserving 100% of our 4x-unrolled AVX2 SIMD speed when `transform.is_identity()`.
+priv fn Compositor.blit_single_surface_obj(
+    mut c: Compositor,
+    srv: osmund_wm.wl_server.WlServer,
+    client_id: u32,
+    surf_id: u32,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    dmg_x: i32,
+    dmg_y: i32,
+    dmg_w: i32,
+    dmg_h: i32,
+    partial: bool,
+    opa: u8,
+    over_solid_bg: bool,
+) {
+    let .Some(bi) = srv.surface_blit_info_by_obj(client_id, surf_id) else { return }
+    if bi.is_single_pixel {
+        let (lw, lh) = osmund_wm_core.render.surface_logical_size(1i32, 1i32, bi.transform)
+        let fw = if dst_w > 0i32 { dst_w } else { lw }
+        let fh = if dst_h > 0i32 { dst_h } else { lh }
+        osmund_wm_core.render.fill_rect(mut c.fb, c.width, c.height, dst_x, dst_y, fw, fh, bi.single_argb)
+        return
+    }
+    let .Some(pi) = srv.find_pool_index(bi.client_id, bi.pool_obj_id) else { return }
+    let src_view = srv.shm_pools[pi].map.view_of()
+    osmund_wm_core.render.blit_surface_transformed(
+        src_view, mut c.fb, c.width, c.height,
+        osmund_wm_core.render.TransformBlitParams {
+            src_off: bi.offset
+            src_w: bi.width
+            src_h: bi.height
+            src_stride: bi.stride
+            format: bi.format
+            dst_x: dst_x
+            dst_y: dst_y
+            dst_w: dst_w
+            dst_h: dst_h
+            dmg_x: dmg_x
+            dmg_y: dmg_y
+            dmg_w: dmg_w
+            dmg_h: dmg_h
+            partial: partial
+            opa: opa
+            over_solid_bg: over_solid_bg
+            solid_bg: c.config.palette.bg
+            bilinear: true
+            tf: bi.transform
+        },
+    )
+}
+
+/// Recursively renders a surface and all its committed `wl_subsurface` children in exact z-order
+/// (below-parent subsurfaces -> parent surface -> above-parent subsurfaces).
+priv fn Compositor.blit_surface_tree(
+    mut c: Compositor,
+    srv: osmund_wm.wl_server.WlServer,
+    client_id: u32,
+    surf_id: u32,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    dmg_x: i32,
+    dmg_y: i32,
+    dmg_w: i32,
+    dmg_h: i32,
+    partial: bool,
+    opa: u8,
+    over_solid_bg: bool,
+    depth: u32,
+) {
+    if depth >= 16u32 || client_id == 0u32 || surf_id == 0u32 { return }
+    if srv.find_surface_idx_on_client(client_id, surf_id) is .Some((ci, si)) {
+        let slen = srv.clients[ci].surfaces[si].current_sub_stack.len()
+        if slen > 1u64 {
+            for k in 0..slen {
+                let entry_id = srv.clients[ci].surfaces[si].current_sub_stack[k]
+                if entry_id == surf_id {
+                    c.blit_single_surface_obj(
+                        srv, client_id, surf_id, dst_x, dst_y, dst_w, dst_h,
+                        dmg_x, dmg_y, dmg_w, dmg_h, false, opa, false,
+                    )
+                } else if srv.find_surface_idx_on_client(client_id, entry_id) is .Some((_, csi)) {
+                    let rx = srv.clients[ci].surfaces[csi].rel_x
+                    let ry = srv.clients[ci].surfaces[csi].rel_y
+                    c.blit_surface_tree(
+                        srv, client_id, entry_id, dst_x + rx, dst_y + ry, 0i32, 0i32,
+                        0i32, 0i32, 0i32, 0i32, false, opa, false, depth + 1u32,
+                    )
+                }
+            }
+            return
+        }
+    }
+    c.blit_single_surface_obj(
+        srv, client_id, surf_id, dst_x, dst_y, dst_w, dst_h,
+        dmg_x, dmg_y, dmg_w, dmg_h, partial, opa, over_solid_bg,
+    )
 }
 
 priv fn Compositor.blit_one_surface(
@@ -996,53 +1541,12 @@ priv fn Compositor.blit_one_surface(
     opa: u8,
     over_solid_bg: bool,
 ) {
-    let .Some(bi) = srv.surface_blit_info(win_id) else { return }
-    if bi.is_single_pixel {
-        osmund_wm_core.render.fill_rect(mut c.fb, c.width, c.height, client_rect.x, client_rect.y, client_rect.w, client_rect.h, bi.single_argb)
-        return
-    }
-    let .Some(pi) = srv.find_pool_index(bi.client_id, bi.pool_obj_id) else { return }
-    let src_view = srv.shm_pools[pi].map.view_of()
-    // Opaque fast path (XRGB8888 + full opacity) -> 4x-unrolled AVX2 u32x8 at hardware DRAM bandwidth!
-    if bi.format == 1u32 && opa == 255u8 {
-        osmund_wm_core.render.simd_blit_readmap_rect(
-            src_view, bi.offset, bi.width, bi.height, bi.stride,
-            mut c.fb, c.width, c.height,
-            client_rect.x, client_rect.y, client_rect.w, client_rect.h,
-            dmg_x, dmg_y, dmg_w, dmg_h, partial,
-        )
-    } else if bi.format == 1u32 && over_solid_bg {
-        // Zero-dst-read 4x-unrolled AVX2 fade over solid background (cuts DRAM traffic in half!)
-        osmund_wm_core.render.blit_const_alpha_over_bg_readmap_rect(
-            src_view, bi.offset, bi.width, bi.height, bi.stride,
-            mut c.fb, c.width, c.height,
-            client_rect.x, client_rect.y, client_rect.w, client_rect.h,
-            opa, c.config.palette.bg,
-        )
-    } else if bi.format == 1u32 {
-        // XRGB8888 global-opacity fade over wallpaper/windows -> 2x-unrolled AVX2 constant-alpha blend!
-        osmund_wm_core.render.blit_const_alpha_readmap_rect(
-            src_view, bi.offset, bi.width, bi.height, bi.stride,
-            mut c.fb, c.width, c.height,
-            client_rect.x, client_rect.y, client_rect.w, client_rect.h,
-            opa,
-        )
-    } else if partial && opa == 255u8 && bi.format == 0u32 {
-        // Opaque partial damage update on tiled window
-        osmund_wm_core.render.simd_blit_readmap_rect(
-            src_view, bi.offset, bi.width, bi.height, bi.stride,
-            mut c.fb, c.width, c.height,
-            client_rect.x, client_rect.y, client_rect.w, client_rect.h,
-            dmg_x, dmg_y, dmg_w, dmg_h, true,
-        )
-    } else {
-        osmund_wm_core.render.blit_alpha_readmap_rect(
-            src_view, bi.offset, bi.width, bi.height, bi.stride,
-            mut c.fb, c.width, c.height,
-            client_rect.x, client_rect.y, client_rect.w, client_rect.h,
-            opa,
-        )
-    }
+    let .Some((cid, sid)) = srv.find_win_surface(win_id) else { return }
+    c.blit_surface_tree(
+        srv, cid, sid,
+        client_rect.x, client_rect.y, client_rect.w, client_rect.h,
+        dmg_x, dmg_y, dmg_w, dmg_h, partial, opa, over_solid_bg, 0u32,
+    )
 }
 
 priv fn Compositor.draw_layer_band(mut c: Compositor, srv: osmund_wm.wl_server.WlServer, band: u32, mut had_blur: bool) -> bool {
@@ -1173,6 +1677,19 @@ pub fn Compositor.composite_and_present(
             // 4. Top & Overlay Layer-Shell surfaces (Quickshell bar, dock, mako notifications, fuzzel)
             let _ = c.draw_layer_band(srv, 2u32, mut had_blur)
             let _ = c.draw_layer_band(srv, 3u32, mut had_blur)
+
+            // 4a. `xdg_popup` stack in top overlay order above parent windows (incl. nested submenus & subsurfaces)
+            for pi in 0..c.popups.len() {
+                let p = c.popups[pi]
+                if p.mapped {
+                    c.blit_surface_tree(
+                        srv, p.client_id, p.surface_id,
+                        p.screen_rect.x, p.screen_rect.y, p.screen_rect.w, p.screen_rect.h,
+                        0i32, 0i32, p.screen_rect.w, p.screen_rect.h, false, 255u8, false, 0u32,
+                    )
+                }
+            }
+
             // Lazy blur pyramid eviction: 0 bytes retained when no blurred layer is visible!
             c.blur_pool.release_if_unused(had_blur)
             c.damage.clear()
@@ -1181,6 +1698,21 @@ pub fn Compositor.composite_and_present(
             let mon_nm = c.monitors[c.focused_monitor].name
             if c.safe_areas.find_idx(mon_nm) is .Some(sai) {
                 osmund_wm_core.safe_area.paint_dead_zone_masks(mut c.fb, c.width, c.height, c.safe_areas.monitors[sai])
+            }
+
+            // 4c. Active Drag-and-Drop icon surface attached to the pointer cursor
+            if srv.drag.active && srv.drag.icon_surface_id != 0u32 {
+                let dx = 0i32
+                let dy = 0i32
+                if srv.surface_blit_info_by_obj(srv.drag.source_client_id, srv.drag.icon_surface_id) is .Some(ibi) {
+                    dx = ibi.attach_dx
+                    dy = ibi.attach_dy
+                }
+                c.blit_surface_tree(
+                    srv, srv.drag.source_client_id, srv.drag.icon_surface_id,
+                    c.input.cursor_x + dx, c.input.cursor_y + dy, 0i32, 0i32,
+                    0i32, 0i32, 0i32, 0i32, false, 255u8, false, 0u32,
+                )
             }
 
             // 5. Software Cursor Sprite (for nested Wayland & bare-metal DRM/KMS)
@@ -2186,7 +2718,25 @@ pub fn Compositor.run_dispatcher(
         }
         return "ok"
     }
-    if disp == "focusmonitor" || disp == "bringactivetotop" {
+    if disp == "focusmonitor" {
+        let idx = std.num.parse_u64(arg.trim()) ?? 9999u64
+        if idx < c.monitors.len() && idx != c.focused_monitor {
+            c.monitors[c.focused_monitor].focused = false
+            c.focused_monitor = idx
+            c.monitors[idx].focused = true
+            let new_scale = c.monitors[idx].scale_120
+            for wi in 0..c.windows.len() {
+                if c.windows[wi].workspace == c.ws_idx().to_u32() {
+                    c.windows[wi].monitor_id = c.monitors[idx].id
+                    srv.notify_win_output_scale(c.windows[wi].win_id, new_scale)
+                }
+            }
+        }
+        c.bg_dirty = true
+        c.damage_dirty = true
+        return "ok"
+    }
+    if disp == "bringactivetotop" {
         c.bg_dirty = true
         c.damage_dirty = true
         return "ok"
@@ -2863,4 +3413,30 @@ test "Compositor handles layer exclusive zones, Master+Dwindle layouts, and name
     )
     let wa_om = comp.work_area()
     assert wa_om.x == 0i32 && wa_om.y == 0i32 && wa_om.w == 1920i32 && wa_om.h == 1200i32
+
+    // Milestone 12: Popup positioning inside Display Safe Area + nested submenu parent origin resolution
+    comp.safe_areas.set_insets("eDP-1", osmund_wm_core.safe_area.EdgeInsets { top: 20i32, bottom: 80i32, left: 0i32, right: 100i32 })
+    let safe_wa = comp.work_area()
+    assert safe_wa.y == 20i32 && safe_wa.w == 1820i32 && safe_wa.h == 1100i32 // bottom = 1120
+    let pop_pos = osmund_wm_core.surface_tree.XdgPositionerState {
+        width: 240i32, height: 180i32
+        anchor_x: 1650i32, anchor_y: 1000i32, anchor_w: 60i32, anchor_h: 24i32
+        anchor: osmund_wm_core.surface_tree.ANCHOR_BOTTOM_RIGHT
+        gravity: osmund_wm_core.surface_tree.GRAVITY_BOTTOM_RIGHT
+        constraint_adjustment: osmund_wm_core.surface_tree.CONSTR_FLIP_X | osmund_wm_core.surface_tree.CONSTR_FLIP_Y
+        offset_x: 0i32, offset_y: 0i32, reactive: true
+        parent_width: 1820i32, parent_height: 1100i32, parent_configure: 1u32
+    }
+    let solved = osmund_wm_core.surface_tree.solve_popup_rect(pop_pos, 0i32, 0i32, safe_wa)
+    // Flips inside Display Safe Area (never enters cracked 100px right or 80px bottom!)
+    assert solved.x + solved.w <= safe_wa.x + safe_wa.w
+    assert solved.y + solved.h <= safe_wa.y + safe_wa.h
+    comp.popups.push(PopupMeta {
+        client_id: 1u32, xdg_popup_id: 33u32, xdg_surface_id: 32u32, surface_id: 21u32
+        parent_surface_id: 20u32, parent_win_id: 1u32, positioner: pop_pos
+        rel_rect: solved, screen_rect: solved, grabbed: true, mapped: true
+    })
+    assert comp.top_grabbed_popup_idx() == .Some(0u64)
+    let (nested_px, nested_py) = comp.resolve_popup_parent_origin(1u32, 21u32, 0u32)
+    assert nested_px == solved.x && nested_py == solved.y
 }

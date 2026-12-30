@@ -33,7 +33,61 @@
 #endif
 
 static volatile LONG g_win_quit = 0;
+static volatile LONG g_win_event_dirty = 0;
+static HWINEVENTHOOK g_hook_fg = NULL;
+static HWINEVENTHOOK g_hook_obj = NULL;
 static int g_wsa_ready = 0;
+
+static void CALLBACK on_win_event(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
+                                  LONG id_obj, LONG id_child, DWORD thread_id, DWORD time_ms) {
+    (void)hook; (void)hwnd; (void)id_child; (void)thread_id; (void)time_ms;
+    if (id_obj != OBJID_WINDOW) return;
+    if (event == EVENT_SYSTEM_FOREGROUND) {
+        InterlockedOr(&g_win_event_dirty, 1L);
+    } else if (event == EVENT_OBJECT_CREATE || event == EVENT_OBJECT_DESTROY ||
+               event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_HIDE) {
+        InterlockedOr(&g_win_event_dirty, 2L);
+    } else if (event == EVENT_OBJECT_LOCATIONCHANGE) {
+        InterlockedOr(&g_win_event_dirty, 4L);
+    } else if (event == EVENT_OBJECT_NAMECHANGE) {
+        InterlockedOr(&g_win_event_dirty, 8L);
+    }
+}
+
+uint32_t osw_win_install_event_hooks(void) {
+    if (!g_hook_fg) {
+        g_hook_fg = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+                                    NULL, on_win_event, 0, 0,
+                                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    }
+    if (!g_hook_obj) {
+        g_hook_obj = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_NAMECHANGE,
+                                     NULL, on_win_event, 0, 0,
+                                     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    }
+    return (g_hook_fg != NULL || g_hook_obj != NULL) ? 1u : 0u;
+}
+
+void osw_win_uninstall_event_hooks(void) {
+    if (g_hook_fg) { UnhookWinEvent(g_hook_fg); g_hook_fg = NULL; }
+    if (g_hook_obj) { UnhookWinEvent(g_hook_obj); g_hook_obj = NULL; }
+}
+
+uint32_t osw_win_take_event_dirty(void) {
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return (uint32_t)InterlockedExchange(&g_win_event_dirty, 0L);
+}
+
+uint32_t osw_win_get_dpi_for_window(uint64_t hwnd_raw) {
+    HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
+    if (!hwnd) return 96u;
+    UINT dpi = GetDpiForWindow(hwnd);
+    return dpi > 0u ? (uint32_t)dpi : 96u;
+}
 
 static BOOL WINAPI on_console_ctrl(DWORD ctrl_type) {
     (void)ctrl_type;

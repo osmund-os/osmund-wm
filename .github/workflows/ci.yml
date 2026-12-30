@@ -67,6 +67,7 @@ jobs:
           ./build/osmund-wm --bench-blur 50
           ./build/osmund-wm --bench-mcp 2000
           python3 bench/run_benchmark.py
+          python3 bench/soak_1000.py
           python3 bench/run_windows_benchmark.py
           python3 -c '
           import json

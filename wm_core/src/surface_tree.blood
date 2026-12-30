@@ -1,0 +1,640 @@
+/// Pure Zero-Unsafe Wayland Surface Tree, Popup Constraint Solver & Drag-and-Drop State Machine
+///
+/// 100% Pure Safe Bloodlang — ZERO `std.Unsafe`:
+///  - `@budget(max_heap_allocs: 0)` `xdg_positioner` constraint solver (`flip_x/y`, `slide_x/y`,
+///    `resize_x/y`) constrained against the monitor's Display Safe Area work area
+///  - Exact `wl_subsurface` sibling z-order stack (`place_above` / `place_below` relative to
+///    parent or any sibling) + effective sync/desync semantics
+///  - Full `wl_data_device` Drag-and-Drop state machine (`DragSession` + `choose_dnd_action`)
+namespace osmund_wm_core.surface_tree
+
+// `xdg_positioner.anchor` & `xdg_positioner.gravity` exact Wayland protocol values
+pub const ANCHOR_NONE: u32 = 0u32
+pub const ANCHOR_TOP: u32 = 1u32
+pub const ANCHOR_BOTTOM: u32 = 2u32
+pub const ANCHOR_LEFT: u32 = 3u32
+pub const ANCHOR_RIGHT: u32 = 4u32
+pub const ANCHOR_TOP_LEFT: u32 = 5u32
+pub const ANCHOR_BOTTOM_LEFT: u32 = 6u32
+pub const ANCHOR_TOP_RIGHT: u32 = 7u32
+pub const ANCHOR_BOTTOM_RIGHT: u32 = 8u32
+
+pub const GRAVITY_NONE: u32 = 0u32
+pub const GRAVITY_TOP: u32 = 1u32
+pub const GRAVITY_BOTTOM: u32 = 2u32
+pub const GRAVITY_LEFT: u32 = 3u32
+pub const GRAVITY_RIGHT: u32 = 4u32
+pub const GRAVITY_TOP_LEFT: u32 = 5u32
+pub const GRAVITY_BOTTOM_LEFT: u32 = 6u32
+pub const GRAVITY_TOP_RIGHT: u32 = 7u32
+pub const GRAVITY_BOTTOM_RIGHT: u32 = 8u32
+
+// `xdg_positioner.constraint_adjustment` bitmask
+pub const CONSTR_NONE: u32 = 0u32
+pub const CONSTR_SLIDE_X: u32 = 1u32
+pub const CONSTR_SLIDE_Y: u32 = 2u32
+pub const CONSTR_FLIP_X: u32 = 4u32
+pub const CONSTR_FLIP_Y: u32 = 8u32
+pub const CONSTR_RESIZE_X: u32 = 16u32
+pub const CONSTR_RESIZE_Y: u32 = 32u32
+
+// `wl_data_device_manager.dnd_action` bitmask
+pub const DND_ACTION_NONE: u32 = 0u32
+pub const DND_ACTION_COPY: u32 = 1u32
+pub const DND_ACTION_MOVE: u32 = 2u32
+pub const DND_ACTION_ASK: u32 = 4u32
+
+/// Complete `xdg_positioner` v6/v7 state captured per client positioner object.
+@derive(Copy, Eq, Show)
+pub struct XdgPositionerState {
+    pub width: i32
+    pub height: i32
+    pub anchor_x: i32
+    pub anchor_y: i32
+    pub anchor_w: i32
+    pub anchor_h: i32
+    pub anchor: u32
+    pub gravity: u32
+    pub constraint_adjustment: u32
+    pub offset_x: i32
+    pub offset_y: i32
+    pub reactive: bool
+    pub parent_width: i32
+    pub parent_height: i32
+    pub parent_configure: u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn XdgPositionerState.default() -> XdgPositionerState {
+    XdgPositionerState {
+        width: 240i32
+        height: 180i32
+        anchor_x: 0i32
+        anchor_y: 0i32
+        anchor_w: 0i32
+        anchor_h: 0i32
+        anchor: ANCHOR_NONE
+        gravity: GRAVITY_NONE
+        constraint_adjustment: CONSTR_NONE
+        offset_x: 0i32
+        offset_y: 0i32
+        reactive: false
+        parent_width: 0i32
+        parent_height: 0i32
+        parent_configure: 0u32
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn flip_edge_x(edge: u32) -> u32 {
+    if edge == 3u32 { return 4u32 }
+    if edge == 4u32 { return 3u32 }
+    if edge == 5u32 { return 7u32 }
+    if edge == 7u32 { return 5u32 }
+    if edge == 6u32 { return 8u32 }
+    if edge == 8u32 { return 6u32 }
+    edge
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn flip_edge_y(edge: u32) -> u32 {
+    if edge == 1u32 { return 2u32 }
+    if edge == 2u32 { return 1u32 }
+    if edge == 5u32 { return 6u32 }
+    if edge == 6u32 { return 5u32 }
+    if edge == 7u32 { return 8u32 }
+    if edge == 8u32 { return 7u32 }
+    edge
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn has_left(edge: u32) -> bool {
+    edge == 3u32 || edge == 5u32 || edge == 6u32
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn has_right(edge: u32) -> bool {
+    edge == 4u32 || edge == 7u32 || edge == 8u32
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn has_top(edge: u32) -> bool {
+    edge == 1u32 || edge == 5u32 || edge == 7u32
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn has_bottom(edge: u32) -> bool {
+    edge == 2u32 || edge == 6u32 || edge == 8u32
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn unconstrained_x(pos: XdgPositionerState, w: i32, anchor: u32, gravity: u32) -> i32 {
+    let ax = if has_left(anchor) {
+        pos.anchor_x
+    } else if has_right(anchor) {
+        pos.anchor_x + pos.anchor_w
+    } else {
+        pos.anchor_x + pos.anchor_w / 2i32
+    }
+    let gx = if has_left(gravity) {
+        ax - w
+    } else if has_right(gravity) {
+        ax
+    } else {
+        ax - w / 2i32
+    }
+    gx + pos.offset_x
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn unconstrained_y(pos: XdgPositionerState, h: i32, anchor: u32, gravity: u32) -> i32 {
+    let ay = if has_top(anchor) {
+        pos.anchor_y
+    } else if has_bottom(anchor) {
+        pos.anchor_y + pos.anchor_h
+    } else {
+        pos.anchor_y + pos.anchor_h / 2i32
+    }
+    let gy = if has_top(gravity) {
+        ay - h
+    } else if has_bottom(gravity) {
+        ay
+    } else {
+        ay - h / 2i32
+    }
+    gy + pos.offset_y
+}
+
+/// Zero-allocation `xdg_positioner` constraint solver against a monitor's Display Safe Area `work_area`.
+///
+/// Computes the final popup `Rect` **relative to the parent surface's origin `(parent_x, parent_y)`**,
+/// applying adjustments in exact `xdg-shell` precedence: 1) Flip, 2) Slide, 3) Resize.
+@budget(max_heap_allocs: 0)
+pub fn solve_popup_rect(
+    pos: XdgPositionerState,
+    parent_x: i32,
+    parent_y: i32,
+    work_area: osmund_wm_core.layout.Rect,
+) -> osmund_wm_core.layout.Rect {
+    let w = std.num.max(pos.width, 1i32)
+    let h = std.num.max(pos.height, 1i32)
+    let bx0 = work_area.x - parent_x
+    let by0 = work_area.y - parent_y
+    let bx1 = work_area.x + std.num.max(work_area.w, 1i32) - parent_x
+    let by1 = work_area.y + std.num.max(work_area.h, 1i32) - parent_y
+
+    let adj = pos.constraint_adjustment
+    let grav = pos.gravity
+    let x = unconstrained_x(pos, w, pos.anchor, grav)
+    let y = unconstrained_y(pos, h, pos.anchor, grav)
+
+    // 1. Flip X / Flip Y (kept only if the flipped position is completely unconstrained on that axis)
+    if (adj & CONSTR_FLIP_X) != 0u32 && (x < bx0 || x + w > bx1) {
+        let fa = flip_edge_x(pos.anchor)
+        let fg = flip_edge_x(grav)
+        let fx = unconstrained_x(pos, w, fa, fg)
+        if fx >= bx0 && fx + w <= bx1 {
+            x = fx
+            grav = fg
+        }
+    }
+    if (adj & CONSTR_FLIP_Y) != 0u32 && (y < by0 || y + h > by1) {
+        let fa = flip_edge_y(pos.anchor)
+        let fg = flip_edge_y(grav)
+        let fy = unconstrained_y(pos, h, fa, fg)
+        if fy >= by0 && fy + h <= by1 {
+            y = fy
+            grav = fg
+        }
+    }
+
+    // 2. Slide X / Slide Y (towards gravity direction first, then opposite direction)
+    if (adj & CONSTR_SLIDE_X) != 0u32 && (x < bx0 || x + w > bx1) {
+        if has_left(grav) {
+            if x + w > bx1 && x > bx0 { x = std.num.max(bx0, bx1 - w) }
+            if x < bx0 && x + w < bx1 { x = std.num.min(bx0, bx1 - w) }
+        } else {
+            if x < bx0 && x + w < bx1 { x = std.num.min(bx0, bx1 - w) }
+            if x + w > bx1 && x > bx0 { x = std.num.max(bx0, bx1 - w) }
+        }
+    }
+    if (adj & CONSTR_SLIDE_Y) != 0u32 && (y < by0 || y + h > by1) {
+        if has_top(grav) {
+            if y + h > by1 && y > by0 { y = std.num.max(by0, by1 - h) }
+            if y < by0 && y + h < by1 { y = std.num.min(by0, by1 - h) }
+        } else {
+            if y < by0 && y + h < by1 { y = std.num.min(by0, by1 - h) }
+            if y + h > by1 && y > by0 { y = std.num.max(by0, by1 - h) }
+        }
+    }
+
+    // 3. Resize X / Resize Y (clamp geometry strictly inside work area)
+    if (adj & CONSTR_RESIZE_X) != 0u32 && (x < bx0 || x + w > bx1) {
+        let nx0 = std.num.max(x, bx0)
+        let nx1 = std.num.min(x + w, bx1)
+        if nx1 > nx0 {
+            x = nx0
+            w = nx1 - nx0
+        } else {
+            let bw = std.num.max(bx1 - bx0, 1i32)
+            x = std.num.clamp(x, bx0, bx0 + bw - 1i32)
+            w = std.num.max(std.num.min(w, bx1 - x), 1i32)
+        }
+    }
+    if (adj & CONSTR_RESIZE_Y) != 0u32 && (y < by0 || y + h > by1) {
+        let ny0 = std.num.max(y, by0)
+        let ny1 = std.num.min(y + h, by1)
+        if ny1 > ny0 {
+            y = ny0
+            h = ny1 - ny0
+        } else {
+            let bh = std.num.max(by1 - by0, 1i32)
+            y = std.num.clamp(y, by0, by0 + bh - 1i32)
+            h = std.num.max(std.num.min(h, by1 - y), 1i32)
+        }
+    }
+
+    osmund_wm_core.layout.Rect { x: x, y: y, w: w, h: h }
+}
+
+// =========================================================================
+// Exact `wl_subsurface` Z-Order Stack Helpers
+// =========================================================================
+
+priv fn stack_find(stack: [u32], id: u32) -> Option<u64> {
+    for i in 0..stack.len() {
+        if stack[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Ensures `parent_id` is in `stack` and places `child_id` at the top (above parent & all siblings).
+pub fn stack_add_top(mut stack: Vec<u32>, parent_id: u32, child_id: u32) {
+    if stack_find(stack, parent_id) is .None {
+        stack.push(parent_id)
+    }
+    stack_remove(mut stack, child_id)
+    stack.push(child_id)
+}
+
+/// Removes `surface_id` from a parent's z-order stack if present.
+pub fn stack_remove(mut stack: Vec<u32>, surface_id: u32) {
+    if stack_find(stack, surface_id) is .Some(idx) {
+        let _ = try { let _ = stack.remove(idx)?; true } catch { _ => false }
+    }
+}
+
+/// Inserts `val` at `pos` inside `stack` by pushing and shifting right.
+priv fn stack_insert_at(mut stack: Vec<u32>, pos: u64, val: u32) {
+    let idx = std.num.min(pos, stack.len())
+    stack.push(val)
+    let cur = stack.len() - 1u64
+    while cur > idx {
+        stack[cur] = stack[cur - 1u64]
+        cur -= 1u64
+    }
+    stack[idx] = val
+}
+
+/// Moves `child_id` immediately above `sibling_id` (which may be the parent surface or any sibling).
+pub fn stack_place_above(mut stack: Vec<u32>, child_id: u32, sibling_id: u32) -> bool {
+    if child_id == sibling_id { return false }
+    if stack_find(stack, sibling_id) is .None { return false }
+    stack_remove(mut stack, child_id)
+    let .Some(si) = stack_find(stack, sibling_id) else { return false }
+    stack_insert_at(mut stack, si + 1u64, child_id)
+    true
+}
+
+/// Moves `child_id` immediately below `sibling_id` (which may be the parent surface or any sibling).
+pub fn stack_place_below(mut stack: Vec<u32>, child_id: u32, sibling_id: u32) -> bool {
+    if child_id == sibling_id { return false }
+    if stack_find(stack, sibling_id) is .None { return false }
+    stack_remove(mut stack, child_id)
+    let .Some(si) = stack_find(stack, sibling_id) else { return false }
+    stack_insert_at(mut stack, si, child_id)
+    true
+}
+
+/// Returns signed z-order of `surface_id` relative to `parent_id` (`<0` below, `0` parent, `>0` above).
+@budget(max_heap_allocs: 0)
+pub fn stack_z_order(stack: [u32], parent_id: u32, surface_id: u32) -> i32 {
+    let pi: i32 = -1i32
+    let si: i32 = -1i32
+    for i in 0..stack.len() {
+        if stack[i] == parent_id { pi = i.to_i32() }
+        if stack[i] == surface_id { si = i.to_i32() }
+    }
+    if pi < 0i32 || si < 0i32 { return 0i32 }
+    si - pi
+}
+
+// =========================================================================
+// Full `wl_data_device` Drag-and-Drop Session State Machine
+// =========================================================================
+
+/// Selects the effective Wayland DnD action from source mask, target mask, and target preference.
+@budget(max_heap_allocs: 0)
+pub fn choose_dnd_action(src_actions: u32, dst_actions: u32, preferred: u32) -> u32 {
+    let avail = src_actions & dst_actions
+    if avail == 0u32 { return DND_ACTION_NONE }
+    if preferred != 0u32 && (avail & preferred) != 0u32 { return preferred }
+    if (avail & DND_ACTION_COPY) != 0u32 { return DND_ACTION_COPY }
+    if (avail & DND_ACTION_MOVE) != 0u32 { return DND_ACTION_MOVE }
+    if (avail & DND_ACTION_ASK) != 0u32 { return DND_ACTION_ASK }
+    DND_ACTION_NONE
+}
+
+/// Active or post-drop Wayland `wl_data_device` Drag-and-Drop session state.
+pub struct DragSession {
+    pub active: bool
+    pub source_client_id: u32
+    pub source_obj_id: u32
+    pub origin_surface_id: u32
+    pub icon_surface_id: u32
+    pub target_client_id: u32
+    pub target_surface_id: u32
+    pub target_offer_id: u32
+    pub dnd_actions: u32
+    pub target_actions: u32
+    pub preferred_action: u32
+    pub chosen_action: u32
+    pub accepted: bool
+    pub drop_performed: bool
+    pub serial: u32
+    pub mimes: Vec<str>
+}
+
+pub fn DragSession.inactive() -> DragSession {
+    DragSession {
+        active: false
+        source_client_id: 0u32
+        source_obj_id: 0u32
+        origin_surface_id: 0u32
+        icon_surface_id: 0u32
+        target_client_id: 0u32
+        target_surface_id: 0u32
+        target_offer_id: 0u32
+        dnd_actions: DND_ACTION_NONE
+        target_actions: DND_ACTION_NONE
+        preferred_action: DND_ACTION_NONE
+        chosen_action: DND_ACTION_NONE
+        accepted: false
+        drop_performed: false
+        serial: 0u32
+        mimes: Vec.new()
+    }
+}
+
+pub fn DragSession.reset(mut d: DragSession) {
+    d.active = false
+    d.source_client_id = 0u32
+    d.source_obj_id = 0u32
+    d.origin_surface_id = 0u32
+    d.icon_surface_id = 0u32
+    d.target_client_id = 0u32
+    d.target_surface_id = 0u32
+    d.target_offer_id = 0u32
+    d.dnd_actions = DND_ACTION_NONE
+    d.target_actions = DND_ACTION_NONE
+    d.preferred_action = DND_ACTION_NONE
+    d.chosen_action = DND_ACTION_NONE
+    d.accepted = false
+    d.drop_performed = false
+    d.serial = 0u32
+    d.mimes.clear()
+}
+
+pub fn DragSession.start(
+    mut d: DragSession,
+    source_client_id: u32,
+    source_obj_id: u32,
+    origin_surface_id: u32,
+    icon_surface_id: u32,
+    dnd_actions: u32,
+    serial: u32,
+    mimes: [str],
+) {
+    d.reset()
+    d.active = true
+    d.source_client_id = source_client_id
+    d.source_obj_id = source_obj_id
+    d.origin_surface_id = origin_surface_id
+    d.icon_surface_id = icon_surface_id
+    d.dnd_actions = dnd_actions
+    d.serial = serial
+    for i in 0..mimes.len() {
+        d.mimes.push(mimes[i].clone())
+    }
+}
+
+pub fn DragSession.enter_target(
+    mut d: DragSession,
+    target_client_id: u32,
+    target_surface_id: u32,
+    offer_id: u32,
+) {
+    d.target_client_id = target_client_id
+    d.target_surface_id = target_surface_id
+    d.target_offer_id = offer_id
+    d.accepted = false
+    d.target_actions = DND_ACTION_NONE
+    d.preferred_action = DND_ACTION_NONE
+    d.chosen_action = DND_ACTION_NONE
+}
+
+pub fn DragSession.leave_target(mut d: DragSession) {
+    d.target_client_id = 0u32
+    d.target_surface_id = 0u32
+    d.target_offer_id = 0u32
+    d.accepted = false
+    d.target_actions = DND_ACTION_NONE
+    d.preferred_action = DND_ACTION_NONE
+    d.chosen_action = DND_ACTION_NONE
+}
+
+pub fn DragSession.set_accepted(mut d: DragSession, mime: str) -> bool {
+    d.accepted = !mime.is_empty()
+    d.accepted
+}
+
+pub fn DragSession.negotiate_actions(mut d: DragSession, dst_actions: u32, preferred: u32) -> u32 {
+    d.target_actions = dst_actions
+    d.preferred_action = preferred
+    let next = choose_dnd_action(d.dnd_actions, dst_actions, preferred)
+    d.chosen_action = next
+    next
+}
+
+@budget(max_heap_allocs: 0)
+pub fn DragSession.can_drop(d: DragSession) -> bool {
+    if !d.active || d.target_client_id == 0u32 || d.target_surface_id == 0u32 { return false }
+    if d.source_obj_id == 0u32 { return true }
+    d.accepted && (d.chosen_action != DND_ACTION_NONE || d.dnd_actions == DND_ACTION_NONE)
+}
+
+/// Completes button release during drag: returns `true` for drop (entering `drop_performed` until
+/// `finish()`), or `false` if unaccepted/cancelled (resetting session immediately).
+pub fn DragSession.perform_drop(mut d: DragSession) -> bool {
+    if d.can_drop() {
+        d.active = false
+        d.drop_performed = true
+        return true
+    }
+    d.reset()
+    false
+}
+
+pub fn DragSession.finish(mut d: DragSession) {
+    d.reset()
+}
+
+// =========================================================================
+// Colocated Unit Tests
+// =========================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn solve_popup_zero_alloc_probe(pos: XdgPositionerState, wa: osmund_wm_core.layout.Rect) -> osmund_wm_core.layout.Rect {
+    let r0 = solve_popup_rect(pos, 1700i32, 900i32, wa)
+    let _ = choose_dnd_action(DND_ACTION_COPY | DND_ACTION_MOVE, DND_ACTION_MOVE, DND_ACTION_MOVE)
+    r0
+}
+
+test "xdg_positioner zero-alloc flip, slide, and resize inside Display Safe Area" {
+    // Monitor safe work area excludes cracked 40px left, 32px top, 80px right, 60px bottom
+    let wa = osmund_wm_core.layout.Rect { x: 40i32, y: 32i32, w: 1800i32, h: 988i32 } // right=1840, bottom=1020
+
+    // 1. Unconstrained submenu anchored bottom-right of button (100, 100, 80x24) on parent at (200, 200)
+    let p_ok = XdgPositionerState {
+        width: 200i32, height: 150i32
+        anchor_x: 100i32, anchor_y: 100i32, anchor_w: 80i32, anchor_h: 24i32
+        anchor: ANCHOR_BOTTOM_LEFT, gravity: GRAVITY_BOTTOM_RIGHT
+        constraint_adjustment: CONSTR_FLIP_X | CONSTR_FLIP_Y | CONSTR_SLIDE_X | CONSTR_SLIDE_Y
+        offset_x: 0i32, offset_y: 0i32
+        reactive: true, parent_width: 800i32, parent_height: 600i32, parent_configure: 1u32
+    }
+    let r_ok = solve_popup_rect(p_ok, 200i32, 200i32, wa)
+    assert r_ok.x == 100i32 && r_ok.y == 124i32 && r_ok.w == 200i32 && r_ok.h == 150i32
+
+    // 2. Bottom & right edge overflow triggers flip_x + flip_y cleanly inside safe area!
+    // Parent at (1600, 800); anchor at (100, 100, 40x24) => bottom-right = (1740, 924).
+    // Popup 200x160 extending bottom-right would reach (1940, 1084) > (1840, 1020) -> flips to top-left!
+    let p_flip = XdgPositionerState {
+        width: 200i32, height: 160i32
+        anchor_x: 100i32, anchor_y: 100i32, anchor_w: 40i32, anchor_h: 24i32
+        anchor: ANCHOR_BOTTOM_RIGHT, gravity: GRAVITY_BOTTOM_RIGHT
+        constraint_adjustment: CONSTR_FLIP_X | CONSTR_FLIP_Y
+        offset_x: 0i32, offset_y: 0i32
+        reactive: false, parent_width: 300i32, parent_height: 200i32, parent_configure: 2u32
+    }
+    let r_flip = solve_popup_rect(p_flip, 1600i32, 800i32, wa)
+    // Flipped X: anchor_left (100) - 200 = -100 (screen x=1500..1700, inside [40..1840])
+    // Flipped Y: anchor_top (100) - 160 = -60 (screen y=740..900, inside [32..1020])
+    assert r_flip.x == -100i32 && r_flip.y == -60i32 && r_flip.w == 200i32 && r_flip.h == 160i32
+
+    // 3. Slide X & Slide Y clamp menu inside safe area when flip is disabled or also constrained
+    let p_slide = XdgPositionerState {
+        width: 300i32, height: 200i32
+        anchor_x: 0i32, anchor_y: 0i32, anchor_w: 10i32, anchor_h: 10i32
+        anchor: ANCHOR_TOP_LEFT, gravity: GRAVITY_TOP_LEFT
+        constraint_adjustment: CONSTR_SLIDE_X | CONSTR_SLIDE_Y
+        offset_x: 0i32, offset_y: 0i32
+        reactive: false, parent_width: 200i32, parent_height: 200i32, parent_configure: 3u32
+    }
+    // Parent at (50, 40): unconstrained screen pos is (-250, -160) -> slides right/down to safe (40, 32) => rel (-10, -8)!
+    let r_slide = solve_popup_rect(p_slide, 50i32, 40i32, wa)
+    assert r_slide.x == -10i32 && r_slide.y == -8i32 && r_slide.w == 300i32 && r_slide.h == 200i32
+
+    // 4. Resize X & Resize Y shrink oversized menu to fit strictly inside Display Safe Area
+    let p_resize = XdgPositionerState {
+        width: 2400i32, height: 1500i32
+        anchor_x: 0i32, anchor_y: 0i32, anchor_w: 0i32, anchor_h: 0i32
+        anchor: ANCHOR_TOP_LEFT, gravity: GRAVITY_BOTTOM_RIGHT
+        constraint_adjustment: CONSTR_SLIDE_X | CONSTR_SLIDE_Y | CONSTR_RESIZE_X | CONSTR_RESIZE_Y
+        offset_x: 0i32, offset_y: 0i32
+        reactive: false, parent_width: 400i32, parent_height: 400i32, parent_configure: 4u32
+    }
+    let r_resize = solve_popup_rect(p_resize, 100i32, 100i32, wa)
+    assert 100i32 + r_resize.x >= wa.x && 100i32 + r_resize.x + r_resize.w <= wa.x + wa.w
+    assert 100i32 + r_resize.y >= wa.y && 100i32 + r_resize.y + r_resize.h <= wa.y + wa.h
+    assert r_resize.w == wa.w && r_resize.h == wa.h
+
+    // 5. Statically verified `@budget(max_heap_allocs: 0)` probe
+    let r_probe = solve_popup_zero_alloc_probe(p_flip, wa)
+    assert r_probe.w > 0i32 && r_probe.h > 0i32
+}
+
+test "wl_subsurface z-order stack place_above and place_below relative to parent and siblings" {
+    let stack: Vec<u32> = Vec.new()
+    let parent = 10u32
+    let sub_a = 11u32
+    let sub_b = 12u32
+    let sub_c = 13u32
+
+    // Initial order: [parent, A, B, C]
+    stack_add_top(mut stack, parent, sub_a)
+    stack_add_top(mut stack, parent, sub_b)
+    stack_add_top(mut stack, parent, sub_c)
+    assert stack.len() == 4u64
+    assert stack[0u64] == parent && stack[1u64] == sub_a && stack[2u64] == sub_b && stack[3u64] == sub_c
+    assert stack_z_order(stack, parent, sub_a) == 1i32
+    assert stack_z_order(stack, parent, sub_c) == 3i32
+
+    // Place B below parent -> [B, parent, A, C]
+    assert stack_place_below(mut stack, sub_b, parent)
+    assert stack[0u64] == sub_b && stack[1u64] == parent && stack[2u64] == sub_a && stack[3u64] == sub_c
+    assert stack_z_order(stack, parent, sub_b) == -1i32
+
+    // Place C below B -> [C, B, parent, A]
+    assert stack_place_below(mut stack, sub_c, sub_b)
+    assert stack[0u64] == sub_c && stack[1u64] == sub_b && stack[2u64] == parent && stack[3u64] == sub_a
+    assert stack_z_order(stack, parent, sub_c) == -2i32
+
+    // Place B above A -> [C, parent, A, B]
+    assert stack_place_above(mut stack, sub_b, sub_a)
+    assert stack[0u64] == sub_c && stack[1u64] == parent && stack[2u64] == sub_a && stack[3u64] == sub_b
+    assert stack_z_order(stack, parent, sub_b) == 2i32
+
+    // Reject self-reference and unknown sibling
+    assert !stack_place_above(mut stack, sub_a, sub_a)
+    assert !stack_place_below(mut stack, sub_a, 999u32)
+
+    // Remove subsurface cleans stack cleanly
+    stack_remove(mut stack, sub_c)
+    assert stack.len() == 3u64 && stack[0u64] == parent
+}
+
+test "wl_data_device DragSession state machine: accept/drop/finish and unaccepted cancel" {
+    let dnd = DragSession.inactive()
+    assert !dnd.active
+
+    // Start drag with text/plain + text/uri-list, copy | move actions
+    let mimes: [str; 2] = ["text/plain", "text/uri-list"]
+    dnd.start(1u32, 42u32, 10u32, 11u32, DND_ACTION_COPY | DND_ACTION_MOVE, 100u32, mimes)
+    assert dnd.active && dnd.source_client_id == 1u32 && dnd.icon_surface_id == 11u32 && dnd.mimes.len() == 2u64
+
+    // Enter target client 2 surface 20 with server offer 0xFF000001
+    dnd.enter_target(2u32, 20u32, 0xFF00_0001u32)
+    assert !dnd.can_drop() // Not yet accepted
+
+    // Target accepts MIME and prefers MOVE
+    assert dnd.set_accepted("text/plain")
+    let chosen = dnd.negotiate_actions(DND_ACTION_COPY | DND_ACTION_MOVE, DND_ACTION_MOVE)
+    assert chosen == DND_ACTION_MOVE
+    assert dnd.can_drop()
+
+    // Drop succeeds and keeps source alive in drop_performed until finish()
+    assert dnd.perform_drop()
+    assert !dnd.active && dnd.drop_performed && dnd.source_client_id == 1u32
+    dnd.finish()
+    assert !dnd.drop_performed && dnd.source_client_id == 0u32
+
+    // Cancel path: unaccepted drag or incompatible actions cancels cleanly on drop
+    dnd.start(1u32, 43u32, 10u32, 0u32, DND_ACTION_COPY, 101u32, mimes)
+    dnd.enter_target(2u32, 20u32, 0xFF00_0002u32)
+    assert !dnd.set_accepted("") // null/empty MIME -> rejected
+    let bad_act = dnd.negotiate_actions(DND_ACTION_MOVE, DND_ACTION_MOVE)
+    assert bad_act == DND_ACTION_NONE
+    assert !dnd.perform_drop()
+    assert !dnd.active && !dnd.drop_performed && dnd.source_client_id == 0u32
+}

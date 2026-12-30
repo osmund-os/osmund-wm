@@ -1,0 +1,290 @@
+/// Milestone 17 Core: Window Opacity & Dimming, Animated Rotating Gradient Borders,
+/// Custom Screen Shader Spec (`decoration:screen_shader`), & Zero-Dep 5x7 Bitmap Glyph
+/// Renderer for crisp `groupbar` window tab titles.
+///
+/// 100% Pure Safe Bloodlang — ZERO `std.Unsafe`, zero FreeType/Pango dependencies.
+namespace osmund_wm_core.effects
+
+/// Window opacity & dimming configuration (`decoration:*`).
+pub struct VisualEffectsConfig {
+    pub active_opacity_q8: u32      // 0..255 (255 = 1.0)
+    pub inactive_opacity_q8: u32    // 0..255 (e.g. 242 = 0.95)
+    pub fullscreen_opacity_q8: u32  // 0..255 (255 = 1.0)
+    pub dim_inactive: bool
+    pub dim_strength_q8: u32        // 0..255 (e.g. 51 = 0.20)
+    pub dim_special_q8: u32
+    pub dim_around_q8: u32
+    pub border_angle_deg: i32
+    pub border_angle_animated: bool
+    pub blur_vibrancy_q8: u32
+    pub blur_noise_q8: u32
+    pub blur_contrast_q8: u32
+    pub blur_brightness_q8: u32
+    pub blur_popups: bool
+    pub screen_shader_path: str
+}
+
+pub fn VisualEffectsConfig.default() -> VisualEffectsConfig {
+    VisualEffectsConfig {
+        active_opacity_q8: 255u32
+        inactive_opacity_q8: 255u32
+        fullscreen_opacity_q8: 255u32
+        dim_inactive: false
+        dim_strength_q8: 51u32
+        dim_special_q8: 51u32
+        dim_around_q8: 102u32
+        border_angle_deg: 45i32
+        border_angle_animated: false
+        blur_vibrancy_q8: 43u32
+        blur_noise_q8: 3u32
+        blur_contrast_q8: 227u32
+        blur_brightness_q8: 208u32
+        blur_popups: false
+        screen_shader_path: ""
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct WindowVisualState {
+    pub effective_opacity_q8: u32
+    pub dim_factor_q8: u32 // 0 = no dim, 255 = pure black
+}
+
+@derive(Copy, Eq, Show)
+pub struct WindowVisualQuery {
+    pub is_focused: bool
+    pub is_fullscreen: bool
+    pub rule_opacity_q8: u32 // 0 = unset, 1..255 = explicit override
+    pub active_opacity_q8: u32
+    pub inactive_opacity_q8: u32
+    pub fullscreen_opacity_q8: u32
+    pub dim_inactive: bool
+    pub dim_strength_q8: u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn resolve_window_visuals(q: WindowVisualQuery) -> WindowVisualState {
+    let base_op = if q.rule_opacity_q8 > 0u32 {
+        std.num.min(q.rule_opacity_q8, 255u32)
+    } else if q.is_fullscreen {
+        q.fullscreen_opacity_q8
+    } else if q.is_focused {
+        q.active_opacity_q8
+    } else {
+        q.inactive_opacity_q8
+    }
+    let dim = if q.dim_inactive && !q.is_focused && !q.is_fullscreen {
+        std.num.min(q.dim_strength_q8, 255u32)
+    } else {
+        0u32
+    }
+    WindowVisualState { effective_opacity_q8: base_op, dim_factor_q8: dim }
+}
+
+/// Linearly interpolates two packed `0xAARRGGBB` border colours at factor `t_q8` (`0..255`).
+@budget(max_heap_allocs: 0)
+pub fn lerp_argb(c0: u32, c1: u32, t_q8: u32) -> u32 {
+    let t = std.num.min(t_q8, 255u32)
+    let inv = 255u32 - t
+    let a = (((c0 >> 24u32) & 0xFFu32) * inv + ((c1 >> 24u32) & 0xFFu32) * t + 127u32) / 255u32
+    let r = (((c0 >> 16u32) & 0xFFu32) * inv + ((c1 >> 16u32) & 0xFFu32) * t + 127u32) / 255u32
+    let g = (((c0 >> 8u32) & 0xFFu32) * inv + ((c1 >> 8u32) & 0xFFu32) * t + 127u32) / 255u32
+    let b = ((c0 & 0xFFu32) * inv + (c1 & 0xFFu32) * t + 127u32) / 255u32
+    (a << 24u32) | (r << 16u32) | (g << 8u32) | b
+}
+
+/// Returns a 5x7 bitmap glyph row mask (bits 4..0 = columns 0..4) for uppercase/ASCII characters.
+/// Zero-alloc, zero external font libraries — powers crisp `groupbar` tab titles!
+@budget(max_heap_allocs: 0)
+pub fn glyph_5x7_row(ch: u8, row: u32) -> u8 {
+    if row >= 7u32 { return 0u8 }
+    let c = if ch >= 97u8 && ch <= 122u8 { ch - 32u8 } else { ch } // fold a-z -> A-Z
+    // Digits 0-9
+    if c == 48u8 {
+        if row == 0u32 || row == 6u32 { return 0x0Eu8 }
+        return 0x11u8
+    }
+    if c == 49u8 {
+        if row == 0u32 { return 0x04u8 }
+        if row == 1u32 { return 0x0Cu8 }
+        if row == 6u32 { return 0x0Eu8 }
+        return 0x04u8
+    }
+    if c == 50u8 {
+        if row == 0u32 { return 0x0Eu8 }
+        if row == 1u32 || row == 2u32 { return 0x01u8 }
+        if row == 3u32 { return 0x0Eu8 }
+        if row == 4u32 || row == 5u32 { return 0x10u8 }
+        return 0x1Fu8
+    }
+    if c == 51u8 {
+        if row == 0u32 || row == 3u32 || row == 6u32 { return 0x0Eu8 }
+        return 0x01u8
+    }
+    if c == 52u8 {
+        if row < 3u32 { return 0x11u8 }
+        if row == 3u32 { return 0x1Fu8 }
+        return 0x01u8
+    }
+    if c == 53u8 {
+        if row == 0u32 || row == 3u32 || row == 6u32 { return 0x1Fu8 }
+        if row < 3u32 { return 0x10u8 }
+        return 0x01u8
+    }
+    // Common letters A-Z (clean readable 5x7 silhouettes)
+    if c == 65u8 { // A
+        if row == 0u32 { return 0x0Eu8 }
+        if row == 3u32 { return 0x1Fu8 }
+        return 0x11u8
+    }
+    if c == 66u8 { // B
+        if row == 0u32 || row == 3u32 || row == 6u32 { return 0x1Eu8 }
+        return 0x11u8
+    }
+    if c == 67u8 { // C
+        if row == 0u32 || row == 6u32 { return 0x0Eu8 }
+        return 0x10u8
+    }
+    if c == 68u8 { // D
+        if row == 0u32 || row == 6u32 { return 0x1Cu8 }
+        return 0x12u8
+    }
+    if c == 69u8 { // E
+        if row == 0u32 || row == 3u32 || row == 6u32 { return 0x1Fu8 }
+        return 0x10u8
+    }
+    if c == 70u8 { // F
+        if row == 0u32 || row == 3u32 { return 0x1Fu8 }
+        return 0x10u8
+    }
+    if c == 72u8 { // H
+        if row == 3u32 { return 0x1Fu8 }
+        return 0x11u8
+    }
+    if c == 73u8 { // I
+        if row == 0u32 || row == 6u32 { return 0x0Eu8 }
+        return 0x04u8
+    }
+    if c == 76u8 { // L
+        if row == 6u32 { return 0x1Fu8 }
+        return 0x10u8
+    }
+    if c == 77u8 { // M
+        if row == 1u32 { return 0x1Bu8 }
+        if row == 2u32 { return 0x15u8 }
+        return 0x11u8
+    }
+    if c == 78u8 { // N
+        if row == 1u32 { return 0x19u8 }
+        if row == 2u32 { return 0x15u8 }
+        if row == 3u32 { return 0x13u8 }
+        return 0x11u8
+    }
+    if c == 79u8 { // O
+        if row == 0u32 || row == 6u32 { return 0x0Eu8 }
+        return 0x11u8
+    }
+    if c == 80u8 { // P
+        if row == 0u32 || row == 3u32 { return 0x1Eu8 }
+        if row < 3u32 { return 0x11u8 }
+        return 0x10u8
+    }
+    if c == 82u8 { // R
+        if row == 0u32 || row == 3u32 { return 0x1Eu8 }
+        return 0x11u8
+    }
+    if c == 83u8 { // S
+        if row == 0u32 || row == 3u32 || row == 6u32 { return 0x0Eu8 }
+        if row < 3u32 { return 0x10u8 }
+        return 0x01u8
+    }
+    if c == 84u8 { // T
+        if row == 0u32 { return 0x1Fu8 }
+        return 0x04u8
+    }
+    if c == 85u8 { // U
+        if row == 6u32 { return 0x0Eu8 }
+        return 0x11u8
+    }
+    if c == 87u8 { // W
+        if row == 4u32 { return 0x15u8 }
+        if row == 5u32 { return 0x1Bu8 }
+        return 0x11u8
+    }
+    if c == 45u8 { // '-'
+        if row == 3u32 { return 0x0Eu8 }
+        return 0u8
+    }
+    if c == 32u8 { return 0u8 }
+    // Fallback crisp dot/block for other printable ASCII
+    if c >= 33u8 && c <= 126u8 {
+        if row == 1u32 || row == 5u32 { return 0x0Eu8 }
+        if row >= 2u32 && row <= 4u32 { return 0x11u8 }
+    }
+    0u8
+}
+
+/// Renders an ASCII label (`groupbar` tab title) directly into an ARGB framebuffer (zero heap allocs!).
+@budget(max_heap_allocs: 0)
+pub fn draw_text_5x7(
+    mut fb: [u32],
+    fb_w: i32,
+    fb_h: i32,
+    x0: i32,
+    y0: i32,
+    max_w: i32,
+    text: str,
+    color: u32,
+) -> i32 {
+    let bytes: [u8] = text
+    let cx = x0
+    let limit_x = x0 + max_w
+    for i in 0..bytes.len() {
+        if cx + 5i32 > limit_x { break }
+        let ch = bytes[i]
+        for row in 0..7u32 {
+            let py = y0 + row.to_i32()
+            if py < 0i32 || py >= fb_h { continue }
+            let mask = glyph_5x7_row(ch, row)
+            if mask == 0u8 { continue }
+            let row_off = (py * fb_w).to_u64()
+            for col in 0..5u32 {
+                if ((mask >> (4u32 - col).to_u8()) & 1u8) != 0u8 {
+                    let px = cx + col.to_i32()
+                    if px >= 0i32 && px < fb_w {
+                        fb[row_off + px.to_u64()] = color
+                    }
+                }
+            }
+        }
+        cx += 6i32
+    }
+    cx - x0
+}
+
+test "Milestone 17 core: opacity/dimming solver, gradient border lerp & 5x7 groupbar glyph rendering" {
+    let v_unfoc = resolve_window_visuals(WindowVisualQuery {
+        is_focused: false, is_fullscreen: false, rule_opacity_q8: 0u32,
+        active_opacity_q8: 255u32, inactive_opacity_q8: 230u32, fullscreen_opacity_q8: 255u32,
+        dim_inactive: true, dim_strength_q8: 51u32,
+    })
+    assert v_unfoc.effective_opacity_q8 == 230u32 && v_unfoc.dim_factor_q8 == 51u32
+
+    let v_full = resolve_window_visuals(WindowVisualQuery {
+        is_focused: false, is_fullscreen: true, rule_opacity_q8: 0u32,
+        active_opacity_q8: 255u32, inactive_opacity_q8: 200u32, fullscreen_opacity_q8: 255u32,
+        dim_inactive: true, dim_strength_q8: 51u32,
+    })
+    assert v_full.effective_opacity_q8 == 255u32 && v_full.dim_factor_q8 == 0u32
+
+    let mid = lerp_argb(0xFF000000u32, 0xFFFFFFFFu32, 128u32)
+    assert ((mid >> 16u32) & 0xFFu32) >= 127u32 && ((mid >> 16u32) & 0xFFu32) <= 129u32
+
+    let fb: Vec<u32> = Vec.with_capacity(64u64 * 16u64)
+    for _ in 0..1024u64 { fb.push(0xFF000000u32) }
+    let drawn_w = draw_text_5x7(mut fb, 64i32, 16i32, 2i32, 4i32, 60i32, "OSMUND", 0xFFFFFFFFu32)
+    assert drawn_w == 36i32
+    let lit = 0u32
+    for i in 0..fb.len() { if fb[i] == 0xFFFFFFFFu32 { lit += 1u32 } }
+    assert lit > 40u32
+}

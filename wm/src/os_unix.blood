@@ -53,6 +53,11 @@ pub extern service PosixScm {
     fn evdev_open_all(mut fds_out: [i32]) -> u64 = "osw_sys_evdev_open_all"
     fn evdev_read(fd: i32, mut ev_type: u16, mut ev_code: u16, mut ev_val: i32) -> i32 = "osw_sys_evdev_read"
     fn exec_mcp() -> i32 = "osw_sys_exec_mcp"
+    fn drm_set_gamma(handle: i32, r: [u16], g: [u16], b: [u16]) -> u32 = "osw_sys_drm_set_gamma"
+    fn drm_move_cursor(handle: i32, x: i32, y: i32) -> u32 = "osw_sys_drm_move_cursor"
+    fn drm_scanout_dmabuf(handle: i32, dmabuf_fd: i32, w: u32, h: u32, stride: u32, fourcc: u32) -> u32 = "osw_sys_drm_scanout_dmabuf"
+    fn xwayland_spawn(wl_disp: [u8], display_num: i32) -> i32 = "osw_sys_xwayland_spawn"
+    fn vt_switch(handle: i32, vt_num: i32) -> u32 = "osw_sys_vt_switch"
 }
 
 /// Set `O_NONBLOCK` on a raw POSIX descriptor using Blood's safe `std.os.Libc`.

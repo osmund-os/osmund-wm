@@ -555,6 +555,290 @@ pub fn blit_alpha_readmap_rect(
     }
 }
 
+/// Per-surface HiDPI scale, `wl_output.transform` (0..=7), and `wp_viewport` crop/scale state.
+@derive(Copy, Eq)
+pub struct SurfaceTransform {
+    pub buffer_scale: i32
+    pub buffer_transform: u32
+    pub has_vp_src: bool
+    pub vp_src_x: i32
+    pub vp_src_y: i32
+    pub vp_src_w: i32
+    pub vp_src_h: i32
+    pub vp_dst_w: i32
+    pub vp_dst_h: i32
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn SurfaceTransform.identity() -> SurfaceTransform {
+    SurfaceTransform {
+        buffer_scale: 1i32
+        buffer_transform: 0u32
+        has_vp_src: false
+        vp_src_x: 0i32
+        vp_src_y: 0i32
+        vp_src_w: 0i32
+        vp_src_h: 0i32
+        vp_dst_w: -1i32
+        vp_dst_h: -1i32
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn SurfaceTransform.is_identity(tf: SurfaceTransform) -> bool {
+    tf.buffer_scale <= 1i32 && tf.buffer_transform == 0u32 && !tf.has_vp_src && tf.vp_dst_w <= 0i32 && tf.vp_dst_h <= 0i32
+}
+
+/// Computes a surface's effective logical size `(w, h)` after applying transform, `buffer_scale`, and `wp_viewport`.
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn surface_logical_size(buf_w: i32, buf_h: i32, tf: SurfaceTransform) -> (i32, i32) {
+    if tf.vp_dst_w > 0i32 && tf.vp_dst_h > 0i32 {
+        return (tf.vp_dst_w, tf.vp_dst_h)
+    }
+    if tf.has_vp_src && tf.vp_src_w > 0i32 && tf.vp_src_h > 0i32 {
+        return (
+            std.num.max((tf.vp_src_w + 128i32) >> 8i32, 1i32),
+            std.num.max((tf.vp_src_h + 128i32) >> 8i32, 1i32),
+        )
+    }
+    let rot_swap = (tf.buffer_transform & 1u32) != 0u32
+    let tw = if rot_swap { buf_h } else { buf_w }
+    let th = if rot_swap { buf_w } else { buf_h }
+    let sc = std.num.max(tf.buffer_scale, 1i32)
+    (std.num.max(tw / sc, 1i32), std.num.max(th / sc, 1i32))
+}
+
+/// Parameters for zero-alloc `blit_surface_transformed` (preserves AVX2 fast path on identity transforms).
+pub struct TransformBlitParams {
+    pub src_off: u64
+    pub src_w: i32
+    pub src_h: i32
+    pub src_stride: u64
+    pub format: u32
+    pub dst_x: i32
+    pub dst_y: i32
+    pub dst_w: i32
+    pub dst_h: i32
+    pub dmg_x: i32
+    pub dmg_y: i32
+    pub dmg_w: i32
+    pub dmg_h: i32
+    pub partial: bool
+    pub opa: u8
+    pub over_solid_bg: bool
+    pub solid_bg: u32
+    pub bilinear: bool
+    pub tf: SurfaceTransform
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn sample_transformed_px(
+    src_bytes: [u8],
+    src_off: u64,
+    buf_w: i32,
+    buf_h: i32,
+    src_stride: u64,
+    tx_in: i32,
+    ty_in: i32,
+    tw: i32,
+    th: i32,
+    transform: u32,
+) -> u32 {
+    let tx = std.num.clamp(tx_in, 0i32, tw - 1i32)
+    let ty = std.num.clamp(ty_in, 0i32, th - 1i32)
+    let bx = 0i32
+    let by = 0i32
+    if transform == 0u32 {
+        bx = tx; by = ty
+    } else if transform == 1u32 {
+        bx = ty; by = tw - 1i32 - tx
+    } else if transform == 2u32 {
+        bx = tw - 1i32 - tx; by = th - 1i32 - ty
+    } else if transform == 3u32 {
+        bx = th - 1i32 - ty; by = tx
+    } else if transform == 4u32 {
+        bx = tw - 1i32 - tx; by = ty
+    } else if transform == 5u32 {
+        bx = ty; by = tx
+    } else if transform == 6u32 {
+        bx = tx; by = th - 1i32 - ty
+    } else {
+        bx = th - 1i32 - ty; by = tw - 1i32 - tx
+    }
+    let cbx = std.num.clamp(bx, 0i32, buf_w - 1i32)
+    let cby = std.num.clamp(by, 0i32, buf_h - 1i32)
+    let off = src_off + cby.to_u64() * src_stride + cbx.to_u64() * 4u64
+    if off + 4u64 > src_bytes.len() { return 0u32 }
+    std.bytes.load_u32_le(src_bytes, off)
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn bilerp_px(p00: u32, p10: u32, p01: u32, p11: u32, fx: u32, fy: u32) -> u32 {
+    let inv_x = 255u32 - fx
+    let inv_y = 255u32 - fy
+    let mask_rb = 0x00FF_00FFu32
+    let half_rb = 0x0080_0080u32
+
+    let trb = (p00 & mask_rb) * inv_x + (p10 & mask_rb) * fx + half_rb
+    let top_rb = ((trb + ((trb >> 8u32) & mask_rb)) >> 8u32) & mask_rb
+    let tag = ((p00 >> 8u32) & mask_rb) * inv_x + ((p10 >> 8u32) & mask_rb) * fx + half_rb
+    let top_ag = ((tag + ((tag >> 8u32) & mask_rb)) >> 8u32) & mask_rb
+
+    let brb = (p01 & mask_rb) * inv_x + (p11 & mask_rb) * fx + half_rb
+    let bot_rb = ((brb + ((brb >> 8u32) & mask_rb)) >> 8u32) & mask_rb
+    let bag = ((p01 >> 8u32) & mask_rb) * inv_x + ((p11 >> 8u32) & mask_rb) * fx + half_rb
+    let bot_ag = ((bag + ((bag >> 8u32) & mask_rb)) >> 8u32) & mask_rb
+
+    let orb = top_rb * inv_y + bot_rb * fy + half_rb
+    let out_rb = ((orb + ((orb >> 8u32) & mask_rb)) >> 8u32) & mask_rb
+    let oag = top_ag * inv_y + bot_ag * fy + half_rb
+    let out_ag = ((oag + ((oag >> 8u32) & mask_rb)) >> 8u32) & mask_rb
+    (out_ag << 8u32) | out_rb
+}
+
+/// Zero-alloc transformed, HiDPI-scaled, and `wp_viewport`-cropped surface blitter.
+/// Delegates immediately to the 4x-unrolled AVX2 fast paths whenever `tf.is_identity()` is true.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn blit_surface_transformed(
+    src_bytes: [u8],
+    mut fb: [u32],
+    fb_w: i32,
+    fb_h: i32,
+    p: TransformBlitParams,
+) {
+    if p.src_w <= 0i32 || p.src_h <= 0i32 || p.opa == 0u8 || fb_w <= 0i32 || fb_h <= 0i32 { return }
+
+    // Identity fast-path: preserve 100% of 4x-unrolled AVX2 SIMD speed!
+    if p.tf.is_identity() {
+        let dw = if p.dst_w > 0i32 { p.dst_w } else { p.src_w }
+        let dh = if p.dst_h > 0i32 { p.dst_h } else { p.src_h }
+        if p.format == 1u32 && p.opa == 255u8 {
+            simd_blit_readmap_rect(
+                src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride,
+                mut fb, fb_w, fb_h, p.dst_x, p.dst_y, dw, dh,
+                p.dmg_x, p.dmg_y, p.dmg_w, p.dmg_h, p.partial,
+            )
+        } else if p.format == 1u32 && p.over_solid_bg {
+            blit_const_alpha_over_bg_readmap_rect(
+                src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride,
+                mut fb, fb_w, fb_h, p.dst_x, p.dst_y, dw, dh, p.opa, p.solid_bg,
+            )
+        } else if p.format == 1u32 {
+            blit_const_alpha_readmap_rect(
+                src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride,
+                mut fb, fb_w, fb_h, p.dst_x, p.dst_y, dw, dh, p.opa,
+            )
+        } else if p.partial && p.opa == 255u8 && p.format == 0u32 {
+            simd_blit_readmap_rect(
+                src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride,
+                mut fb, fb_w, fb_h, p.dst_x, p.dst_y, dw, dh,
+                p.dmg_x, p.dmg_y, p.dmg_w, p.dmg_h, true,
+            )
+        } else {
+            blit_alpha_readmap_rect(
+                src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride,
+                mut fb, fb_w, fb_h, p.dst_x, p.dst_y, dw, dh, p.opa,
+            )
+        }
+        return
+    }
+
+    let tf = p.tf
+    let rot_swap = (tf.buffer_transform & 1u32) != 0u32
+    let tw = if rot_swap { p.src_h } else { p.src_w }
+    let th = if rot_swap { p.src_w } else { p.src_h }
+    if tw <= 0i32 || th <= 0i32 { return }
+
+    let sc = std.num.max(tf.buffer_scale, 1i32)
+    let src_x_256 = if tf.has_vp_src { tf.vp_src_x.to_i64() * sc.to_i64() } else { 0i64 }
+    let src_y_256 = if tf.has_vp_src { tf.vp_src_y.to_i64() * sc.to_i64() } else { 0i64 }
+    let src_w_256 = if tf.has_vp_src && tf.vp_src_w > 0i32 {
+        tf.vp_src_w.to_i64() * sc.to_i64()
+    } else {
+        tw.to_i64() * 256i64
+    }
+    let src_h_256 = if tf.has_vp_src && tf.vp_src_h > 0i32 {
+        tf.vp_src_h.to_i64() * sc.to_i64()
+    } else {
+        th.to_i64() * 256i64
+    }
+
+    let (surf_w, surf_h) = surface_logical_size(p.src_w, p.src_h, tf)
+    let max_w = if p.dst_w > 0i32 { std.num.min(surf_w, p.dst_w) } else { surf_w }
+    let max_h = if p.dst_h > 0i32 { std.num.min(surf_h, p.dst_h) } else { surf_h }
+    if max_w <= 0i32 || max_h <= 0i32 { return }
+
+    let clip_left = if p.dst_x < 0i32 { -p.dst_x } else { 0i32 }
+    let clip_top = if p.dst_y < 0i32 { -p.dst_y } else { 0i32 }
+    let eff_x = p.dst_x + clip_left
+    let eff_y = p.dst_y + clip_top
+    let cw = std.num.min(max_w - clip_left, fb_w - eff_x)
+    let ch = std.num.min(max_h - clip_top, fb_h - eff_y)
+    if cw <= 0i32 || ch <= 0i32 { return }
+
+    let step_x = (src_w_256 << 8i64) / std.num.max(surf_w, 1i32).to_i64()
+    let step_y = (src_h_256 << 8i64) / std.num.max(surf_h, 1i32).to_i64()
+    let exact_one_to_one = step_x == 65536i64 && step_y == 65536i64 && (src_x_256 & 255i64) == 0i64 && (src_y_256 & 255i64) == 0i64
+    let use_bilinear = p.bilinear && !exact_one_to_one
+
+    let min_u = src_x_256 << 8i64
+    let min_v = src_y_256 << 8i64
+    let max_u = std.num.max(((src_x_256 + src_w_256) << 8i64) - 65536i64, min_u)
+    let max_v = std.num.max(((src_y_256 + src_h_256) << 8i64) - 65536i64, min_v)
+    let crop_x0 = std.num.clamp((src_x_256 >> 8i64).to_i32(), 0i32, tw - 1i32)
+    let crop_y0 = std.num.clamp((src_y_256 >> 8i64).to_i32(), 0i32, th - 1i32)
+    let crop_x1 = std.num.clamp((((src_x_256 + src_w_256 - 1i64) >> 8i64)).to_i32(), crop_x0, tw - 1i32)
+    let crop_y1 = std.num.clamp((((src_y_256 + src_h_256 - 1i64) >> 8i64)).to_i32(), crop_y0, th - 1i32)
+
+    let fb_w_u = fb_w.to_u64()
+    let out_x_u = eff_x.to_u64()
+    let opa_u = p.opa.to_u32()
+    let is_xrgb = p.format == 1u32
+    let xform = tf.buffer_transform & 7u32
+
+    let v_cur = min_v + clip_top.to_i64() * step_y + (step_y >> 1i64) - (if use_bilinear { 32768i64 } else { 0i64 })
+    for row in 0..ch.to_u64() {
+        let drow = (eff_y.to_u64() + row) * fb_w_u + out_x_u
+        if drow + cw.to_u64() > fb.len() { break }
+
+        let vc = std.num.clamp(v_cur, min_v, max_v)
+        let iy0 = std.num.clamp((vc >> 16i64).to_i32(), crop_y0, crop_y1)
+        let iy1 = std.num.min(iy0 + 1i32, crop_y1)
+        let fy = if use_bilinear { ((vc >> 8i64) & 255i64).to_u32() } else { 0u32 }
+
+        let u_cur = min_u + clip_left.to_i64() * step_x + (step_x >> 1i64) - (if use_bilinear { 32768i64 } else { 0i64 })
+        for col in 0..cw.to_u64() {
+            let uc = std.num.clamp(u_cur, min_u, max_u)
+            let ix0 = std.num.clamp((uc >> 16i64).to_i32(), crop_x0, crop_x1)
+            let px = if !use_bilinear {
+                sample_transformed_px(src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride, ix0, iy0, tw, th, xform)
+            } else {
+                let fx = ((uc >> 8i64) & 255i64).to_u32()
+                if fx == 0u32 && fy == 0u32 {
+                    sample_transformed_px(src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride, ix0, iy0, tw, th, xform)
+                } else {
+                    let ix1 = std.num.min(ix0 + 1i32, crop_x1)
+                    let p00 = sample_transformed_px(src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride, ix0, iy0, tw, th, xform)
+                    let p10 = sample_transformed_px(src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride, ix1, iy0, tw, th, xform)
+                    let p01 = sample_transformed_px(src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride, ix0, iy1, tw, th, xform)
+                    let p11 = sample_transformed_px(src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride, ix1, iy1, tw, th, xform)
+                    bilerp_px(p00, p10, p01, p11, fx, fy)
+                }
+            }
+            if is_xrgb {
+                let spx = px | 0xFF00_0000u32
+                fb[drow + col] = if opa_u == 255u32 { spx } else { blend_src_over(fb[drow + col], spx, opa_u) }
+            } else if opa_u == 255u32 && (px >> 24u32) == 255u32 {
+                fb[drow + col] = px
+            } else {
+                fb[drow + col] = blend_src_over(fb[drow + col], px, opa_u)
+            }
+            u_cur += step_x
+        }
+        v_cur += step_y
+    }
+}
+
 /// Checks if local coordinate `(lx, ly)` lies outside a rounded rectangle of size `(w, h)` with corner radius `r`.
 @inline @overflow(wrap)
 priv fn outside_rounded_corner(lx: i32, ly: i32, w: i32, h: i32, r: i32) -> bool {
@@ -804,4 +1088,151 @@ test "AVX2 SIMD zero-alloc blit, AVX2 constant-alpha & ARGB SrcOver blend, round
     // Off-screen sliding animation frames must clip cleanly with zero out-of-bounds traps!
     draw_window_border(mut fb, 256i32, 128i32, osmund_wm_core.layout.Rect { x: -40i32, y: -10i32, w: 80i32, h: 60i32 }, 2i32, 6i32, true, pal)
     draw_window_border(mut fb, 256i32, 128i32, osmund_wm_core.layout.Rect { x: 220i32, y: 100i32, w: 80i32, h: 60i32 }, 2i32, 6i32, false, pal)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn transformed_blit_zero_alloc_probe(src: [u8], mut fb: [u32], tf: SurfaceTransform) {
+    blit_surface_transformed(
+        src, mut fb, 16i32, 16i32,
+        TransformBlitParams {
+            src_off: 0u64, src_w: 4i32, src_h: 4i32, src_stride: 16u64, format: 1u32
+            dst_x: 0i32, dst_y: 0i32, dst_w: 0i32, dst_h: 0i32
+            dmg_x: 0i32, dmg_y: 0i32, dmg_w: 4i32, dmg_h: 4i32, partial: false
+            opa: 255u8, over_solid_bg: false, solid_bg: 0u32, bilinear: true, tf: tf
+        },
+    )
+}
+
+priv fn put_px(mut buf: Vec<u8>, stride: u64, x: i32, y: i32, argb: u32) {
+    let off = y.to_u64() * stride + x.to_u64() * 4u64
+    buf[off] = (argb & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((argb >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((argb >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((argb >> 24u32) & 0xFFu32).to_u8()
+}
+
+test "blit_surface_transformed handles 90/180/270/flipped transforms, 2x HiDPI scale, viewport crop, and zero-alloc proof" {
+    let c_r = 0xFFFF0000u32
+    let c_g = 0xFF00FF00u32
+    let c_b = 0xFF0000FFu32
+    let c_y = 0xFFFFFF00u32
+
+    // 2x2 distinct corner buffer: (0,0)=R, (1,0)=G, (0,1)=B, (1,1)=Y
+    let b2: Vec<u8> = Vec.filled(16u64, 0u8)
+    put_px(mut b2, 8u64, 0i32, 0i32, c_r)
+    put_px(mut b2, 8u64, 1i32, 0i32, c_g)
+    put_px(mut b2, 8u64, 0i32, 1i32, c_b)
+    put_px(mut b2, 8u64, 1i32, 1i32, c_y)
+
+    let fb: Vec<u32> = Vec.filled(16u64 * 16u64, 0xFF000000u32)
+
+    // 1. 90 deg CCW (transform=1): B[ty, tw-1-tx] => (0,0)=B[0,1]=B, (1,0)=B[0,0]=R, (0,1)=B[1,1]=Y, (1,1)=B[1,0]=G
+    let tf90 = SurfaceTransform { buffer_transform: 1u32, ..SurfaceTransform.identity() }
+    blit_surface_transformed(b2, mut fb, 16i32, 16i32, TransformBlitParams {
+        src_off: 0u64, src_w: 2i32, src_h: 2i32, src_stride: 8u64, format: 1u32
+        dst_x: 0i32, dst_y: 0i32, dst_w: 2i32, dst_h: 2i32
+        dmg_x: 0i32, dmg_y: 0i32, dmg_w: 2i32, dmg_h: 2i32, partial: false
+        opa: 255u8, over_solid_bg: false, solid_bg: 0u32, bilinear: false, tf: tf90
+    })
+    assert fb[0u64] == c_b && fb[1u64] == c_r && fb[16u64] == c_y && fb[17u64] == c_g
+
+    // 2. 180 deg (transform=2): (0,0)=Y, (1,0)=B, (0,1)=G, (1,1)=R
+    let tf180 = SurfaceTransform { buffer_transform: 2u32, ..SurfaceTransform.identity() }
+    blit_surface_transformed(b2, mut fb, 16i32, 16i32, TransformBlitParams {
+        src_off: 0u64, src_w: 2i32, src_h: 2i32, src_stride: 8u64, format: 1u32
+        dst_x: 4i32, dst_y: 0i32, dst_w: 2i32, dst_h: 2i32
+        dmg_x: 0i32, dmg_y: 0i32, dmg_w: 2i32, dmg_h: 2i32, partial: false
+        opa: 255u8, over_solid_bg: false, solid_bg: 0u32, bilinear: false, tf: tf180
+    })
+    assert fb[4u64] == c_y && fb[5u64] == c_b && fb[20u64] == c_g && fb[21u64] == c_r
+
+    // 3. 270 deg CCW (transform=3): B[th-1-ty, tx] => (0,0)=B[1,0]=G, (1,0)=B[1,1]=Y, (0,1)=B[0,0]=R, (1,1)=B[0,1]=B
+    let tf270 = SurfaceTransform { buffer_transform: 3u32, ..SurfaceTransform.identity() }
+    blit_surface_transformed(b2, mut fb, 16i32, 16i32, TransformBlitParams {
+        src_off: 0u64, src_w: 2i32, src_h: 2i32, src_stride: 8u64, format: 1u32
+        dst_x: 8i32, dst_y: 0i32, dst_w: 2i32, dst_h: 2i32
+        dmg_x: 0i32, dmg_y: 0i32, dmg_w: 2i32, dmg_h: 2i32, partial: false
+        opa: 255u8, over_solid_bg: false, solid_bg: 0u32, bilinear: false, tf: tf270
+    })
+    assert fb[8u64] == c_g && fb[9u64] == c_y && fb[24u64] == c_r && fb[25u64] == c_b
+
+    // 4. Flipped (transform=4): horizontal mirror => (0,0)=G, (1,0)=R, (0,1)=Y, (1,1)=B
+    let tfflip = SurfaceTransform { buffer_transform: 4u32, ..SurfaceTransform.identity() }
+    blit_surface_transformed(b2, mut fb, 16i32, 16i32, TransformBlitParams {
+        src_off: 0u64, src_w: 2i32, src_h: 2i32, src_stride: 8u64, format: 1u32
+        dst_x: 12i32, dst_y: 0i32, dst_w: 2i32, dst_h: 2i32
+        dmg_x: 0i32, dmg_y: 0i32, dmg_w: 2i32, dmg_h: 2i32, partial: false
+        opa: 255u8, over_solid_bg: false, solid_bg: 0u32, bilinear: false, tf: tfflip
+    })
+    assert fb[12u64] == c_g && fb[13u64] == c_r && fb[28u64] == c_y && fb[29u64] == c_b
+
+    // 4b. Flipped90 (5), Flipped180 (6), Flipped270 (7)
+    let tff90 = SurfaceTransform { buffer_transform: 5u32, ..SurfaceTransform.identity() }
+    blit_surface_transformed(b2, mut fb, 16i32, 16i32, TransformBlitParams {
+        src_off: 0u64, src_w: 2i32, src_h: 2i32, src_stride: 8u64, format: 1u32
+        dst_x: 0i32, dst_y: 8i32, dst_w: 2i32, dst_h: 2i32
+        dmg_x: 0i32, dmg_y: 0i32, dmg_w: 2i32, dmg_h: 2i32, partial: false
+        opa: 255u8, over_solid_bg: false, solid_bg: 0u32, bilinear: false, tf: tff90
+    })
+    assert fb[8u64 * 16u64] == c_r && fb[8u64 * 16u64 + 1u64] == c_b && fb[9u64 * 16u64] == c_g && fb[9u64 * 16u64 + 1u64] == c_y
+
+    let tff180 = SurfaceTransform { buffer_transform: 6u32, ..SurfaceTransform.identity() }
+    blit_surface_transformed(b2, mut fb, 16i32, 16i32, TransformBlitParams {
+        src_off: 0u64, src_w: 2i32, src_h: 2i32, src_stride: 8u64, format: 1u32
+        dst_x: 4i32, dst_y: 8i32, dst_w: 2i32, dst_h: 2i32
+        dmg_x: 0i32, dmg_y: 0i32, dmg_w: 2i32, dmg_h: 2i32, partial: false
+        opa: 255u8, over_solid_bg: false, solid_bg: 0u32, bilinear: false, tf: tff180
+    })
+    assert fb[8u64 * 16u64 + 4u64] == c_b && fb[8u64 * 16u64 + 5u64] == c_y && fb[9u64 * 16u64 + 4u64] == c_r && fb[9u64 * 16u64 + 5u64] == c_g
+
+    let tff270 = SurfaceTransform { buffer_transform: 7u32, ..SurfaceTransform.identity() }
+    blit_surface_transformed(b2, mut fb, 16i32, 16i32, TransformBlitParams {
+        src_off: 0u64, src_w: 2i32, src_h: 2i32, src_stride: 8u64, format: 1u32
+        dst_x: 8i32, dst_y: 8i32, dst_w: 2i32, dst_h: 2i32
+        dmg_x: 0i32, dmg_y: 0i32, dmg_w: 2i32, dmg_h: 2i32, partial: false
+        opa: 255u8, over_solid_bg: false, solid_bg: 0u32, bilinear: false, tf: tff270
+    })
+    assert fb[8u64 * 16u64 + 8u64] == c_y && fb[8u64 * 16u64 + 9u64] == c_g && fb[9u64 * 16u64 + 8u64] == c_b && fb[9u64 * 16u64 + 9u64] == c_r
+
+    // 5. 4x4 2x-HiDPI quadrant buffer downscaled to 2x2 logical pixels (scale=2, bilinear=true)
+    let b4: Vec<u8> = Vec.filled(64u64, 0u8)
+    for y in 0..4i32 {
+        for x in 0..4i32 {
+            let col = if y < 2i32 && x < 2i32 { c_r }
+                else if y < 2i32 { c_g }
+                else if x < 2i32 { c_b }
+                else { c_y }
+            put_px(mut b4, 16u64, x, y, col)
+        }
+    }
+    let tf2x = SurfaceTransform { buffer_scale: 2i32, ..SurfaceTransform.identity() }
+    let (lw, lh) = surface_logical_size(4i32, 4i32, tf2x)
+    assert lw == 2i32 && lh == 2i32
+    blit_surface_transformed(b4, mut fb, 16i32, 16i32, TransformBlitParams {
+        src_off: 0u64, src_w: 4i32, src_h: 4i32, src_stride: 16u64, format: 1u32
+        dst_x: 0i32, dst_y: 4i32, dst_w: 0i32, dst_h: 0i32
+        dmg_x: 0i32, dmg_y: 0i32, dmg_w: 4i32, dmg_h: 4i32, partial: false
+        opa: 255u8, over_solid_bg: false, solid_bg: 0u32, bilinear: true, tf: tf2x
+    })
+    assert fb[4u64 * 16u64] == c_r && fb[4u64 * 16u64 + 1u64] == c_g
+    assert fb[5u64 * 16u64] == c_b && fb[5u64 * 16u64 + 1u64] == c_y
+
+    // 6. wp_viewport crop of bottom-right 2x2 quadrant (2,2,2x2 in 24.8 fixed) scaled to 4x4 dst
+    let tfvp = SurfaceTransform {
+        buffer_scale: 1i32, buffer_transform: 0u32
+        has_vp_src: true, vp_src_x: 512i32, vp_src_y: 512i32, vp_src_w: 512i32, vp_src_h: 512i32
+        vp_dst_w: 4i32, vp_dst_h: 4i32
+    }
+    blit_surface_transformed(b4, mut fb, 16i32, 16i32, TransformBlitParams {
+        src_off: 0u64, src_w: 4i32, src_h: 4i32, src_stride: 16u64, format: 1u32
+        dst_x: 4i32, dst_y: 4i32, dst_w: 0i32, dst_h: 0i32
+        dmg_x: 0i32, dmg_y: 0i32, dmg_w: 4i32, dmg_h: 4i32, partial: false
+        opa: 255u8, over_solid_bg: false, solid_bg: 0u32, bilinear: true, tf: tfvp
+    })
+    assert fb[4u64 * 16u64 + 4u64] == c_y && fb[7u64 * 16u64 + 7u64] == c_y
+
+    // 7. Statically verified `@budget(max_heap_allocs: 0)` probe!
+    transformed_blit_zero_alloc_probe(b4, mut fb, tf2x)
+    transformed_blit_zero_alloc_probe(b4, mut fb, tfvp)
+    transformed_blit_zero_alloc_probe(b4, mut fb, SurfaceTransform.identity())
 }

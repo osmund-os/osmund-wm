@@ -78,10 +78,10 @@
 > **Objective:** Close **every remaining gap** between `osmund-wm` (`v1.3`) and full daily-driver Hyprland 0.53.x+ across Linux and Windows — all in **100% pure zero-`unsafe` Bloodlang**, preserving `0.00%` idle CPU, sub-ms input/layout/IPC latency, zero-alloc hot paths (`@budget(max_heap_allocs: 0)`), and Dual-OS CI benchmark gates on every commit.
 
 ## Milestone 12 — Full Wayland Surface Tree, Popups, Subsurfaces, Drag-and-Drop & HiDPI Scaling
-- [ ] **Full `wl_subcompositor` / `wl_subsurface` tree**: parent-relative positioning, synced vs desynced commit queues, `place_above`/`place_below` z-order, nested subsurface rendering & hit-testing (required for Firefox, Chromium, Electron, MPV, GTK4/Qt6).
-- [ ] **Full `xdg_popup` & `xdg_positioner`**: anchor/gravity/offset/constraint adjustment (flip/slide/resize within monitor safe area), popup grabs, dismissal on outside click or `Escape`, nested submenus.
-- [ ] **Full Drag-and-Drop (`wl_data_device.start_drag`)**: drag icon surface tracking, `enter`/`motion`/`leave`/`drop` across clients, MIME negotiation, and `wl_data_offer.finish` / `action`.
-- [ ] **Full `wp_viewporter`, `wl_surface.set_buffer_transform` / `set_buffer_scale` & `wp_fractional_scale_v1`**: real crop/scale & 90°/180°/270°/flipped buffer transforms in the renderer and damage tracker, crisp HiDPI fractional scaling.
+- [x] **Full `wl_subcompositor` / `wl_subsurface` tree**: parent-relative positioning, synced vs desynced commit queues, `place_above`/`place_below` z-order, nested subsurface rendering & hit-testing (required for Firefox, Chromium, Electron, MPV, GTK4/Qt6).
+- [x] **Full `xdg_popup` & `xdg_positioner`**: anchor/gravity/offset/constraint adjustment (flip/slide/resize within monitor safe area), popup grabs, dismissal on outside click or `Escape`, nested submenus.
+- [x] **Full Drag-and-Drop (`wl_data_device.start_drag`)**: drag icon surface tracking, `enter`/`motion`/`leave`/`drop` across clients, MIME negotiation, and `wl_data_offer.finish` / `action`.
+- [x] **Full `wp_viewporter`, `wl_surface.set_buffer_transform` / `set_buffer_scale` & `wp_fractional_scale_v1`**: real crop/scale & 90°/180°/270°/flipped buffer transforms in the renderer and damage tracker, crisp HiDPI fractional scaling.
 
 ## Milestone 13 — Hardware GPU Compositing, Zero-Copy DMABUF, Atomic DRM/KMS, VRR & HDR
 - [ ] **`zwp_linux_dmabuf_v1` (v4/v5) & `wp_linux_drm_syncobj_v1`**: zero-copy GPU buffer import, format/modifier feedback tables, explicit sync timelines (critical for NVIDIA, AMD, Intel, Vulkan/OpenGL games & browsers).

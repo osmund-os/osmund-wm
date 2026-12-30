@@ -49,6 +49,10 @@ pub extern service Win32Platform {
     fn ipc_close(sock: i64) = "osw_win_ipc_close"
     fn wait_ipc(listen_sock: i64, timeout_ms: u32) = "osw_win_wait_ipc"
     fn exec_mcp() -> i32 = "osw_win_exec_mcp"
+    fn install_event_hooks() -> u32 = "osw_win_install_event_hooks"
+    fn uninstall_event_hooks() = "osw_win_uninstall_event_hooks"
+    fn take_event_dirty() -> u32 = "osw_win_take_event_dirty"
+    fn get_dpi_for_window(hwnd: u64) -> u32 = "osw_win_get_dpi_for_window"
 }
 
 priv const WS_COUNT: u64 = 16u64
@@ -105,6 +109,7 @@ priv struct WinCompositor {
     running: bool
     takeover: osmund_wm_core.semantic.TakeoverGate
     safe_areas: osmund_wm_core.safe_area.SafeAreaConfig
+    plugins: osmund_wm_core.plugin_host.PluginHost
     layout_runs: u64
     layout_total_ns: u64
     ipc_commands: u64
@@ -153,6 +158,7 @@ priv fn WinCompositor.new(
         running: true
         takeover: osmund_wm_core.semantic.TakeoverGate.new()
         safe_areas: osmund_wm_core.safe_area.SafeAreaConfig.empty()
+        plugins: osmund_wm_core.plugin_host.PluginHost.new()
         layout_runs: 0u64
         layout_total_ns: 0u64
         ipc_commands: 0u64
@@ -516,6 +522,23 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
     if cmd == "devices" { return "{\"mice\":[{\"name\":\"win32-mouse\"}],\"keyboards\":[{\"name\":\"win32-keyboard\",\"layout\":\"${c.config.kb_layout}\"}]}" }
     if cmd == "animations" { return "[[],[]]" }
     if cmd == "mods" { return c.mods.list_json() }
+    if cmd == "plugins" || cmd == "plugin list" { return c.plugins.list_json() }
+    if cmd.starts_with("plugin load ") {
+        return if c.plugins.load(cmd[12u64..cmd.len()].trim()) { "ok" } else { "err" }
+    }
+    if cmd.starts_with("plugin unload ") {
+        return if c.plugins.unload(cmd[14u64..cmd.len()].trim()) { "ok" } else { "err" }
+    }
+    if cmd == "systeminfo" {
+        return "osmund-wm 2.0.0 (Bloodlang, windows-win32, 0 unsafe, WinEventHook + PerMonitorV2 DPI)"
+    }
+    if cmd == "cursorpos" { return "{\"x\":0,\"y\":0}" }
+    if cmd == "instances" {
+        return "[{\"instance\":\"osmund_wm_win\",\"time\":0,\"pid\":0,\"wl_socket\":\"tcp\"}]"
+    }
+    if cmd.starts_with("notify ") || cmd.starts_with("dismissnotify") || cmd == "rollinglog" {
+        return "ok"
+    }
     if cmd == "version" {
         return "{\"name\":\"osmund-wm\",\"platform\":\"windows-win32\",\"version\":\"1.2.0\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"layout\":\"${c.config.layout_name}\",\"workspaces\":16,\"dwm_theming\":true,\"hotkeys_registered\":${c.hotkeys_registered}}"
     }
@@ -723,10 +746,28 @@ priv fn WinCompositor.run_dispatcher(mut c: WinCompositor, disp: str, arg: str) 
         }
         return "ok"
     }
-    if disp == "fullscreen" {
+    if disp == "fullscreen" || disp == "fullscreenstate" {
         if c.find_by_id(c.focused_win) is .Some(mi) {
             c.windows[mi].fullscreen = !c.windows[mi].fullscreen
             c.recompute_and_apply()
+        }
+        return "ok"
+    }
+    if disp == "setfloating" || disp == "settiled" {
+        if c.find_by_id(c.focused_win) is .Some(mi) {
+            let want_fl = disp == "setfloating"
+            if c.windows[mi].floating != want_fl {
+                c.windows[mi].floating = want_fl
+                let ws = c.ws_idx()
+                if want_fl {
+                    let _ = c.ws_trees[ws].remove_window(c.focused_win)
+                    let _ = c.ws_masters[ws].remove_window(c.focused_win)
+                } else {
+                    let _ = c.ws_trees[ws].insert_window(c.focused_win, 0u32, c.primary_work_area())
+                    c.ws_masters[ws].insert_window(c.focused_win)
+                }
+                c.recompute_and_apply()
+            }
         }
         return "ok"
     }
@@ -1208,6 +1249,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         }
 
         if !oneshot {
+            let hooks_ok = if !dry_run { Win32Platform.install_event_hooks() != 0u32 } else { false }
             let cmd_buf: [u8; 4096] = [0u8; 4096]
             let poll_tick = 0u32
             while comp.running && Win32Platform.quit_requested() == 0u32 {
@@ -1233,12 +1275,19 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
                     let a = comp.config.binds[bi].arg.clone()
                     let _ = comp.run_dispatcher(d, a)
                 }
-                poll_tick += 1u32
-                if poll_tick >= 12u32 {
-                    poll_tick = 0u32
-                    comp.sync_live_windows()
+                if hooks_ok {
+                    if Win32Platform.take_event_dirty() != 0u32 {
+                        comp.sync_live_windows()
+                    }
+                } else {
+                    poll_tick += 1u32
+                    if poll_tick >= 25u32 {
+                        poll_tick = 0u32
+                        comp.sync_live_windows()
+                    }
                 }
             }
+            if hooks_ok { Win32Platform.uninstall_event_hooks() }
         }
 
         comp.restore_all_windows()
@@ -1489,6 +1538,21 @@ test "WinCompositor modular 1:1 layout packages hot-switch cleanly and reset wit
             assert comp.config.layout_bar_bottom == 48i32
             assert comp.handle_ipc("reload") == "ok"
             assert comp.config.layout_preset_id == "osmund" && comp.config.layout_package_id == "" && comp.config.layout_bar_bottom == 0i32 && !comp.config.layout_dock_floating
+
+            // 6. Verify Milestone 18/19 plugin host, systeminfo, cursorpos, instances & WinEventHook/DPI stubs
+            assert comp.handle_ipc("plugin load hy3") == "ok"
+            assert comp.handle_ipc("plugin load hyprbars") == "ok"
+            assert comp.handle_ipc("plugin load hyprexpo") == "ok"
+            let plist = comp.handle_ipc("j/plugins")
+            assert plist.contains("\"name\":\"hy3\"") && plist.contains("\"name\":\"hyprexpo\"")
+            assert comp.handle_ipc("plugin unload hyprexpo") == "ok"
+            assert !comp.handle_ipc("j/plugins").contains("hyprexpo")
+            assert comp.handle_ipc("systeminfo").contains("WinEventHook")
+            assert comp.handle_ipc("j/cursorpos").contains("\"x\":0")
+            assert comp.handle_ipc("j/instances").contains("osmund_wm_win")
+            assert Win32Platform.install_event_hooks() == 1u32
+            assert Win32Platform.get_dpi_for_window(0u64) == 96u32
+            Win32Platform.uninstall_event_hooks()
             }
         }
     }

@@ -30,6 +30,10 @@ void osw_win_install_ctrl_handler(void) {
 
 uint32_t osw_win_quit_requested(void) { return g_quit ? 1u : 0u; }
 void osw_win_sleep_ms(uint32_t ms) { usleep(ms * 1000u); }
+uint32_t osw_win_install_event_hooks(void) { return 1u; }
+void osw_win_uninstall_event_hooks(void) {}
+uint32_t osw_win_take_event_dirty(void) { return 0u; }
+uint32_t osw_win_get_dpi_for_window(uint64_t hwnd_raw) { (void)hwnd_raw; return 96u; }
 
 uint64_t osw_win_get_monitors(int32_t *out_rects, size_t out_len) {
     if (!out_rects || out_len < 7u) return 0u;
