@@ -552,6 +552,35 @@ priv fn Compositor.remove_from_ws(mut c: Compositor, ws: u64, win_id: u32) {
     let _ = c.ws_masters[ws].remove_window(win_id)
 }
 
+/// Topmost layer-shell surface under a point in one band, as `(win_id, local_x, local_y)`.
+priv fn Compositor.hit_test_layer(c: Compositor, band: u32, px: i32, py: i32) -> (u32, i32, i32) {
+    let i = c.layers.len()
+    while i > 0u64 {
+        i -= 1u64
+        let l = c.layers[i]
+        if l.layer == band && l.rect.contains(px, py) {
+            return (l.win_id, px - l.rect.x, py - l.rect.y)
+        }
+    }
+    (0u32, 0i32, 0i32)
+}
+
+/// What a tap or click lands on, in the order things are drawn: overlay and top
+/// layers, then windows, then bottom and background layers.
+priv fn Compositor.hit_test_pointer(c: Compositor, px: i32, py: i32) -> (u32, i32, i32) {
+    let over = c.hit_test_layer(3u32, px, py)
+    if over.0 != 0u32 { return over }
+    // While locked only the overlay band (the lock screen) may be touched
+    if c.session_locked { return (0u32, 0i32, 0i32) }
+    let top = c.hit_test_layer(2u32, px, py)
+    if top.0 != 0u32 { return top }
+    let win = c.hit_test_window(px, py)
+    if win.0 != 0u32 { return win }
+    let bottom = c.hit_test_layer(1u32, px, py)
+    if bottom.0 != 0u32 { return bottom }
+    c.hit_test_layer(0u32, px, py)
+}
+
 /// Hit-tests `(px, py)` top-to-bottom across floating windows then tiled windows, returning `(win_id, local_x, local_y)`.
 priv fn Compositor.hit_test_window(c: Compositor, px: i32, py: i32) -> (u32, i32, i32) {
     let cur_ws = c.ws_idx().to_u32()
@@ -660,12 +689,13 @@ pub fn Compositor.handle_backend_event(
                         return
                     }
                 }
-                let (hit, _, _) = c.hit_test_window(c.input.cursor_x, c.input.cursor_y)
-                if hit != 0u32 && hit != c.focused_win {
+                let (hit, _, _) = c.hit_test_pointer(c.input.cursor_x, c.input.cursor_y)
+                // A tap on a panel must not take the keyboard away from the app
+                if hit != 0u32 && hit != c.focused_win && c.find_window_meta(hit) is .Some(_) {
                     c.focus_window_id(mut srv, mut ipc, hit)
                 }
             }
-            let (hit, _, _) = c.hit_test_window(c.input.cursor_x, c.input.cursor_y)
+            let (hit, _, _) = c.hit_test_pointer(c.input.cursor_x, c.input.cursor_y)
             if hit != 0u32 {
                 srv.send_pointer_button(hit, now_ms, button, pressed)
             }
@@ -712,9 +742,9 @@ priv fn Compositor.handle_pointer_move(
         return
     }
 
-    let (hit, lx, ly) = c.hit_test_window(nx, ny)
+    let (hit, lx, ly) = c.hit_test_pointer(nx, ny)
     if hit != 0u32 && hit != c.focused_win && c.config.follow_mouse == 1i32 {
-        let skip = if c.find_window_meta(hit) is .Some(mi) { c.windows[mi].no_follow_mouse } else { false }
+        let skip = if c.find_window_meta(hit) is .Some(mi) { c.windows[mi].no_follow_mouse } else { true }
         if !skip { c.focus_window_id(mut srv, mut ipc, hit) }
     }
     srv.send_pointer_motion(hit, now_ms, lx, ly)
