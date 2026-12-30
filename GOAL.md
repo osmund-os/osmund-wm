@@ -69,3 +69,61 @@
 - [x] **Verified Sub-Microsecond In-Process & Sub-150µs Live E2E Latency (Zero Binary Bloat & Strictly Opt-In)**: AI MCP is **default OFF** (`0` overhead, `0` attack surface until enabled via `--enable-mcp`, `misc:ai_mcp_enabled = true`, `OSMUND_AI_MCP=1`, or `dispatch ai_mcp on`), `osmund-wm mcp` hands off via zero-bloat `exec` to sibling `osmund-wm-mcp` (`-224 KB` saved in `osmund-wm-optz`!), **`0.71–1.43 µs`** in-process `ui_observe` + `ui_click`, **`<150 µs`** cross-process stdio + AF_UNIX live RTT.
 - [x] **Model-Aware AI Diagnostics (`wm_core/src/ai_diagnostics.blood`)**: strictly `dormant` (`0` cost) when no AI model is present; emits structured compositor health, frame-pacing, blur-pool, retry, and anomaly diagnostics whenever an AI model (`OSMUND_AI_MODEL`, `OLLAMA_MODEL`, `LLAMA_MODEL`, local `.gguf` in `~/.local/share/osmund/models`, or `OSMUND_AI_ENDPOINT`) is available.
 - [x] **Display Safe Area & Broken Screen Dead-Zone Masking (`wm_core/src/safe_area.blood`)**: loads `~/.config/osmund/display-safe-areas.json` (per-monitor `EdgeInsets` + optional `DeadZoneRect`s), excludes cracked screen edges from tiled/maximized/floating work areas & layer-shell anchors, supports optional cursor clamping (`clamp_cursor`) and pure-black AVX2 dead-zone masking (`mask_black`), and hot-reloads live in `<1 ms` (`reload_safe_areas`, `j/safeareas`, `dispatch safearea ...`).
+- [x] **Modular Install/Uninstall 1:1 Layout Packages (`wm_core/src/layout_preset.blood`, `c5e8e60`)**: hot-applies `osmund-layout-windows` (`right-icons`, `freedom`, Aero Snap, 48px bottom taskbar reserved space) and `osmund-layout-macos` (`left-dots`, `freedom`, Aero Snap, 26px top menu bar + floating dock) across both Linux & Windows with `reload_layout` and zero leftover state on uninstall.
+
+---
+
+# `osmund-wm` v2.0 Goal — 100% Full Hyprland Parity & Hardware-Ceiling Optimization
+
+> **Objective:** Close **every remaining gap** between `osmund-wm` (`v1.3`) and full daily-driver Hyprland 0.53.x+ across Linux and Windows — all in **100% pure zero-`unsafe` Bloodlang**, preserving `0.00%` idle CPU, sub-ms input/layout/IPC latency, zero-alloc hot paths (`@budget(max_heap_allocs: 0)`), and Dual-OS CI benchmark gates on every commit.
+
+## Milestone 12 — Full Wayland Surface Tree, Popups, Subsurfaces, Drag-and-Drop & HiDPI Scaling
+- [ ] **Full `wl_subcompositor` / `wl_subsurface` tree**: parent-relative positioning, synced vs desynced commit queues, `place_above`/`place_below` z-order, nested subsurface rendering & hit-testing (required for Firefox, Chromium, Electron, MPV, GTK4/Qt6).
+- [ ] **Full `xdg_popup` & `xdg_positioner`**: anchor/gravity/offset/constraint adjustment (flip/slide/resize within monitor safe area), popup grabs, dismissal on outside click or `Escape`, nested submenus.
+- [ ] **Full Drag-and-Drop (`wl_data_device.start_drag`)**: drag icon surface tracking, `enter`/`motion`/`leave`/`drop` across clients, MIME negotiation, and `wl_data_offer.finish` / `action`.
+- [ ] **Full `wp_viewporter`, `wl_surface.set_buffer_transform` / `set_buffer_scale` & `wp_fractional_scale_v1`**: real crop/scale & 90°/180°/270°/flipped buffer transforms in the renderer and damage tracker, crisp HiDPI fractional scaling.
+
+## Milestone 13 — Hardware GPU Compositing, Zero-Copy DMABUF, Atomic DRM/KMS, VRR & HDR
+- [ ] **`zwp_linux_dmabuf_v1` (v4/v5) & `wp_linux_drm_syncobj_v1`**: zero-copy GPU buffer import, format/modifier feedback tables, explicit sync timelines (critical for NVIDIA, AMD, Intel, Vulkan/OpenGL games & browsers).
+- [ ] **GPU Compositor Backend (EGL/GLES3 / Vulkan via thin safe C shim) + DRM Atomic Modesetting**:
+  - Zero-copy **Direct Scanout** for fullscreen windows/games (`<0.05 ms` compositor overhead).
+  - **Hardware Cursor Plane** (zero-latency cursor movement independent of scene repaints).
+  - **VRR / Adaptive Sync (`misc:vrr`)** and **`wp_tearing_control_manager_v1`** for competitive gaming.
+  - **Real Multi-Monitor DRM Hotplug** (`udev`/DRM connector events, independent mixed refresh rates 60/120/144/240Hz, `monitor = ...` live mode/scale/transform/mirror, DPMS, real `zwlr_gamma_control_v1` hardware gamma LUTs for `hyprsunset`/night light).
+  - **Multi-GPU support** (`AQ_DRM_DEVICES` primary/secondary render node selection).
+  - **HDR & Colour Management**: `wp_color_management_v1` / `xx_color_management_v4`, `wp_color_representation_v1`, 10-bit/16-bit scanout, ICC profile loading.
+
+## Milestone 14 — XWayland Rootless Server (Full X11 App & Game Compatibility)
+- [ ] **Lazy / on-demand `Xwayland` process lifecycle** (`xwayland { enabled, force_zero_scaling, use_nearest_neighbor }`): zero RAM when no X11 app is running; spawns cleanly on first X11 socket connection.
+- [ ] **X11 Window Manager & `WL_SURFACE_ID` Pairing**: `WM_CLASS`, `WM_NAME`, `_NET_WM_STATE`, `_NET_WM_WINDOW_TYPE`, override-redirect popups/menus/tooltips, Steam/Proton/legacy X11 window tiling & floating rules.
+- [ ] **X11 ↔ Wayland Clipboard & Drag-and-Drop Bridge**: seamless copy/paste and DnD between native Wayland and XWayland apps.
+
+## Milestone 15 — Full Live Wayland Protocol State Machines & Desktop Portal Ecosystem
+- [ ] **Session Lock (`ext_session_lock_manager_v1`)**: dedicated lock-surface rendering, strict input/output isolation for `hyprlock` / `swaylock`, fail-closed black screen if lock client dies.
+- [ ] **Idle & Power (`ext_idle_notifier_v1`, `zwp_idle_inhibit_manager_v1`, `zwlr_output_power_manager_v1`)**: live idle timers for `hypridle`, per-surface/fullscreen inhibit, real DPMS toggle.
+- [ ] **Gaming & Precision Input (`zwp_pointer_constraints_v1`, `zwp_relative_pointer_manager_v1`, `zwp_keyboard_shortcuts_inhibit_manager_v1`)**: pointer lock/confine + raw unaccelerated mouse deltas for FPS games & VMs.
+- [ ] **IME & Text Input (`zwp_text_input_manager_v3` + `zwp_input_method_manager_v2`)**: full CJK/emoji/fcitx5/ibus preedit & commit support.
+- [ ] **Taskbar, Dock & Screen-Sharing Protocols**: live state streams for `zwlr_foreign_toplevel_manager_v1`, `ext_foreign_toplevel_list_v1`, `ext_workspace_manager_v1`, `xdg_activation_v1`, `wp_presentation` (frame timing feedback), `wp_content_type_v1`, `wp_fifo_v1`, `wp_commit_timing_v1`, `wp_security_context_manager_v1` (Flatpak sandbox), `ext_image_copy_capture_v1` & `hyprland_toplevel_export_manager_v1` (PipeWire / `xdg-desktop-portal-hyprland` screen sharing).
+
+## Milestone 16 — Full Input Stack (XKB Layouts, Touchpad Gestures, Tablets, Touch & logind/seatd)
+- [ ] **Full XKB Keymap & Layout Switching**: `kb_layout`, `kb_variant`, `kb_model`, `kb_options`, dead keys/compose, `hyprctl switchxkblayout`, per-device input config blocks.
+- [ ] **Touchpad, Touch & Drawing Tablets**: natural scroll, tap-to-click, tap-and-drag, palm rejection, disable-while-typing, flat/adaptive acceleration, `zwp_pointer_gestures_v1` (3/4-finger workspace swipe, pinch, hold), `wl_touch`, `zwp_tablet_manager_v2` (Wacom/stylus pressure/tilt).
+- [ ] **Rootless Session & VT Switching (`logind` / `seatd`)**: clean `Ctrl+Alt+F1..F12` VT release/acquire and DRM master drop/reclaim without running as root.
+- [ ] **Complete Hyprland Bind Flags**: `bindn` (non-consuming), `bindo` (long-press), `bindt` (transparent), `bindi` (ignore mods), `bindd` (descriptions), `bindp` (bypass), mouse wheel & chord binds.
+
+## Milestone 17 — Full Visual Effects, Custom Shaders, Typography & Animations
+- [ ] **Window Opacity & Dimming**: `active_opacity`, `inactive_opacity`, `fullscreen_opacity`, per-window opacity rules, `dim_inactive`, `dim_around`, `dim_special`, `dim_modal`.
+- [ ] **GPU-Accelerated Effects & Custom Shaders**: GPU Dual-Kawase blur (`<0.15 ms` @ 4K 144Hz) with vibrancy/noise/contrast/brightness/popups, animated rotating multi-stop gradient borders, `decoration:screen_shader` custom GLSL/WGSL post-processing.
+- [ ] **Full Animation Curve Parity**: `windowsIn/Out/Move`, `layersIn/Out`, `fadeIn/Out/Switch/Shadow/Dim`, `border`, `borderangle`, `workspaces` (slide/slidevert/fade), `specialWorkspace`.
+- [ ] **Groupbar Title & Cursor Theme Rendering**: embedded SDF/atlas glyph renderer for real tab titles in `groupbar` + XCursor / Hyprcursor theme loader (`wp_cursor_shape_manager_v1`).
+
+## Milestone 18 — 100% Dispatcher, `hyprctl`, `.socket2.sock` & Safe Plugin/Mod Parity
+- [ ] **All Remaining Dispatchers**: `movecursor`, `movecursortocorner`, `focusurgentorlast`, `alterzorder`, `tagwindow`, `setprop`, `setfloating`, `settiled`, `fullscreenstate`, `forcergbx`, `pass`, `global`, `dpms`, `renameworkspace`, `moveworkspacetomonitor`, `swapactiveworkspaces`, `focusworkspaceoncurrentmonitor`, `movecurrentworkspacetomonitor`, `movewindoworgroup`, `setignoregrouplock`, `denygrouplock`.
+- [ ] **All Remaining `hyprctl` & `.socket2.sock` Events**: `setprop`, `notify`, `dismissnotify`, `output create/remove`, `switchxkblayout`, `seterror`, `rollinglog`, `plugin load/unload/list`, `systeminfo`, `cursorpos`, `globalshortcuts`, `decorations`, `instances`; plus all 30+ `v2` socket2 events (`monitoraddedv2`, `workspacev2`, `createworkspacev2`, `destroyworkspacev2`, `moveworkspacev2`, `movewindowv2`, `windowtitlev2`, `activelayout`, `urgent`, `fullscreen`, `changefloatingmode`, `minimize`, `configreloaded`, `pin`, `bell`, etc.).
+- [ ] **Safe Plugin / Extension Host (`osmund-mod`)**: sandboxed Bloodlang/WASM plugin hooks matching Hyprland plugin capabilities (custom layouts like `hy3`/`hyprscrolling`, titlebar decorations like `hyprbars`, workspace overview like `hyprexpo`) with zero `unsafe`.
+
+## Milestone 19 — Native Windows 10/11 1:1 Daily-Driver Parity & Optimization Ceiling
+- [ ] **Event-Driven Win32 Hooks (`SetWinEventHook`)**: instant `<1 ms` reaction to window create/destroy/focus/move/resize/title events with `0.00%` idle CPU (zero polling!).
+- [ ] **Multi-Monitor Per-Monitor-V2 DPI & Windows Virtual Desktops (`IVirtualDesktopManager`)**: true multi-monitor tiling, per-monitor workspaces, and native Virtual Desktop sync.
+- [ ] **Native Snap Overlays, Gradient Border Overlay & Smooth Animations**: drag-to-edge Aero Snap preview, custom lightweight DWM border/groupbar overlay window, and 120Hz smooth window motion.
+- [ ] **Final Optimization Ceiling Audit**: verify `<1.5 MB` `--opt z` binary, `0.00%` idle CPU, `<0.05 ms` direct-scanout frame overhead, `<0.15 ms` 4K GPU blur, `<100 ns` 5-window layout, `0` FD/memory leaks under 1,000-window soak test, and 100% Dual-OS CI green.
