@@ -92,6 +92,16 @@ pub fn InputState.xkb_depressed(st: InputState) -> u32 {
     out
 }
 
+/// Inverse of `xkb_depressed`.
+pub fn mods_from_xkb(depressed: u32) -> u32 {
+    let out = 0u32
+    if (depressed & 1u32) != 0u32 { out |= osmund_wm_core.hypr_config.MOD_SHIFT }
+    if (depressed & 4u32) != 0u32 { out |= osmund_wm_core.hypr_config.MOD_CTRL }
+    if (depressed & 8u32) != 0u32 { out |= osmund_wm_core.hypr_config.MOD_ALT }
+    if (depressed & 64u32) != 0u32 { out |= osmund_wm_core.hypr_config.MOD_SUPER }
+    out
+}
+
 pub fn InputState.xkb_locked(st: InputState) -> u32 {
     if st.caps_locked { 2u32 } else { 0u32 }
 }
