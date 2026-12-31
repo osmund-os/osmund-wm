@@ -5,7 +5,7 @@
 >
 > - plugging in monitors, and more than one monitor, aren't handled yet
 > - touchpads, touchscreens and hotplugged devices are handled, but tested only with simulated devices
-> - suspend is handled in code but untested, and none of this has run on real hardware, only in a virtual machine
+> - suspend, like everything here, has been tested only in a virtual machine, never on real hardware
 
 **`osmund-wm`** is the official window manager of **[OSmund](https://osmund.uk)** ([`osmund-os/osmund`](https://github.com/osmund-os/osmund)) — a standalone Hyprland 0.53.x port built with a **pure zero-`unsafe` Bloodlang (`v0.0.26`) core** (`wm_core`, `wm`, `wm_win`, `wm_mcp`, `28,227` LOC including tests) paired with **thin C OS/kernel-UAPI shims** (`1,705` LOC C total for Linux POSIX/DRM/evdev/DMABUF, Win32/DWM, and MCP AF_UNIX/TCP), running natively on **BOTH Linux AND Windows 10/11** from a single shared pure-Bloodlang engine (`wm_core`) with **zero third-party shared libraries**.
 
