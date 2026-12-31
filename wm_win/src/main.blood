@@ -1902,17 +1902,23 @@ priv fn WinCompositor.drag_end(mut c: WinCompositor, s: DragSample) needs { Win3
     // Catches a drag so quick that it ended before any movement was sampled.
     let kind = c.morph_update(mi, s)
     let started = c.morph_drag_win == wid
-    let cid = c.morph_drag.cluster_id
+    let drag = c.morph_drag
+    let cid = drag.cluster_id
     c.morph_drag_win = 0u32
     c.morph_drag = osmund_wm_core.morphglass.MorphDrag.free()
     if c.morphglass.active_bridge is .Some(_) { c.morphglass.active_bridge = .None }
     if !drag_moved(s) {
-        // Esc: Windows put this window back, so bring its group back too.
+        // Esc: Windows puts this window back, so bring its group back too.
         if started && c.morphglass.cluster_of(wid) != 0u32 {
             if c.morphglass.find_window_idx(wid) is .Some(ei) {
                 let er = c.morphglass.windows[ei].rect
                 let g = c.morphglass.cluster_of(wid)
-                let _ = c.morphglass.move_cluster(g, s.start.x - er.x, s.start.y - er.y, c.work_area_at(s.start.x, s.start.y))
+                let home = c.work_area_at(s.start.x, s.start.y)
+                if drag.kind == .Divider {
+                    let _ = c.morphglass.update_drag(drag, 0i32, 0i32, home)
+                } else {
+                    let _ = c.morphglass.move_cluster(g, c.morph_base.x - er.x, c.morph_base.y - er.y, home)
+                }
                 c.apply_cluster(g, 0u32)
             }
         }
@@ -2574,6 +2580,14 @@ test "Real mouse drags fuse, move, resize, tear out and forget MorphGlass window
             assert comp.windows[1u64].rect.x == b.x + 170i32
             comp.drag_end(DragSample { hwnd: 401u64, start: far, cur: far, cx: 700i32, cy: 365i32, mods: 0u32, kind: DRAG_KIND_MOVE })
             assert comp.windows[1u64].rect.x == b.x + 260i32 && comp.windows[0u64].rect == far
+
+            // Esc during a shared-edge resize gives both sides their size back.
+            let half = osmund_wm_core.layout.Rect { x: far.x, y: far.y, w: far.w + 30i32, h: far.h }
+            let was_b = comp.windows[1u64].rect
+            comp.drag_update(DragSample { hwnd: 401u64, start: far, cur: half, cx: far.x + half.w, cy: 500i32, mods: 0u32, kind: DRAG_KIND_RESIZE })
+            assert comp.windows[1u64].rect.w == was_b.w - 30i32
+            comp.drag_end(DragSample { hwnd: 401u64, start: far, cur: far, cx: far.x + half.w, cy: 500i32, mods: 0u32, kind: DRAG_KIND_RESIZE })
+            assert comp.windows[1u64].rect == was_b && comp.windows[0u64].rect == far
 
             // Dragging the shared edge resizes both sides and keeps the outer bounds.
             let bb = comp.windows[1u64].rect

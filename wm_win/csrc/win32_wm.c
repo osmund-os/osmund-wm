@@ -71,6 +71,12 @@ static uint32_t held_mods(void) {
     return m;
 }
 
+/* Esc ends a drag with the mouse button still down; a drop ends it with the button up. */
+static BOOL drag_cancelled(void) {
+    int button = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+    return ((GetAsyncKeyState(button) | GetAsyncKeyState(VK_ESCAPE)) & 0x8000) != 0;
+}
+
 static int32_t hit_kind(HWND hwnd) {
     POINT pt;
     DWORD_PTR hit = 0;
@@ -93,7 +99,8 @@ static void CALLBACK on_drag_event(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
         if (!visual_rect(hwnd, &g_drag_start)) SetRectEmpty(&g_drag_start);
     } else if (event == EVENT_SYSTEM_MOVESIZEEND && hwnd == g_drag_hwnd) {
         g_drag_flags = (g_drag_flags & OSW_DRAG_STARTED) | OSW_DRAG_ENDED;
-        if (!visual_rect(hwnd, &g_drag_end)) g_drag_end = g_drag_start;
+        /* On a cancel Windows has not put the window back yet, so its current rect is not where it ends up. */
+        if (drag_cancelled() || !visual_rect(hwnd, &g_drag_end)) g_drag_end = g_drag_start;
         GetCursorPos(&g_drag_end_pt);
         g_drag_end_mods = held_mods();
     }
