@@ -197,6 +197,7 @@ pub struct Compositor {
     pub morph_drag: osmund_wm_core.morphglass.MorphDrag
     pub morphglass_on_freedom: bool // `enabled` in morphglass.json; the `morphglass` layout is always on
     pub applied_layout: str
+    pub focused_layer: u32          // on-demand layer surface the user clicked (0 = none)
     pub drm_handle: i32
     pub direct_scanout_active: bool
     pub color_state: osmund_wm_core.dmabuf.OutputColorState
@@ -343,6 +344,7 @@ pub fn Compositor.new(
         morph_drag: osmund_wm_core.morphglass.MorphDrag.free()
         morphglass_on_freedom: true
         applied_layout: ""
+        focused_layer: 0u32
         drm_handle: -1i32
         direct_scanout_active: false
         color_state: osmund_wm_core.dmabuf.OutputColorState.sdr_default()
@@ -617,13 +619,13 @@ pub fn unscale_pos(v: i32, scale_120: u32) -> i32 {
     v * 120i32 / s
 }
 
-/// Fills in a missing destination size (subsurfaces pass 0x0) from the surface's logical size at the output scale.
+/// Returns `(out_w, out_h, clip_w, clip_h)`: a surface is drawn at its own size on the scaled output and clipped to
+/// `dst` (0 = unclipped, for subsurfaces). A buffer from before a resize is cropped, never stretched.
 @inline
-pub fn resolve_dst_size(dst_w: i32, dst_h: i32, logical_w: i32, logical_h: i32, scale_120: u32) -> (i32, i32) {
-    (
-        if dst_w > 0i32 { dst_w } else { std.num.max(scale_px(logical_w, scale_120), 1i32) },
-        if dst_h > 0i32 { dst_h } else { std.num.max(scale_px(logical_h, scale_120), 1i32) },
-    )
+pub fn surface_out_and_clip(dst_w: i32, dst_h: i32, logical_w: i32, logical_h: i32, scale_120: u32) -> (i32, i32, i32, i32) {
+    let ow = std.num.max(scale_px(logical_w, scale_120), 1i32)
+    let oh = std.num.max(scale_px(logical_h, scale_120), 1i32)
+    (ow, oh, if dst_w > 0i32 { dst_w } else { ow }, if dst_h > 0i32 { dst_h } else { oh })
 }
 
 @inline
@@ -1021,6 +1023,19 @@ pub fn Compositor.recompute_layout(mut c: Compositor) {
     }
 }
 
+/// Who receives typing: a top or overlay layer asking for exclusive focus (launcher, password prompt), then an
+/// on-demand layer the user clicked, then the focused window.
+priv fn Compositor.keyboard_target(c: Compositor) -> u32 {
+    let clicked = 0u32
+    let i = c.layers.len()
+    while i > 0u64 {
+        i -= 1u64
+        if c.layers[i].kb_interactivity == 1u32 && c.layers[i].layer >= 2u32 { return c.layers[i].win_id }
+        if c.layers[i].kb_interactivity == 2u32 && c.layers[i].win_id == c.focused_layer { clicked = c.layers[i].win_id }
+    }
+    if clicked != 0u32 { clicked } else { c.focused_win }
+}
+
 pub fn Compositor.apply_layout_to_clients(
     mut c: Compositor,
     mut srv: osmund_wm.wl_server.WlServer,
@@ -1041,7 +1056,7 @@ pub fn Compositor.apply_layout_to_clients(
 
     if fs_win != 0u32 {
         srv.configure_toplevel(fs_win, vp.w, vp.h, true)
-        srv.set_keyboard_focus(fs_win)
+        srv.set_keyboard_focus(c.keyboard_target())
         return
     }
 
@@ -1061,7 +1076,7 @@ pub fn Compositor.apply_layout_to_clients(
         c.recompute_popup_rects(mut srv, true)
     }
     if c.top_grabbed_popup_idx() is .None {
-        srv.set_keyboard_focus(c.focused_win)
+        srv.set_keyboard_focus(c.keyboard_target())
     }
 }
 
@@ -1140,7 +1155,7 @@ priv fn Compositor.restore_focus_after_popup_change(
     if c.top_grabbed_popup_idx() is .Some(pi) {
         srv.set_keyboard_focus_surface(c.popups[pi].client_id, c.popups[pi].surface_id, 0u32)
     } else {
-        srv.set_keyboard_focus(c.focused_win)
+        srv.set_keyboard_focus(c.keyboard_target())
     }
 }
 
@@ -1448,7 +1463,7 @@ pub fn Compositor.handle_backend_event(
                         srv.send_keyboard_modifiers_client(c.session_lock.lock_client_id, c.input.xkb_depressed(), 0u32, c.input.xkb_locked())
                     }
                 } else {
-                    srv.send_keyboard_modifiers(c.focused_win, c.input.xkb_depressed(), 0u32, c.input.xkb_locked())
+                    srv.send_keyboard_modifiers(c.keyboard_target(), c.input.xkb_depressed(), 0u32, c.input.xkb_locked())
                 }
             }
             let kctx = osmund_wm_core.input.KeyMatchCtx {
@@ -1470,8 +1485,9 @@ pub fn Compositor.handle_backend_event(
                 }
                 return
             }
-            if c.focused_win != 0u32 {
-                srv.send_keyboard_key(c.focused_win, now_ms, keycode, pressed)
+            let key_win = c.keyboard_target()
+            if key_win != 0u32 {
+                srv.send_keyboard_key(key_win, now_ms, keycode, pressed)
             }
         }
         .PointerMotionAbs { x, y } => {
@@ -1595,7 +1611,17 @@ pub fn Compositor.handle_backend_event(
                 }
                 if button == 272u32 && c.input.mods == 0u32 && c.try_begin_divider_drag(srv) { return }
                 let hit = c.hit_test_surface(srv, c.input.cursor_x, c.input.cursor_y)
-                if !hit.is_popup && hit.win_id != 0u32 && hit.win_id != c.focused_win {
+                if !hit.is_popup {
+                    let on_layer = 0u32
+                    for li in 0..c.layers.len() {
+                        if c.layers[li].win_id == hit.win_id && c.layers[li].kb_interactivity == 2u32 { on_layer = hit.win_id }
+                    }
+                    if on_layer != c.focused_layer {
+                        c.focused_layer = on_layer
+                        srv.set_keyboard_focus(c.keyboard_target())
+                    }
+                }
+                if !hit.is_popup && c.find_window_meta(hit.win_id) is .Some(_) && hit.win_id != c.focused_win {
                     c.focus_window_id(mut srv, mut ipc, hit.win_id)
                 }
             }
@@ -1764,7 +1790,7 @@ priv fn Compositor.handle_pointer_move(
     }
 
     let hit = c.hit_test_surface(srv, cx, cy)
-    if !hit.is_popup && hit.win_id != 0u32 && hit.win_id != c.focused_win && c.config.follow_mouse == 1i32 && c.top_grabbed_popup_idx() is .None {
+    if !hit.is_popup && c.find_window_meta(hit.win_id) is .Some(_) && hit.win_id != c.focused_win && c.config.follow_mouse == 1i32 && c.top_grabbed_popup_idx() is .None {
         let skip = if c.find_window_meta(hit.win_id) is .Some(mi) { c.windows[mi].no_follow_mouse } else { false }
         if !skip { c.focus_window_id(mut srv, mut ipc, hit.win_id) }
     }
@@ -2000,6 +2026,24 @@ pub fn Compositor.handle_wl_action(
             }
         }
         .LayerSurfaceMap { win_id, pid, layer, ns, w, h, anchor, exclusive_zone, m_top, m_right, m_bottom, m_left, kb_interactivity } => {
+            for i in 0..c.layers.len() {
+                if c.layers[i].win_id == win_id {
+                    // Already mapped: the client changed its size, position or layer (a panel growing to fit its content)
+                    c.layers[i].layer = layer
+                    c.layers[i].width = w
+                    c.layers[i].height = h
+                    c.layers[i].anchor = anchor
+                    c.layers[i].exclusive_zone = exclusive_zone
+                    c.layers[i].m_top = m_top
+                    c.layers[i].m_right = m_right
+                    c.layers[i].m_bottom = m_bottom
+                    c.layers[i].m_left = m_left
+                    c.layers[i].kb_interactivity = kb_interactivity
+                    c.recompute_layers()
+                    c.apply_layout_to_clients(mut srv)
+                    return
+                }
+            }
             let lrule = c.mods.evaluate_layer_rules(c.config.layer_rules, ns)
             c.layers.push(LayerMeta {
                 win_id: win_id, pid: pid, layer: layer, namespace_name: ns.clone()
@@ -2081,7 +2125,7 @@ pub fn Compositor.handle_wl_action(
         .SessionLockUnlock { client_id } => {
             if c.session_lock.unlock(client_id) {
                 c.sync_session_lock_flags(mut srv)
-                srv.set_keyboard_focus(c.focused_win)
+                srv.set_keyboard_focus(c.keyboard_target())
                 c.bg_dirty = true
                 c.damage_dirty = true
             }
@@ -2409,7 +2453,7 @@ priv fn Compositor.blit_single_surface_obj(
                     osmund_wm_core.render.SurfaceTransform.identity()
                 }
                 let (log_w, log_h) = osmund_wm_core.render.surface_logical_size(dbi.width, dbi.height, tf)
-                let (out_w, out_h) = resolve_dst_size(dst_w, dst_h, log_w, log_h, c.output_scale_120())
+                let (out_w, out_h, clip_w, clip_h) = surface_out_and_clip(dst_w, dst_h, log_w, log_h, c.output_scale_120())
                 let _ = osmund_wm.os_unix.PosixScm.blit_linear_dmabuf(
                     dbi.dmabuf_fd,
                     dbi.offset,
@@ -2425,6 +2469,8 @@ priv fn Compositor.blit_single_surface_obj(
                     dst_y,
                     out_w,
                     out_h,
+                    clip_w,
+                    clip_h,
                     opa,
                 )
             }
@@ -2433,14 +2479,14 @@ priv fn Compositor.blit_single_surface_obj(
     }
     if bi.is_single_pixel {
         let (lw, lh) = osmund_wm_core.render.surface_logical_size(1i32, 1i32, bi.transform)
-        let (fw, fh) = resolve_dst_size(dst_w, dst_h, lw, lh, c.output_scale_120())
+        let (_, _, fw, fh) = surface_out_and_clip(dst_w, dst_h, lw, lh, c.output_scale_120())
         osmund_wm_core.render.fill_rect(mut c.fb, c.width, c.height, dst_x, dst_y, fw, fh, bi.single_argb)
         return
     }
     let .Some(pi) = srv.find_pool_index(bi.client_id, bi.pool_obj_id) else { return }
     let src_view = srv.shm_pools[pi].map.view_of()
     let (log_w, log_h) = osmund_wm_core.render.surface_logical_size(bi.width, bi.height, bi.transform)
-    let (out_w, out_h) = resolve_dst_size(dst_w, dst_h, log_w, log_h, c.output_scale_120())
+    let (out_w, out_h, clip_w, clip_h) = surface_out_and_clip(dst_w, dst_h, log_w, log_h, c.output_scale_120())
     osmund_wm_core.render.blit_surface_transformed(
         src_view, mut c.fb, c.width, c.height,
         osmund_wm_core.render.TransformBlitParams {
@@ -2451,8 +2497,10 @@ priv fn Compositor.blit_single_surface_obj(
             format: bi.format
             dst_x: dst_x
             dst_y: dst_y
-            dst_w: out_w
-            dst_h: out_h
+            dst_w: clip_w
+            dst_h: clip_h
+            out_w: out_w
+            out_h: out_h
             dmg_x: dmg_x
             dmg_y: dmg_y
             dmg_w: dmg_w
@@ -5374,8 +5422,9 @@ test "fractional output maps pointer edges to 0 and scales subsurfaces without a
     assert unscale_pos(1199i32, 150u32) == 959i32
     assert unscale_pos(-5i32, 150u32) == -4i32
     assert unscale_pos(77i32, 120u32) == 77i32
-    assert resolve_dst_size(0i32, 0i32, 400i32, 200i32, 150u32) == (500i32, 250i32)
-    assert resolve_dst_size(640i32, 360i32, 400i32, 200i32, 150u32) == (640i32, 360i32)
+    assert surface_out_and_clip(0i32, 0i32, 400i32, 200i32, 150u32) == (500i32, 250i32, 500i32, 250i32)
+    // A buffer from before a resize keeps its size and is cropped to the window
+    assert surface_out_and_clip(300i32, 360i32, 400i32, 200i32, 150u32) == (500i32, 250i32, 300i32, 360i32)
 }
 
 test "Compositor handles layer exclusive zones, Master+Dwindle layouts, and named special workspaces" {
@@ -5560,12 +5609,12 @@ test "Milestones 13-18 wiring: plugins, switchxkblayout, renameworkspace, floati
                     let test_fb = Vec.filled(16u64, 0xFF00_0000u32)
                     let ok_lin = osmund_wm.os_unix.PosixScm.blit_linear_dmabuf(
                         dma_fd, 0u32, 2u32, 2u32, 8u32, osmund_wm_core.dmabuf.DRM_FORMAT_XRGB8888,
-                        osmund_wm_core.dmabuf.DRM_FORMAT_MOD_LINEAR, mut test_fb, 4i32, 4i32, 1i32, 1i32, 2i32, 2i32, 255u8,
+                        osmund_wm_core.dmabuf.DRM_FORMAT_MOD_LINEAR, mut test_fb, 4i32, 4i32, 1i32, 1i32, 2i32, 2i32, 0i32, 0i32, 255u8,
                     )
                     assert ok_lin == 1u32 && test_fb[5u64] == 0xFF33_2211u32 && test_fb[0u64] == 0xFF00_0000u32
                     let bad_mod = osmund_wm.os_unix.PosixScm.blit_linear_dmabuf(
                         dma_fd, 0u32, 2u32, 2u32, 8u32, osmund_wm_core.dmabuf.DRM_FORMAT_XRGB8888,
-                        1u64, mut test_fb, 4i32, 4i32, 0i32, 0i32, 2i32, 2i32, 255u8,
+                        1u64, mut test_fb, 4i32, 4i32, 0i32, 0i32, 2i32, 2i32, 0i32, 0i32, 255u8,
                     )
                     assert bad_mod == 0u32
                     osmund_wm.os_unix.close_raw_fd(dma_fd)
@@ -5936,6 +5985,49 @@ test "MorphGlass with real pointer drags in morphglass and freedom: bridge, fuse
                     }
                 }
             }
+        }
+    }
+}
+
+test "a mapped layer surface follows later size changes, and exclusive or clicked layers get the keyboard" {
+    provide { std.os.Libc } {
+        provide { osmund_wm.os_unix.PosixScm } {
+            let comp = Compositor.new(
+                CompositorInit {
+                    width: 1920i32, height: 1080i32, mon_name: "eDP-1", mon_desc: "t"
+                    refresh_mhz: 60000i32, scale_120: 120u32, config_path: "", home_dir: ""
+                    wl_socket_name: "wayland-ly", hypr_sig: "sig_ly", render_fb: false, draw_cursor_enabled: false
+                },
+                osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark),
+            )
+            let srv = osmund_wm.wl_server.WlServer.dummy_for_test(1920i32, 1080i32)
+            let ipc = osmund_wm.hypr_ipc.IpcServer.disabled()
+            comp.handle_wl_action(mut srv, mut ipc, .ToplevelNew { win_id: 1u32, title: "w", app_id: "app", pid: 1i32 })
+            assert comp.keyboard_target() == 1u32
+
+            // A panel opens 8px tall, then grows once its content has loaded
+            comp.handle_wl_action(mut srv, mut ipc, .LayerSurfaceMap {
+                win_id: 9u32, pid: 2i32, layer: 3u32, ns: "obuntu-panel", w: 400u32, h: 8u32, anchor: 9u32, exclusive_zone: 0i32
+                m_top: 10i32, m_right: 10i32, m_bottom: 0i32, m_left: 0i32, kb_interactivity: 0u32
+            })
+            assert comp.layers.len() == 1u64 && comp.layers[0u64].rect.h == 8i32 && comp.keyboard_target() == 1u32
+            comp.handle_wl_action(mut srv, mut ipc, .LayerSurfaceMap {
+                win_id: 9u32, pid: 2i32, layer: 3u32, ns: "obuntu-panel", w: 400u32, h: 600u32, anchor: 9u32, exclusive_zone: 0i32
+                m_top: 10i32, m_right: 10i32, m_bottom: 0i32, m_left: 0i32, kb_interactivity: 1u32
+            })
+            assert comp.layers.len() == 1u64
+            assert comp.layers[0u64].rect == osmund_wm_core.layout.Rect { x: 1510i32, y: 10i32, w: 400i32, h: 600i32 }
+            assert comp.keyboard_target() == 9u32
+
+            // On-demand: only while it is the layer the user clicked
+            comp.layers[0u64].kb_interactivity = 2u32
+            assert comp.keyboard_target() == 1u32
+            comp.focused_layer = 9u32
+            assert comp.keyboard_target() == 9u32
+            comp.handle_wl_action(mut srv, mut ipc, .LayerSurfaceDestroy { win_id: 9u32 })
+            assert comp.keyboard_target() == 1u32
+            ipc.destroy()
+            srv.destroy()
         }
     }
 }

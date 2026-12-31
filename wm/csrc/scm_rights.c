@@ -778,6 +778,7 @@ uint32_t osw_sys_blit_linear_dmabuf(int32_t dmabuf_fd,
                                     int32_t fb_w, int32_t fb_h,
                                     int32_t dst_x, int32_t dst_y,
                                     int32_t dst_w, int32_t dst_h,
+                                    int32_t clip_w, int32_t clip_h,
                                     uint8_t opa) {
     if (modifier != 0ULL || dmabuf_fd < 0 || !dst_fb) return 0u;
     if (src_w == 0u || src_h == 0u || src_stride < src_w * 4u) return 0u;
@@ -816,8 +817,8 @@ uint32_t osw_sys_blit_linear_dmabuf(int32_t dmabuf_fd,
     int32_t out_h = dst_h > 0 ? dst_h : (int32_t)src_h;
     int32_t x0 = dst_x < 0 ? 0 : dst_x;
     int32_t y0 = dst_y < 0 ? 0 : dst_y;
-    int32_t x1 = dst_x + out_w;
-    int32_t y1 = dst_y + out_h;
+    int32_t x1 = dst_x + (clip_w > 0 && clip_w < out_w ? clip_w : out_w);
+    int32_t y1 = dst_y + (clip_h > 0 && clip_h < out_h ? clip_h : out_h);
     if (x1 > fb_w) x1 = fb_w;
     if (y1 > fb_h) y1 = fb_h;
 
@@ -837,6 +838,15 @@ uint32_t osw_sys_blit_linear_dmabuf(int32_t dmabuf_fd,
         const uint8_t *row0 = src_base + (size_t)sy * src_stride;
         const uint8_t *row1 = sy + 1u < src_h ? row0 + src_stride : row0;
         uint32_t *drow = dst_fb + (size_t)dy * (size_t)fb_w;
+        if (!scaled && !has_alpha && !swap_rb && opa == 255u && x1 > x0) {
+            const uint8_t *sp = row0 + (size_t)(x0 - dst_x) * 4u;
+            for (int32_t i = 0; i < x1 - x0; i++) {
+                uint32_t px;
+                memcpy(&px, sp + (size_t)i * 4u, 4u);
+                drow[x0 + i] = px | 0xFF000000u;
+            }
+            continue;
+        }
         for (int32_t dx = x0; dx < x1; dx++) {
             int64_t u = (int64_t)(dx - dst_x) * step_x + (scaled ? step_x / 2 - 32768 : 0);
             u = u < 0 ? 0 : (u > max_u ? max_u : u);
