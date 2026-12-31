@@ -326,6 +326,10 @@ priv fn run_mcp_bench(iters: u64) needs { std.sys.Stdio } fails { std.sys.IoErro
 
 /// Opens the requested backend. `.None` means a real session was asked for and cannot run: the caller must exit with an
 /// error, so the login falls back to another desktop instead of sitting on a black screen.
+priv fn process_name(pid: i32) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text("/proc/$pid/comm")?.trim().clone() } catch { _ => "unknown" }
+}
+
 priv fn open_selected_backend(cli: CliConfig, runtime_dir: str) -> Option<osmund_wm.backend.DisplayBackend> needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let host_wl = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
     let want_drm = cli.backend == "drm" || (cli.backend == "auto" && host_wl.is_empty())
@@ -562,6 +566,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
             let exit_code = 0u8
             while comp.running {
                 if osmund_wm.os_unix.PosixScm.quit_requested() != 0u32 {
+                    // Otherwise a session that someone else stopped looks like one that vanished
+                    let from = osmund_wm.os_unix.PosixScm.quit_sender()
+                    std.sys.Stdio.eprintln("osmund-wm: stopping, signal ${osmund_wm.os_unix.PosixScm.quit_signal()} from process $from (${process_name(from)})")
                     comp.running = false
                     break
                 }
@@ -739,6 +746,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                     }
                 }
                 srv.flush_all()
+            }
+
+            if exit_code == 0u8 && osmund_wm.os_unix.PosixScm.quit_requested() == 0u32 {
+                std.sys.Stdio.eprintln("osmund-wm: stopping, asked to by `dispatch exit` or by closing its window")
             }
 
             if !cli.dump_ppm.is_empty() {

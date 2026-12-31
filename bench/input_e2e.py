@@ -94,7 +94,7 @@ def main() -> int:
         os.chmod(rt, 0o700)
         env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE")}
         env.update(XDG_RUNTIME_DIR=rt, HOME=rt)
-        wm = subprocess.Popen([WM, "--backend", "headless", "--width", str(W), "--height", str(H)], env=env, stdout=subprocess.PIPE, text=True)
+        wm = subprocess.Popen([WM, "--backend", "headless", "--width", str(W), "--height", str(H)], env=env, stdout=subprocess.PIPE, stderr=open(f"{rt}/err", "w"), text=True)
         try:
             ready = wm.stdout.readline()
             path = f"{rt}/" + re.search(r"socket=(\S*)", ready).group(1)
@@ -298,6 +298,8 @@ def main() -> int:
         finally:
             wm.send_signal(signal.SIGTERM)
             wm.wait(5)
+        said = Path(f"{rt}/err").read_text()
+        check("it says who stopped it", f"signal 15 from process {os.getpid()} (python3" in said, said)
     print("FAILED: " + ", ".join(failures) if failures else "input: all checks passed")
     return 1 if failures else 0
 
