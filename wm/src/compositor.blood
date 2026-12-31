@@ -1315,6 +1315,8 @@ priv fn hit_test_surface_tree(
         }
     }
 
+    // Outside its input region a surface is click-through: what is underneath gets the event
+    let takes_input = srv.clients[ci].surfaces[si].input_region.contains(px - origin_x, py - origin_y)
     let slen = srv.clients[ci].surfaces[si].current_sub_stack.len()
     if slen > 1u64 {
         let k = slen
@@ -1322,7 +1324,7 @@ priv fn hit_test_surface_tree(
             k -= 1u64
             let entry_id = srv.clients[ci].surfaces[si].current_sub_stack[k]
             if entry_id == surf_id {
-                if sw > 0i32 && sh > 0i32 && px >= origin_x && px < origin_x + sw && py >= origin_y && py < origin_y + sh {
+                if takes_input && sw > 0i32 && sh > 0i32 && px >= origin_x && px < origin_x + sw && py >= origin_y && py < origin_y + sh {
                     return .Some(SurfaceHit { win_id: win_id, client_id: client_id, surface_id: surf_id, local_x: px - origin_x, local_y: py - origin_y, is_popup: is_popup })
                 }
             } else if srv.find_surface_idx_on_client(client_id, entry_id) is .Some((_, csi)) {
@@ -1336,13 +1338,29 @@ priv fn hit_test_surface_tree(
         return .None
     }
 
-    if sw > 0i32 && sh > 0i32 && px >= origin_x && px < origin_x + sw && py >= origin_y && py < origin_y + sh {
+    if takes_input && sw > 0i32 && sh > 0i32 && px >= origin_x && px < origin_x + sw && py >= origin_y && py < origin_y + sh {
         return .Some(SurfaceHit { win_id: win_id, client_id: client_id, surface_id: surf_id, local_x: px - origin_x, local_y: py - origin_y, is_popup: is_popup })
     }
     .None
 }
 
 /// Top-to-bottom surface tree hit-test across popups (incl. subsurfaces), floating windows, tiled windows, and layers.
+/// The surface of one layer band under a point, topmost (last mapped) first.
+priv fn Compositor.hit_test_layers(c: Compositor, srv: osmund_wm.wl_server.WlServer, band: u32, px: i32, py: i32) -> Option<SurfaceHit> {
+    let i = c.layers.len()
+    while i > 0u64 {
+        i -= 1u64
+        let l = c.layers[i]
+        if l.layer != band { continue }
+        if srv.find_win_surface(l.win_id) is .Some((cid, sid)) {
+            if hit_test_surface_tree(srv, cid, sid, l.win_id, l.rect.x, l.rect.y, l.rect.w, l.rect.h, px, py, false, 0u32) is .Some(h) {
+                return .Some(h)
+            }
+        }
+    }
+    .None
+}
+
 priv fn Compositor.hit_test_surface(
     c: Compositor,
     srv: osmund_wm.wl_server.WlServer,
@@ -1359,7 +1377,11 @@ priv fn Compositor.hit_test_surface(
         }
     }
 
-    // 2. Floating & pinned windows (topmost last -> reverse scan)
+    // 2. Overlay and Top layers, drawn above every window
+    if c.hit_test_layers(srv, 3u32, px, py) is .Some(h) { return h }
+    if c.hit_test_layers(srv, 2u32, px, py) is .Some(h) { return h }
+
+    // 3. Floating & pinned windows (topmost last -> reverse scan)
     let cur_ws = c.ws_idx().to_u32()
     let b = c.config.palette.border_size
     let wi = c.windows.len()
@@ -1381,7 +1403,7 @@ priv fn Compositor.hit_test_surface(
         }
     }
 
-    // 3. Tiled windows (including any subsurfaces extending outside/inside parent rect!)
+    // 4. Tiled windows (including any subsurfaces extending outside/inside parent rect!)
     for ti in 0..c.tiled.len() {
         let r = c.tiled[ti]
         if srv.find_win_surface(r.win_id) is .Some((cid, sid)) {
@@ -1393,20 +1415,9 @@ priv fn Compositor.hit_test_surface(
         }
     }
 
-    // 4. Layer-shell surfaces (Overlay -> Top -> Bottom -> Background)
-    for band_rev in 0..4u32 {
-        let band = 3u32 - band_rev
-        for li in 0..c.layers.len() {
-            let l = c.layers[li]
-            if l.layer == band {
-                if srv.find_win_surface(l.win_id) is .Some((cid, sid)) {
-                    if hit_test_surface_tree(srv, cid, sid, l.win_id, l.rect.x, l.rect.y, l.rect.w, l.rect.h, px, py, false, 0u32) is .Some(h) {
-                        return h
-                    }
-                }
-            }
-        }
-    }
+    // 5. Bottom and Background layers, underneath the windows
+    if c.hit_test_layers(srv, 1u32, px, py) is .Some(h) { return h }
+    if c.hit_test_layers(srv, 0u32, px, py) is .Some(h) { return h }
 
     SurfaceHit { win_id: 0u32, client_id: 0u32, surface_id: 0u32, local_x: 0i32, local_y: 0i32, is_popup: false }
 }
@@ -1448,83 +1459,8 @@ pub fn Compositor.handle_backend_event(
             c.retry = osmund_wm_core.pipeline.OutputRetryState.new()
         }
         .Key { keycode, pressed } => {
-            let now_ns = std.perf.now_ns()
-            c.notify_user_activity(mut srv, now_ns)
-            if c.config.ai_mcp_enabled && pressed && keycode == 1u32 {
-                // Only active when AI MCP is turned on: KEY_ESC double-tap within 600ms engages TakeoverGate!
-                if c.takeover.record_escape(now_ns) {
-                    ipc.broadcast_event("takeover>>escape_double_press")
-                }
-            }
-            let mod_changed = c.input.update_modifier(keycode, pressed)
-            srv.kbd_depressed = c.input.xkb_depressed()
-            srv.kbd_locked = c.input.xkb_locked()
-            // Ctrl+Alt+F1..F12 hardware VT switch (Milestone 16)
-            let ctrl_alt = osmund_wm_core.hypr_config.MOD_CTRL | osmund_wm_core.hypr_config.MOD_ALT
-            if pressed && (c.input.mods & ctrl_alt) == ctrl_alt {
-                let vt_num = if keycode >= 59u32 && keycode <= 68u32 {
-                    (keycode - 58u32).to_i32()
-                } else if keycode == 87u32 {
-                    11i32
-                } else if keycode == 88u32 {
-                    12i32
-                } else {
-                    0i32
-                }
-                if vt_num >= 1i32 && vt_num <= 12i32 {
-                    c.vt_request = vt_num.to_u32()
-                    return
-                }
-            }
-
-            let is_locked = c.session_lock.is_locked()
-            // Popup grab stack: Escape dismisses topmost grabbed popup; other keys route to grabbed popup!
-            if !is_locked {
-                if c.top_grabbed_popup_idx() is .Some(pi) {
-                    if pressed && keycode == 1u32 {
-                        let _ = c.dismiss_top_grabbed_popup(mut srv)
-                        return
-                    }
-                    let pcid = c.popups[pi].client_id
-                    if mod_changed {
-                        srv.send_keyboard_modifiers_client(pcid, c.input.xkb_depressed(), 0u32, c.input.xkb_locked())
-                    }
-                    srv.send_keyboard_key_client(pcid, now_ms, keycode, pressed)
-                    return
-                }
-            }
-            if mod_changed {
-                if is_locked {
-                    if c.session_lock.state == .LockedActive && c.session_lock.lock_client_id != 0u32 {
-                        srv.send_keyboard_modifiers_client(c.session_lock.lock_client_id, c.input.xkb_depressed(), 0u32, c.input.xkb_locked())
-                    }
-                } else {
-                    srv.send_keyboard_modifiers(c.keyboard_target(), c.input.xkb_depressed(), 0u32, c.input.xkb_locked())
-                }
-            }
-            let kctx = osmund_wm_core.input.KeyMatchCtx {
-                mods: c.input.mods
-                keycode: keycode
-                pressed: pressed
-                session_locked: is_locked
-            }
-            if osmund_wm_core.input.match_keybind(c.config.binds, kctx, c.input.active_submap) is .Some(bi) {
-                let disp = c.config.binds[bi].dispatcher.clone()
-                let arg = c.config.binds[bi].arg.clone()
-                let _ = c.run_dispatcher(mut srv, mut ipc, disp, arg)
-                return
-            }
-            if is_locked {
-                // Fail-closed: NEVER deliver keys to normal windows while locked!
-                if c.session_lock.state == .LockedActive && c.session_lock.lock_client_id != 0u32 {
-                    srv.send_keyboard_key_client(c.session_lock.lock_client_id, now_ms, keycode, pressed)
-                }
-                return
-            }
-            let key_win = c.keyboard_target()
-            if key_win != 0u32 {
-                srv.send_keyboard_key(key_win, now_ms, keycode, pressed)
-            }
+            srv.use_keymap(0u64)
+            c.handle_key(mut srv, mut ipc, keycode, pressed, now_ms)
         }
         .PointerMotionAbs { x, y } => {
             c.pointer_to_logical(mut srv, mut ipc, unscale_pos(x, c.output_scale_120()), unscale_pos(y, c.output_scale_120()), now_ms)
@@ -1721,6 +1657,103 @@ pub fn Compositor.handle_backend_event(
                 }
             }
         }
+    }
+}
+
+/// The client typing goes to right now: the lock screen, a popup holding the keyboard, or the keyboard target.
+priv fn Compositor.keyboard_client(c: Compositor, srv: osmund_wm.wl_server.WlServer) -> u32 {
+    if c.session_lock.is_locked() {
+        return if c.session_lock.state == .LockedActive { c.session_lock.lock_client_id } else { 0u32 }
+    }
+    if c.top_grabbed_popup_idx() is .Some(pi) { return c.popups[pi].client_id }
+    if srv.find_win_surface(c.keyboard_target()) is .Some((cid, _)) { cid } else { 0u32 }
+}
+
+/// One key from a hardware keyboard, or from a virtual one with the same keycodes.
+priv fn Compositor.handle_key(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+    mut ipc: osmund_wm.hypr_ipc.IpcServer,
+    keycode: u32,
+    pressed: bool,
+    now_ms: u32,
+) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    let now_ns = std.perf.now_ns()
+    c.notify_user_activity(mut srv, now_ns)
+    if c.config.ai_mcp_enabled && pressed && keycode == 1u32 {
+        // Only active when AI MCP is turned on: KEY_ESC double-tap within 600ms engages TakeoverGate!
+        if c.takeover.record_escape(now_ns) {
+            ipc.broadcast_event("takeover>>escape_double_press")
+        }
+    }
+    let mod_changed = c.input.update_modifier(keycode, pressed)
+    srv.kbd_depressed = c.input.xkb_depressed()
+    srv.kbd_locked = c.input.xkb_locked()
+    // Ctrl+Alt+F1..F12 hardware VT switch (Milestone 16)
+    let ctrl_alt = osmund_wm_core.hypr_config.MOD_CTRL | osmund_wm_core.hypr_config.MOD_ALT
+    if pressed && (c.input.mods & ctrl_alt) == ctrl_alt {
+        let vt_num = if keycode >= 59u32 && keycode <= 68u32 {
+            (keycode - 58u32).to_i32()
+        } else if keycode == 87u32 {
+            11i32
+        } else if keycode == 88u32 {
+            12i32
+        } else {
+            0i32
+        }
+        if vt_num >= 1i32 && vt_num <= 12i32 {
+            c.vt_request = vt_num.to_u32()
+            return
+        }
+    }
+
+    let is_locked = c.session_lock.is_locked()
+    // Popup grab stack: Escape dismisses topmost grabbed popup; other keys route to grabbed popup!
+    if !is_locked {
+        if c.top_grabbed_popup_idx() is .Some(pi) {
+            if pressed && keycode == 1u32 {
+                let _ = c.dismiss_top_grabbed_popup(mut srv)
+                return
+            }
+            let pcid = c.popups[pi].client_id
+            if mod_changed {
+                srv.send_keyboard_modifiers_client(pcid, c.input.xkb_depressed(), 0u32, c.input.xkb_locked())
+            }
+            srv.send_keyboard_key_client(pcid, now_ms, keycode, pressed)
+            return
+        }
+    }
+    if mod_changed {
+        if is_locked {
+            if c.session_lock.state == .LockedActive && c.session_lock.lock_client_id != 0u32 {
+                srv.send_keyboard_modifiers_client(c.session_lock.lock_client_id, c.input.xkb_depressed(), 0u32, c.input.xkb_locked())
+            }
+        } else {
+            srv.send_keyboard_modifiers(c.keyboard_target(), c.input.xkb_depressed(), 0u32, c.input.xkb_locked())
+        }
+    }
+    let kctx = osmund_wm_core.input.KeyMatchCtx {
+        mods: c.input.mods
+        keycode: keycode
+        pressed: pressed
+        session_locked: is_locked
+    }
+    if osmund_wm_core.input.match_keybind(c.config.binds, kctx, c.input.active_submap) is .Some(bi) {
+        let disp = c.config.binds[bi].dispatcher.clone()
+        let arg = c.config.binds[bi].arg.clone()
+        let _ = c.run_dispatcher(mut srv, mut ipc, disp, arg)
+        return
+    }
+    if is_locked {
+        // Fail-closed: NEVER deliver keys to normal windows while locked!
+        if c.session_lock.state == .LockedActive && c.session_lock.lock_client_id != 0u32 {
+            srv.send_keyboard_key_client(c.session_lock.lock_client_id, now_ms, keycode, pressed)
+        }
+        return
+    }
+    let key_win = c.keyboard_target()
+    if key_win != 0u32 {
+        srv.send_keyboard_key(key_win, now_ms, keycode, pressed)
     }
 }
 
@@ -2262,8 +2295,23 @@ pub fn Compositor.handle_wl_action(
                 let _ = osmund_wm.os_unix.PosixScm.drm_set_gamma(c.drm_handle, srv.gamma_r, srv.gamma_g, srv.gamma_b)
             }
         }
-        .VirtualKey { keycode, pressed } => {
-            c.handle_backend_event(mut srv, mut ipc, .Key { keycode: keycode, pressed: pressed })
+        .VirtualKey { keycode, pressed, keymap, standard } => {
+            if standard {
+                srv.use_keymap(keymap)
+                c.handle_key(mut srv, mut ipc, keycode, pressed, (std.perf.now_ns() / 1_000_000u64).to_u32())
+            } else {
+                // Its keycodes mean something else to us, so no key bindings: deliver them with the keymap that explains them
+                srv.use_keymap(keymap)
+                let cid = c.keyboard_client(srv)
+                if cid != 0u32 { srv.send_keyboard_key_client(cid, (std.perf.now_ns() / 1_000_000u64).to_u32(), keycode, pressed) }
+            }
+        }
+        .VirtualModifiers { depressed, latched, locked, keymap } => {
+            srv.use_keymap(keymap)
+            c.input.mods = osmund_wm_core.input.mods_from_xkb(depressed)
+            srv.kbd_depressed = depressed
+            let cid = c.keyboard_client(srv)
+            if cid != 0u32 { srv.send_keyboard_modifiers_client(cid, depressed, latched, locked) }
         }
         .VirtualPointerMotion { dx, dy, abs, x, y } => {
             if abs {

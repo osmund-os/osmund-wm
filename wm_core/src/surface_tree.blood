@@ -638,3 +638,43 @@ test "wl_data_device DragSession state machine: accept/drop/finish and unaccepte
     assert !dnd.perform_drop()
     assert !dnd.active && !dnd.drop_performed && dnd.source_client_id == 0u32
 }
+
+/// One `wl_region.add` or `subtract`.
+@derive(Copy)
+pub struct RegionOp {
+    pub add: bool
+    pub rect: osmund_wm_core.layout.Rect
+}
+
+/// The part of a surface that takes pointer input (`wl_surface.set_input_region`), in surface coordinates.
+pub struct InputRegion {
+    pub everywhere: bool        // the default: the whole surface, and beyond its current size
+    pub ops: Vec<RegionOp>
+}
+
+pub fn InputRegion.whole_surface() -> InputRegion {
+    InputRegion { everywhere: true, ops: Vec.new() }
+}
+
+/// The last operation covering a point decides; an empty region takes no input at all.
+@budget(max_heap_allocs: 0)
+pub fn InputRegion.contains(r: InputRegion, x: i32, y: i32) -> bool {
+    if r.everywhere { return true }
+    let i = r.ops.len()
+    while i > 0u64 {
+        i -= 1u64
+        if r.ops[i].rect.contains(x, y) { return r.ops[i].add }
+    }
+    false
+}
+
+test "input regions: whole surface by default, empty takes nothing, subtract cuts a hole" {
+    let whole = InputRegion.whole_surface()
+    assert whole.contains(5i32, 5i32)
+    let r = InputRegion { everywhere: false, ops: Vec.new() }
+    assert !r.contains(0i32, 0i32)
+    r.ops.push(RegionOp { add: true, rect: osmund_wm_core.layout.Rect { x: 10i32, y: 10i32, w: 100i32, h: 50i32 } })
+    r.ops.push(RegionOp { add: false, rect: osmund_wm_core.layout.Rect { x: 20i32, y: 20i32, w: 10i32, h: 10i32 } })
+    assert r.contains(10i32, 10i32) && r.contains(109i32, 59i32) && !r.contains(110i32, 59i32) && !r.contains(9i32, 10i32)
+    assert !r.contains(25i32, 25i32) && r.contains(30i32, 25i32)
+}

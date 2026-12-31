@@ -201,7 +201,9 @@ pub enum WlAction {
     PointerConstraintClear { client_id: u32, surface_id: u32 }
     ImeUpdate { client_id: u32, active: bool, surrounding: str, purpose: u32 }
     GammaLutApplied
-    VirtualKey { keycode: u32, pressed: bool }
+    /// `keymap` = 0: our own. `standard`: its keycodes are the usual evdev ones, so key bindings can match them.
+    VirtualKey { keycode: u32, pressed: bool, keymap: u64, standard: bool }
+    VirtualModifiers { depressed: u32, latched: u32, locked: u32, keymap: u64 }
     VirtualPointerMotion { dx: i32, dy: i32, abs: bool, x: i32, y: i32 }
     VirtualPointerButton { button: u32, pressed: bool }
     ActivateWindow { win_id: u32 }
@@ -435,7 +437,9 @@ pub struct SurfaceState {
     pub fractional_scale_obj_id: u32
     pub last_sent_scale_120: u32
     pub entered_output: bool
-    pub commit_serial: u64          // changes whenever the surface's pixels may have changed
+    pub commit_serial: u64          // changes whenever the surface's pixels may have changed; unique per client
+    pub input_region: osmund_wm_core.surface_tree.InputRegion
+    pub pending_input: Option<osmund_wm_core.surface_tree.InputRegion>
     pub attach_dx: i32
     pub attach_dy: i32
     pub tearing_hint: bool
@@ -508,6 +512,23 @@ pub struct DataSourceRecord {
     pub mimes: Vec<str>
 }
 
+priv const KEYMAP_UNKNOWN: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+pub struct RegionRecord {
+    pub id: u32
+    pub ops: Vec<osmund_wm_core.surface_tree.RegionOp>
+}
+
+/// A `zwp_virtual_keyboard_v1` and the keymap it uploaded.
+@derive(Copy)
+pub struct VirtualKeyboardRecord {
+    pub id: u32
+    pub keymap: u64                 // (client << 32) | upload count; 0 = none yet
+    pub fd: i32
+    pub size: u32
+    pub standard: bool
+}
+
 pub struct WlClient {
     pub id: u32
     pub raw_fd: i32
@@ -543,6 +564,11 @@ pub struct WlClient {
     pub compositor_ver: u32
     pub next_server_id: u32
     pub buffer_count: u32
+    pub commit_count: u64
+    pub regions: Vec<RegionRecord>
+    pub virtual_keyboards: Vec<VirtualKeyboardRecord>
+    pub keymap_uploads: u32
+    pub keymap: u64                 // which keymap its keyboards last received (KEYMAP_UNKNOWN = send it again)
     pub dmabuf_formats: Vec<(u32, u64)>
 }
 
@@ -586,6 +612,11 @@ pub fn WlClient.new(id: u32, raw_fd: i32, pid: i32) -> WlClient {
         compositor_ver: 0u32
         next_server_id: 0xFF00_0000u32
         buffer_count: 0u32
+        commit_count: 0u64
+        regions: Vec.new()
+        virtual_keyboards: Vec.new()
+        keymap_uploads: 0u32
+        keymap: 0u64
         dmabuf_formats: cpu_dmabuf_formats()
     }
 }
@@ -738,6 +769,7 @@ pub struct WlServer {
     pub focused_client_id: u32
     pub kbd_depressed: u32          // current modifiers, sent to whichever client gains focus
     pub kbd_locked: u32
+    pub keymap: u64                 // keymap of the keys being sent (0 = the hardware keyboard's)
     pub focused_surface_id: u32
     pub pointer_win: u32
     pub pointer_client_id: u32
@@ -831,6 +863,7 @@ pub fn WlServer.create(
         next_serial: 1u32
         focused_win: 0u32
         focused_client_id: 0u32
+        keymap: 0u64
         kbd_depressed: 0u32
         kbd_locked: 0u32
         focused_surface_id: 0u32
@@ -877,6 +910,7 @@ pub fn WlServer.dummy_for_test(width: i32, height: i32) -> WlServer {
         next_serial: 1u32
         focused_win: 0u32
         focused_client_id: 0u32
+        keymap: 0u64
         kbd_depressed: 0u32
         kbd_locked: 0u32
         focused_surface_id: 0u32
@@ -979,7 +1013,24 @@ pub fn WlServer.flush_all(mut s: WlServer) needs { osmund_wm.os_unix.PosixScm } 
 }
 
 @inline
+priv fn drop_id(mut ids: Vec<u32>, id: u32) {
+    for i in 0..ids.len() {
+        if ids[i] == id {
+            let _ = try { let _ = ids.remove(i)?; true } catch { _ => false }
+            return
+        }
+    }
+}
+
+/// Tells the client an id is free. It may reuse the id at once, so forget every list that would still send events to it.
 priv fn send_delete_id(mut c: WlClient, obj_id: u32) {
+    drop_id(mut c.pointers, obj_id)
+    drop_id(mut c.keyboards, obj_id)
+    drop_id(mut c.outputs, obj_id)
+    drop_id(mut c.data_devices, obj_id)
+    drop_id(mut c.ctrl_devices, obj_id)
+    drop_id(mut c.relative_pointers, obj_id)
+    drop_id(mut c.lock_notifications, obj_id)
     let h = osmund_wm.wl_wire.begin_msg(mut c.out_buf, 1u32, 1u16)
     c.out_buf.push_u32_le(obj_id)
     osmund_wm.wl_wire.finish_msg(mut c.out_buf, h, 1u16)
@@ -1101,6 +1152,24 @@ priv fn send_keymap_msg(mut c: WlClient, kbd_id: u32) needs { osmund_wm.os_unix.
     let fds: [i32; 1] = [mfd]
     let _ = osmund_wm.os_unix.PosixScm.send_with_fds(c.raw_fd, msg.view_of(), fds)
     osmund_wm.os_unix.close_raw_fd(mfd)
+}
+
+/// True when a keymap uses the evdev keycodes we use (`<AE01> = 10`), as full keymaps do. `wtype` numbers its own keys.
+priv fn keymap_has_evdev_codes(fd: i32, size: u32) -> bool needs { std.os.Libc } {
+    let buf: Vec<u8> = Vec.filled(std.num.min(size, 65536u32).to_u64(), 0u8)
+    let n = try { std.os.Libc.pread(fd, mut buf, 0i64)? } catch { _ => 0i64 }
+    if n <= 0i64 { return false }
+    let text = try { std.text.from_utf8_slice(buf[0u64..n.to_u64()])? } catch { _ => "" }
+    evdev_keycodes(text)
+}
+
+priv fn evdev_keycodes(text: str) -> bool {
+    let at = text.find("<AE01>") ?? text.len()
+    if at + 6u64 >= text.len() { return false }
+    let rest = text[at + 6u64..text.len()]
+    let end = rest.find(";") ?? 0u64
+    let eq = rest.find("=") ?? end
+    eq < end && rest[eq + 1u64..end].trim() == "10"
 }
 
 priv fn find_surface_idx(c: WlClient, surf_obj_id: u32) -> Option<u64> {
@@ -1551,6 +1620,8 @@ priv fn dispatch_compositor(mut c: WlClient, opcode: u16, payload: [u8]) {
                 last_sent_scale_120: 0u32
                 entered_output: false
                 commit_serial: 0u64
+                input_region: osmund_wm_core.surface_tree.InputRegion.whole_surface()
+                pending_input: .None
                 attach_dx: 0i32
                 attach_dy: 0i32
                 tearing_hint: false
@@ -1578,7 +1649,10 @@ priv fn dispatch_compositor(mut c: WlClient, opcode: u16, payload: [u8]) {
             })
         }
     } else if opcode == 1u16 {
-        if r.u32(payload) is .Some(rid) { c.objects.insert(rid, .Region) }
+        if r.u32(payload) is .Some(rid) {
+            c.objects.insert(rid, .Region)
+            c.regions.push(RegionRecord { id: rid, ops: Vec.new() })
+        }
     }
 }
 
@@ -1624,7 +1698,11 @@ priv fn advance_release(mut c: WlClient, si: u64, from_cache: bool) {
 /// pending positions, z-order stacking, and cached commits for all child subsurfaces.
 priv fn apply_surface_commit_recursive(mut c: WlClient, si: u64, from_cache: bool, depth: u32) {
     if depth >= 16u32 { return }
-    c.surfaces[si].commit_serial += 1u64
+    c.commit_count += 1u64
+    c.surfaces[si].commit_serial = c.commit_count
+    if !from_cache || c.surfaces[si].pending_input is .Some(_) {
+        if std.mem.replace(mut c.surfaces[si].pending_input, .None) is .Some(ir) { c.surfaces[si].input_region = move ir }
+    }
     if from_cache {
         if c.surfaces[si].cached_has_buf {
             let nb = c.surfaces[si].cached_buf_id
@@ -1731,9 +1809,15 @@ priv fn dispatch_surface(
                 osmund_wm_core.surface_tree.stack_remove(mut c.surfaces[pi].pending_sub_stack, obj_id)
                 osmund_wm_core.surface_tree.stack_remove(mut c.surfaces[pi].current_sub_stack, obj_id)
             }
-            c.surfaces[si].is_subsurface = false
-            c.surfaces[si].parent_surface_id = 0u32
         }
+        // Whatever role it still had goes with it, and so does its record: the id may be a new surface next
+        let wid = c.surfaces[si].win_id
+        if wid != 0u32 && c.surfaces[si].has_toplevel { actions.push(.ToplevelDestroy { win_id: wid }) }
+        if wid != 0u32 && c.surfaces[si].has_layer { actions.push(.LayerSurfaceDestroy { win_id: wid }) }
+        for k in 0..c.surfaces.len() {
+            if c.surfaces[k].parent_surface_id == obj_id { c.surfaces[k].parent_surface_id = 0u32 }
+        }
+        let _ = try { let _ = c.surfaces.remove(si)?; true } catch { _ => false }
         let _ = c.objects.remove(obj_id)
         send_delete_id(mut c, obj_id)
     } else if opcode == 1u16 {
@@ -1774,6 +1858,16 @@ priv fn dispatch_surface(
             c.objects.insert(cb_id, .Callback)
             c.surfaces[si].pending_frame_cbs.push(cb_id)
         }
+    } else if opcode == 5u16 {
+        // set_input_region(object? region): a snapshot, applied at the next commit. Null = the whole surface.
+        let rid = r.u32(payload) ?? 0u32
+        let ir = osmund_wm_core.surface_tree.InputRegion { everywhere: rid == 0u32, ops: Vec.new() }
+        for i in 0..c.regions.len() {
+            if c.regions[i].id == rid {
+                for k in 0..c.regions[i].ops.len() { ir.ops.push(c.regions[i].ops[k]) }
+            }
+        }
+        c.surfaces[si].pending_input = .Some(move ir)
     } else if opcode == 7u16 {
         // set_buffer_transform(int transform)
         if r.i32(payload) is .Some(tr) {
@@ -1963,6 +2057,8 @@ priv fn dispatch_seat(mut c: WlClient, sc: ServerCounters, obj_id: u32, opcode: 
             c.objects.insert(kid, .Keyboard)
             c.keyboards.push(kid)
             send_keymap_msg(mut c, kid)
+            // The others may be on a virtual keyboard's keymap: bring them all in line at the next key
+            if c.keymap != 0u64 { c.keymap = KEYMAP_UNKNOWN }
             let hr = osmund_wm.wl_wire.begin_msg(mut c.out_buf, kid, 5u16)
             c.out_buf.push_u32_le(sc.repeat_rate.to_u32())
             c.out_buf.push_u32_le(sc.repeat_delay.to_u32())
@@ -2202,7 +2298,7 @@ priv fn dispatch_xdg_and_ext(
     obj_id: u32,
     opcode: u16,
     payload: [u8],
-) {
+) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     let r = osmund_wm.wl_wire.Reader.new()
     match kind {
         .XdgWmBase => {
@@ -2812,16 +2908,47 @@ priv fn dispatch_xdg_and_ext(
         .VirtualKeyboardMgr => {
             if opcode == 0u16 {
                 let _ = r.u32(payload) // seat
-                if r.u32(payload) is .Some(vkid) { c.objects.insert(vkid, .VirtualKeyboard) }
+                if r.u32(payload) is .Some(vkid) {
+                    c.objects.insert(vkid, .VirtualKeyboard)
+                    c.virtual_keyboards.push(VirtualKeyboardRecord { id: vkid, keymap: 0u64, fd: -1i32, size: 0u32, standard: true })
+                }
             }
         }
         .VirtualKeyboard => {
-            if opcode == 1u16 {
+            let vi = loop (k: u64 = 0u64) {
+                if k >= c.virtual_keyboards.len() { return }
+                if c.virtual_keyboards[k].id == obj_id { break k }
+                continue(k + 1u64)
+            }
+            if opcode == 0u16 {
+                // keymap(uint format, fd fd, uint size)
+                let _ = r.u32(payload)
+                let size = r.u32(payload) ?? 0u32
+                let fd = c.in_fds.pop_front() ?? -1i32
+                if fd < 0i32 { return }
+                if c.virtual_keyboards[vi].fd >= 0i32 { osmund_wm.os_unix.close_raw_fd(c.virtual_keyboards[vi].fd) }
+                c.keymap_uploads += 1u32
+                c.virtual_keyboards[vi].fd = fd
+                c.virtual_keyboards[vi].size = size
+                c.virtual_keyboards[vi].keymap = (c.id.to_u64() << 32u64) | c.keymap_uploads.to_u64()
+                c.virtual_keyboards[vi].standard = keymap_has_evdev_codes(fd, size)
+            } else if opcode == 1u16 {
                 let _ = r.u32(payload) // time
                 let key = r.u32(payload) ?? 0u32
                 let st = r.u32(payload) ?? 0u32
-                actions.push(.VirtualKey { keycode: key, pressed: st != 0u32 })
+                let v = c.virtual_keyboards[vi]
+                actions.push(.VirtualKey { keycode: key, pressed: st != 0u32, keymap: v.keymap, standard: v.keymap == 0u64 || v.standard })
+            } else if opcode == 2u16 {
+                // modifiers(uint depressed, uint latched, uint locked, uint group)
+                let dep = r.u32(payload) ?? 0u32
+                let lat = r.u32(payload) ?? 0u32
+                let lck = r.u32(payload) ?? 0u32
+                actions.push(.VirtualModifiers { depressed: dep, latched: lat, locked: lck, keymap: c.virtual_keyboards[vi].keymap })
             } else if opcode == 3u16 {
+                // Nothing it held may stay held
+                actions.push(.VirtualModifiers { depressed: 0u32, latched: 0u32, locked: 0u32, keymap: 0u64 })
+                if c.virtual_keyboards[vi].fd >= 0i32 { osmund_wm.os_unix.close_raw_fd(c.virtual_keyboards[vi].fd) }
+                let _ = try { let _ = c.virtual_keyboards.remove(vi)?; true } catch { _ => false }
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
             }
@@ -4115,7 +4242,34 @@ priv fn dispatch_one_on_client(
             }
             .None
         }
-        .SinglePixelBuffer { .. } | .Region | .Keyboard | .Output { .. } => {
+        .Region => {
+            for i in 0..c.regions.len() {
+                if c.regions[i].id != obj_id { continue }
+                if opcode == 0u16 {
+                    let _ = try { let _ = c.regions.remove(i)?; true } catch { _ => false }
+                    let _ = c.objects.remove(obj_id)
+                    send_delete_id(mut c, obj_id)
+                } else {
+                    // add(x, y, width, height) = 1, subtract = 2
+                    let r = osmund_wm.wl_wire.Reader.new()
+                    let x = r.i32(payload) ?? 0i32
+                    let y = r.i32(payload) ?? 0i32
+                    let w = r.i32(payload) ?? 0i32
+                    let h = r.i32(payload) ?? 0i32
+                    c.regions[i].ops.push(osmund_wm_core.surface_tree.RegionOp {
+                        add: opcode == 1u16
+                        // Clients pass huge sizes for "everything"; keep x + w from overflowing
+                        rect: osmund_wm_core.layout.Rect {
+                            x: std.num.clamp(x, -1_000_000i32, 1_000_000i32), y: std.num.clamp(y, -1_000_000i32, 1_000_000i32)
+                            w: std.num.clamp(w, 0i32, 10_000_000i32), h: std.num.clamp(h, 0i32, 10_000_000i32)
+                        }
+                    })
+                }
+                break
+            }
+            .None
+        }
+        .SinglePixelBuffer { .. } | .Keyboard | .Output { .. } => {
             if opcode == 0u16 {
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
@@ -4774,6 +4928,7 @@ pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool nee
         }
         s.clients[c_idx].in_pos = pos + mlen
         let new_win: u32 = 0u32
+        let was_surface = hdr.opcode == 0u16 && find_surface_idx(s.clients[c_idx], hdr.object_id) is .Some(_)
         let pool_op = dispatch_one_on_client(
             mut s.clients[c_idx],
             mut sc,
@@ -4787,6 +4942,17 @@ pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool nee
             p_slice,
         )
         if new_win != 0u32 { s.win_to_client.insert(new_win, cid) }
+        if hdr.opcode == 0u16 && was_surface {
+            // Destroyed while it had the pointer or keyboard: there is nothing left to send `leave` for
+            if s.pointer_client_id == cid && s.pointer_surface_id == hdr.object_id {
+                s.pointer_client_id = 0u32
+                s.pointer_surface_id = 0u32
+            }
+            if s.focused_client_id == cid && s.focused_surface_id == hdr.object_id {
+                s.focused_client_id = 0u32
+                s.focused_surface_id = 0u32
+            }
+        }
         match pool_op {
             .None => {}
             .Create { pool_id, raw_fd: pool_fd, size } => { s.add_or_replace_pool(cid, pool_id, pool_fd, size) }
@@ -4853,6 +5019,13 @@ pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool nee
             osmund_wm.os_unix.PosixScm.syncobj_destroy(s.clients[c_idx].sync_timelines[ti].handle)
         }
         s.clients[c_idx].sync_timelines.clear()
+        if s.clients[c_idx].virtual_keyboards.len() > 0u64 {
+            s.actions.push(.VirtualModifiers { depressed: 0u32, latched: 0u32, locked: 0u32, keymap: 0u64 })
+            for ki in 0..s.clients[c_idx].virtual_keyboards.len() {
+                if s.clients[c_idx].virtual_keyboards[ki].fd >= 0i32 { osmund_wm.os_unix.close_raw_fd(s.clients[c_idx].virtual_keyboards[ki].fd) }
+            }
+            s.clients[c_idx].virtual_keyboards.clear()
+        }
         if s.clipboard.owner_client_id == cid {
             s.clipboard.owner_client_id = 0u32
             s.clipboard.source_obj_id = 0u32
@@ -5179,9 +5352,10 @@ pub fn WlServer.set_keyboard_focus(mut s: WlServer, win_id: u32) needs { osmund_
     }
 }
 
-pub fn WlServer.send_keyboard_key_client(mut s: WlServer, client_id: u32, time_ms: u32, keycode: u32, pressed: bool) needs { osmund_wm.os_unix.PosixScm } {
+pub fn WlServer.send_keyboard_key_client(mut s: WlServer, client_id: u32, time_ms: u32, keycode: u32, pressed: bool) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     if client_id == 0u32 { return }
     let .Some(ci) = s.find_client_idx_by_id(client_id) else { return }
+    s.sync_keymap(ci)
     let ser = s.next_serial
     s.next_serial += 1u32
     let st = if pressed { 1u32 } else { 0u32 }
@@ -5197,16 +5371,57 @@ pub fn WlServer.send_keyboard_key_client(mut s: WlServer, client_id: u32, time_m
     flush_client_out(mut s.clients[ci])
 }
 
-pub fn WlServer.send_keyboard_key(mut s: WlServer, win_id: u32, time_ms: u32, keycode: u32, pressed: bool) needs { osmund_wm.os_unix.PosixScm } {
+/// Selects the keymap for the keys that follow: 0 = the hardware keyboard's, otherwise a virtual keyboard's.
+pub fn WlServer.use_keymap(mut s: WlServer, keymap: u64) {
+    s.keymap = keymap
+}
+
+/// Gives a client the selected keymap before keys that need it, if its keyboards have another one.
+priv fn WlServer.sync_keymap(mut s: WlServer, ci: u64) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    if s.clients[ci].keymap == s.keymap || s.clients[ci].keyboards.is_empty() { return }
+    let fd = -1i32
+    let size = 0u32
+    if s.keymap != 0u64 {
+        for i in 0..s.clients.len() {
+            for k in 0..s.clients[i].virtual_keyboards.len() {
+                if s.clients[i].virtual_keyboards[k].keymap == s.keymap {
+                    fd = s.clients[i].virtual_keyboards[k].fd
+                    size = s.clients[i].virtual_keyboards[k].size
+                }
+            }
+        }
+        // Its keyboard has gone: fall back to ours
+        if fd < 0i32 { s.keymap = 0u64 }
+    }
+    for ki in 0..s.clients[ci].keyboards.len() {
+        let kid = s.clients[ci].keyboards[ki]
+        if fd < 0i32 {
+            send_keymap_msg(mut s.clients[ci], kid)
+            continue
+        }
+        flush_client_out(mut s.clients[ci])
+        let msg = std.bytes.Bytes.with_capacity(16u64)
+        let h = osmund_wm.wl_wire.begin_msg(mut msg, kid, 0u16)
+        msg.push_u32_le(1u32)
+        msg.push_u32_le(size)
+        osmund_wm.wl_wire.finish_msg(mut msg, h, 0u16)
+        let fds: [i32; 1] = [fd]
+        let _ = osmund_wm.os_unix.PosixScm.send_with_fds(s.clients[ci].raw_fd, msg.view_of(), fds)
+    }
+    s.clients[ci].keymap = s.keymap
+}
+
+pub fn WlServer.send_keyboard_key(mut s: WlServer, win_id: u32, time_ms: u32, keycode: u32, pressed: bool) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     if win_id == 0u32 { return }
     if s.win_to_client.lookup(win_id) is .Some(cid) {
         s.send_keyboard_key_client(cid, time_ms, keycode, pressed)
     }
 }
 
-pub fn WlServer.send_keyboard_modifiers_client(mut s: WlServer, client_id: u32, depressed: u32, latched: u32, locked: u32) needs { osmund_wm.os_unix.PosixScm } {
+pub fn WlServer.send_keyboard_modifiers_client(mut s: WlServer, client_id: u32, depressed: u32, latched: u32, locked: u32) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     if client_id == 0u32 { return }
     let .Some(ci) = s.find_client_idx_by_id(client_id) else { return }
+    s.sync_keymap(ci)
     let ser = s.next_serial
     s.next_serial += 1u32
     for ki in 0..s.clients[ci].keyboards.len() {
@@ -5222,7 +5437,7 @@ pub fn WlServer.send_keyboard_modifiers_client(mut s: WlServer, client_id: u32, 
     flush_client_out(mut s.clients[ci])
 }
 
-pub fn WlServer.send_keyboard_modifiers(mut s: WlServer, win_id: u32, depressed: u32, latched: u32, locked: u32) needs { osmund_wm.os_unix.PosixScm } {
+pub fn WlServer.send_keyboard_modifiers(mut s: WlServer, win_id: u32, depressed: u32, latched: u32, locked: u32) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     if win_id == 0u32 { return }
     if s.win_to_client.lookup(win_id) is .Some(cid) {
         s.send_keyboard_modifiers_client(cid, depressed, latched, locked)
@@ -6165,4 +6380,38 @@ test "Milestone 20: all 12 new Wayland protocols & 4 bumped versions (64 globals
             close_client_extra_fds(mut c)
         }
     }
+}
+
+test "a released keyboard or pointer id is forgotten, and a destroyed surface leaves nothing for its id's next owner" {
+    let c = WlClient.new(3u32, -1i32, 1i32)
+    c.pointers.push(20u32); c.pointers.push(21u32); c.keyboards.push(22u32)
+    send_delete_id(mut c, 20u32)
+    send_delete_id(mut c, 22u32)
+    assert c.pointers.len() == 1u64 && c.pointers[0u64] == 21u32 && c.keyboards.is_empty()
+
+    let id: [u8; 4] = [30u8, 0u8, 0u8, 0u8]
+    let empty: [u8; 0] = []
+    let sc = ServerCounters {
+        next_win_id: 1u32, next_serial: 1u32, width: 100i32, height: 100i32, scale_120: 120u32, repeat_rate: 25i32, repeat_delay: 600i32
+        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: false, advertise_syncobj: false
+    }
+    let actions: Vec<WlAction> = Vec.new()
+    dispatch_compositor(mut c, 0u16, id)
+    let .Some(si) = find_surface_idx(c, 30u32) else { assert false; return }
+    c.surfaces[si].has_layer = true
+    c.surfaces[si].win_id = 7u32
+    dispatch_surface(mut c, mut sc, mut actions, 30u32, 6u16, empty)
+    let old_serial = c.surfaces[si].commit_serial
+    dispatch_surface(mut c, mut sc, mut actions, 30u32, 0u16, empty)
+    assert c.surfaces.is_empty() && actions[actions.len() - 1u64] is .LayerSurfaceDestroy { win_id: 7u32 }
+    dispatch_compositor(mut c, 0u16, id)
+    assert c.surfaces.len() == 1u64 && !c.surfaces[0u64].has_layer && c.surfaces[0u64].win_id == 0u32
+    dispatch_surface(mut c, mut sc, mut actions, 30u32, 6u16, empty)
+    assert c.surfaces[0u64].commit_serial > old_serial
+}
+
+test "keymaps with evdev keycodes are told apart from ones that number their own keys" {
+    assert evdev_keycodes("xkb_keycodes { <ESC> = 9;\n\t<AE01>               = 10;\n}")
+    assert !evdev_keycodes("xkb_keycodes { <K1> = 9; }") && !evdev_keycodes("<AE01> = 12;") && !evdev_keycodes("<AE01>")
+    assert evdev_keycodes(XKB_KEYMAP_GB)
 }
