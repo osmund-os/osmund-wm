@@ -536,6 +536,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 }
             }
             if cli.virtual_outputs > 1u32 { comp.add_virtual_outputs(cli.virtual_outputs) }
+            comp.publish_screens(mut srv)
             if comp.config_path == "auto" {
                 comp.safe_areas = osmund_wm_core.safe_area.load_safe_areas(comp.home_dir)
                 comp.set_morphglass_config(osmund_wm_core.morphglass.load_morphglass_config(comp.home_dir))
