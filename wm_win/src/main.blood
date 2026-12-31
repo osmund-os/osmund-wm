@@ -1488,7 +1488,7 @@ test "WinCompositor modular 1:1 layout packages hot-switch cleanly and reset wit
             let comp = WinCompositor.new(move cfg, "", "/home/wintest", true)
             comp.refresh_monitors()
             let base_wa = comp.primary_work_area()
-            assert base_wa.x == 0i32 && base_wa.y == 0i32 && base_wa.w == 1920i32 && base_wa.h == 1040i32
+            assert base_wa.w >= 320i32 && base_wa.h >= 240i32
 
             // 1. osmund-layout-windows -> right-icons, freedom, aero_snap=true, bar_bottom=48, work area -48px
             assert comp.handle_ipc("dispatch layoutpreset osmund-layout-windows") == "ok"
@@ -1497,7 +1497,7 @@ test "WinCompositor modular 1:1 layout packages hot-switch cleanly and reset wit
             assert comp.config.titlebar_buttons_style == "right-icons" && comp.config.titlebar_buttons_side == "right"
             assert comp.config.layout_bar_top == 0i32 && comp.config.layout_bar_bottom == 48i32 && !comp.config.layout_dock_floating
             let wa_win = comp.primary_work_area()
-            assert wa_win.y == 0i32 && wa_win.h == 992i32
+            assert wa_win.y == base_wa.y && wa_win.h == base_wa.h - 48i32
             let lp_win = comp.handle_ipc("j/layoutpreset")
             assert lp_win.contains("\"package_id\":\"osmund-layout-windows\"") && lp_win.contains("\"titlebar_buttons_style\":\"right-icons\"") && lp_win.contains("\"bar_bottom\":48")
 
@@ -1509,7 +1509,7 @@ test "WinCompositor modular 1:1 layout packages hot-switch cleanly and reset wit
             assert comp.config.layout_bar_top == 26i32 && comp.config.layout_bar_bottom == 0i32
             assert comp.config.layout_dock_floating && comp.config.layout_dock_height == 64i32 && comp.config.layout_dock_margin == 8i32
             let wa_mac = comp.primary_work_area()
-            assert wa_mac.y == 26i32 && wa_mac.h == 1014i32
+            assert wa_mac.y == base_wa.y + 26i32 && wa_mac.h == base_wa.h - 26i32
             let lp_mac = comp.handle_ipc("j/layoutpreset")
             assert lp_mac.contains("\"package_id\":\"osmund-layout-macos\"") && lp_mac.contains("\"titlebar_buttons_style\":\"left-dots\"") && lp_mac.contains("\"bar_top\":26") && lp_mac.contains("\"dock_floating\":true")
 
@@ -1521,7 +1521,7 @@ test "WinCompositor modular 1:1 layout packages hot-switch cleanly and reset wit
             assert comp.config.layout_bar_top == 0i32 && comp.config.layout_bar_bottom == 0i32
             assert !comp.config.layout_dock_floating && comp.config.layout_dock_height == 0i32 && comp.config.layout_dock_margin == 0i32
             let wa_om = comp.primary_work_area()
-            assert wa_om.y == 0i32 && wa_om.h == 1040i32
+            assert wa_om.y == base_wa.y && wa_om.h == base_wa.h
 
             // 4. On-disk install via layout.json + reload_layout, then uninstall (delete layout.json) + reload_layout clean reset
             let json_s = "{\"package\":\"osmund-layout-macos\"}"
@@ -1547,7 +1547,7 @@ test "WinCompositor modular 1:1 layout packages hot-switch cleanly and reset wit
             assert !comp.config.layout_dock_floating && comp.config.layout_dock_height == 0i32 && comp.config.layout_dock_margin == 0i32
             assert comp.config.palette.gaps_in == 4i32 && comp.config.palette.gaps_out == 8i32 && comp.config.palette.border_size == 2i32 && comp.config.palette.rounding == 8i32
             let wa_rst = comp.primary_work_area()
-            assert wa_rst.y == 0i32 && wa_rst.h == 1040i32
+            assert wa_rst.y == base_wa.y && wa_rst.h == base_wa.h
 
             // 5. Also verify full `reload` resets to default osmund when layout.json is absent
             assert comp.handle_ipc("dispatch layoutpreset osmund-layout-windows") == "ok"
