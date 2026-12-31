@@ -201,6 +201,12 @@ def main() -> int:
         check("with the screen off, nothing touched reaches an app", not [e for e in got if e[0] not in ("frame", "touch_frame")] and not [e for e in got if e[0] == "button"], got)
         hyprctl(vm, "dispatch dpms on")
         got = during("screen", finger(0, 500, 1000, 9) + SYN + [20] + lift(1))
+        a = len(events())
+        do("mouse", [[1, 273, 1], *SYN])
+        hyprctl(vm, "dispatch dpms off")
+        got2 = during("mouse", [[1, 273, 0], *SYN])
+        hyprctl(vm, "dispatch dpms on")
+        check("a button held when it goes off is let go, once", [e[3:] for e in events()[a:] if e[0] == "button"] == [[273, 1], [273, 0]] and not got2, events()[a:])
         check("and touch works once it is on", [e[0] for e in got] == ["down", "touch_frame", "up", "touch_frame"], got)
 
         start("mouse-only", "log2")

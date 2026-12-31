@@ -231,6 +231,7 @@ pub struct Compositor {
     pub ws_names: Map<u32, str>
     pub urgent_win: u32
     pub dpms_on: bool
+    buttons_down: Vec<u32>          // mouse buttons held right now
     pub ignore_group_lock: bool
     pub last_error: str
     pub rolling_log: Vec<str>
@@ -382,6 +383,7 @@ pub fn Compositor.new(
         ws_names: Map.new()
         urgent_win: 0u32
         dpms_on: true
+        buttons_down: Vec.new()
         ignore_group_lock: false
         last_error: ""
         rolling_log: move rlog
@@ -489,7 +491,13 @@ priv fn Compositor.notify_user_activity(
 pub fn Compositor.set_dpms(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, mut ipc: osmund_wm.hypr_ipc.IpcServer, on: bool) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     for mi in 0..c.monitors.len() { c.monitors[mi].dpms = on }
     if c.dpms_on == on { return }
-    if !on { c.handle_backend_event(mut srv, mut ipc, .TouchCancel) }
+    if !on {
+        c.handle_backend_event(mut srv, mut ipc, .TouchCancel)
+        while c.buttons_down.len() > 0u64 {
+            let b = c.buttons_down[0u64]
+            c.handle_backend_event(mut srv, mut ipc, .PointerButton { button: b, pressed: false })
+        }
+    }
     c.dpms_on = on
     c.bg_dirty = true
     c.damage_dirty = true
@@ -1481,7 +1489,7 @@ pub fn Compositor.handle_backend_event(
     let now_ms = (std.perf.now_ns() / 1_000_000u64).to_u32()
     if !c.dpms_on {
         let pointing = ev is .PointerMotionAbs { .. } || ev is .PointerMotionNorm { .. } || ev is .PointerMotionRel { .. }
-            || ev is .PointerScroll { .. } || ev is .PointerButton { pressed: true, .. }
+            || ev is .PointerScroll { .. } || ev is .PointerButton { .. }
         let touching = ev is .TouchDown { .. }
         if pointing || touching {
             // Counts as activity, which is how an idle daemon knows to switch the screen back on
@@ -1490,6 +1498,13 @@ pub fn Compositor.handle_backend_event(
             return
         }
         if c.config.key_enables_dpms && ev is .Key { pressed: true, .. } { c.set_dpms(mut srv, mut ipc, true) }
+    }
+    if ev is .PointerButton { button, pressed } {
+        let i = 0u64
+        while i < c.buttons_down.len() {
+            if c.buttons_down[i] == button { let _ = try { let _ = c.buttons_down.remove(i)?; true } catch { _ => false } } else { i += 1u64 }
+        }
+        if pressed { c.buttons_down.push(button) }
     }
     match ev {
         .CloseRequested => { c.running = false }
