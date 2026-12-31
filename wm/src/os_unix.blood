@@ -74,6 +74,8 @@ pub extern service PosixScm {
         dst_y: i32,
         dst_w: i32,
         dst_h: i32,
+        clip_w: i32,
+        clip_h: i32,
         opa: u8,
     ) -> u32 = "osw_sys_blit_linear_dmabuf"
     fn xwayland_spawn(wl_disp: [u8], display_num: i32) -> i32 = "osw_sys_xwayland_spawn"

@@ -39,7 +39,7 @@ pub fn MorphGlassConfig.default_config() -> MorphGlassConfig {
         enabled: true
         fusion_threshold_px: 36i32
         fuse_distance_px: 16i32
-        breakaway_threshold_px: 56i32
+        breakaway_threshold_px: 48i32
         divider_min_ratio_bp: 1500i32
         metaball_tension_milli: 620i32
         shell_padding_px: 8i32
@@ -140,6 +140,7 @@ pub struct MorphWindow {
     pub min_w: i32
     pub min_h: i32
     pub minimized: bool
+    pub hidden: bool                // on another workspace: never a bridge or fusion target
 }
 
 pub fn MorphWindow.new(id: u32, rect: osmund_wm_core.layout.Rect) -> MorphWindow {
@@ -150,6 +151,7 @@ pub fn MorphWindow.new(id: u32, rect: osmund_wm_core.layout.Rect) -> MorphWindow
         min_w: MIN_MORPH_WINDOW_W
         min_h: MIN_MORPH_WINDOW_H
         minimized: false
+        hidden: false
     }
 }
 
@@ -160,6 +162,42 @@ pub struct MorphGlassCluster {
     pub bounds: osmund_wm_core.layout.Rect
     pub dividers: Vec<ClusterDivider>
     pub minimized: bool
+}
+
+/// What a pointer drag means for a window that may belong to a cluster (shared by the Linux and Windows compositors).
+@derive(Copy, Eq, Show)
+pub enum MorphDragKind {
+    Free        // not in a cluster: preview a bridge, fuse on drop
+    Group       // plain drag of a fused window: the whole cluster moves
+    TearOut     // Shift + drag of a fused window: pull it out, or let it return to its slot
+    Divider     // drag of a shared edge: resize both sides
+}
+
+/// What the user asked for when the drag began.
+@derive(Copy, Eq, Show)
+pub enum MorphDragIntent {
+    Move
+    TearOut     // move with Shift held
+    Resize
+}
+
+/// One pointer drag in progress. `origin` is the cluster bounds (`Group`) or divider rect (`Divider`) at the start,
+/// so every update is measured from the start and clamping never makes the pointer drift.
+@derive(Copy, Eq)
+pub struct MorphDrag {
+    pub kind: MorphDragKind
+    pub cluster_id: u32
+    pub divider_index: u64
+    pub origin: osmund_wm_core.layout.Rect
+}
+
+pub fn MorphDrag.free() -> MorphDrag {
+    MorphDrag {
+        kind: .Free
+        cluster_id: 0u32
+        divider_index: 0u64
+        origin: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+    }
 }
 
 /// Outcome of `MorphGlassEngine.commit_drop`.
@@ -603,6 +641,7 @@ pub fn MorphGlassEngine.register_window(mut eng: MorphGlassEngine, win: MorphWin
             min_w: win.min_w
             min_h: win.min_h
             minimized: cur_min
+            hidden: win.hidden
         }
         return
     }
@@ -673,7 +712,7 @@ pub fn MorphGlassEngine.preview_drag(
 
     for i in 0..eng.windows.len() {
         let other = eng.windows[i]
-        if other.id == win_id || other.minimized { continue }
+        if other.id == win_id || other.minimized || other.hidden { continue }
         if dragged.cluster_id != 0u32 && dragged.cluster_id == other.cluster_id { continue }
         let params = BridgeParams {
             from_id: win_id
@@ -758,7 +797,7 @@ pub fn MorphGlassEngine.commit_drop(
 
     for i in 0..eng.windows.len() {
         let other = eng.windows[i]
-        if other.id == win_id || other.minimized { continue }
+        if other.id == win_id || other.minimized || other.hidden { continue }
         if existing.cluster_id != 0u32 && existing.cluster_id == other.cluster_id { continue }
         let params = BridgeParams {
             from_id: win_id
@@ -867,6 +906,84 @@ pub fn MorphGlassEngine.move_cluster(
         return .Some(eng.clusters[ci2].bounds)
     }
     .None
+}
+
+/// Cluster that `win_id` is fused into (0 = none).
+@budget(max_heap_allocs: 0)
+pub fn MorphGlassEngine.cluster_of(eng: MorphGlassEngine, win_id: u32) -> u32 {
+    if eng.find_window_idx(win_id) is .Some(wi) { return eng.windows[wi].cluster_id }
+    0u32
+}
+
+/// Starts a shared-edge drag when `(x, y)` is within `slop_px` of a visible divider.
+@budget(max_heap_allocs: 0)
+pub fn MorphGlassEngine.divider_at(eng: MorphGlassEngine, x: i32, y: i32, slop_px: i32) -> Option<MorphDrag> {
+    if !eng.config.enabled || !eng.config.shared_edge_resize { return .None }
+    for ci in 0..eng.clusters.len() {
+        if eng.clusters[ci].minimized { continue }
+        for di in 0..eng.clusters[ci].dividers.len() {
+            let d = eng.clusters[ci].dividers[di]
+            if eng.find_window_idx(d.first_id) is .Some(wi) {
+                if eng.windows[wi].hidden { continue }
+            }
+            // Slop only across the edge: along it, the divider's own length is the target
+            let sx = if d.axis == .Vertical { slop_px } else { 0i32 }
+            let sy = if d.axis == .Vertical { 0i32 } else { slop_px }
+            if x >= d.rect.x - sx && x < d.rect.x + d.rect.w + sx && y >= d.rect.y - sy && y < d.rect.y + d.rect.h + sy {
+                return .Some(MorphDrag { kind: .Divider, cluster_id: eng.clusters[ci].id, divider_index: di, origin: d.rect })
+            }
+        }
+    }
+    .None
+}
+
+/// Decides what dragging `win_id` from `(x, y)` does. `Resize` picks the window's nearest shared edge;
+/// a fused window without one gives `.None`, because resizing it alone would break the cluster.
+@budget(max_heap_allocs: 0)
+pub fn MorphGlassEngine.begin_drag(eng: MorphGlassEngine, win_id: u32, intent: MorphDragIntent, x: i32, y: i32) -> Option<MorphDrag> {
+    let cid = eng.cluster_of(win_id)
+    if !eng.config.enabled || cid == 0u32 { return .Some(MorphDrag.free()) }
+    let .Some(ci) = eng.find_cluster_idx(cid) else { return .Some(MorphDrag.free()) }
+    if intent != .Resize {
+        return .Some(MorphDrag {
+            kind: if intent == .TearOut { .TearOut } else { .Group }
+            cluster_id: cid
+            divider_index: 0u64
+            origin: eng.clusters[ci].bounds
+        })
+    }
+    if !eng.config.shared_edge_resize { return .None }
+    let best = MorphDrag.free()
+    let best_dist = -1i32
+    for di in 0..eng.clusters[ci].dividers.len() {
+        let d = eng.clusters[ci].dividers[di]
+        if d.first_id != win_id && d.second_id != win_id { continue }
+        let dist = if d.axis == .Vertical { abs_i32(x - d.rect.x) } else { abs_i32(y - d.rect.y) }
+        if best_dist < 0i32 || dist < best_dist {
+            best_dist = dist
+            best = MorphDrag { kind: .Divider, cluster_id: cid, divider_index: di, origin: d.rect }
+        }
+    }
+    if best_dist < 0i32 { return .None }
+    .Some(best)
+}
+
+/// Applies a `Group` or `Divider` drag that has travelled `(dx, dy)` since it began. Returns `true` if it handled the drag.
+pub fn MorphGlassEngine.update_drag(mut eng: MorphGlassEngine, drag: MorphDrag, dx: i32, dy: i32, safe_wa: osmund_wm_core.layout.Rect) -> bool {
+    let .Some(ci) = eng.find_cluster_idx(drag.cluster_id) else { return false }
+    if drag.kind == .Group {
+        let b = eng.clusters[ci].bounds
+        let _ = eng.move_cluster(drag.cluster_id, drag.origin.x + dx - b.x, drag.origin.y + dy - b.y, safe_wa)
+        return true
+    }
+    if drag.kind == .Divider {
+        if drag.divider_index >= eng.clusters[ci].dividers.len() { return true }
+        let d = eng.clusters[ci].dividers[drag.divider_index]
+        let delta = if d.axis == .Vertical { drag.origin.x + dx - d.rect.x } else { drag.origin.y + dy - d.rect.y }
+        if delta != 0i32 { let _ = eng.resize_divider_at(drag.cluster_id, drag.divider_index, delta, safe_wa) }
+        return true
+    }
+    false
 }
 
 /// Proportionally resizes shared-edge member windows along divider 0 while preserving cluster bounds in `safe_wa`.

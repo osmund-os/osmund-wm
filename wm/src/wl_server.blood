@@ -178,6 +178,7 @@ pub enum WlAction {
     ToplevelAppId { win_id: u32, app_id: str }
     ToplevelRequestFullscreen { win_id: u32, enable: bool }
     ToplevelRequestMaximize { win_id: u32 }
+    ToplevelRequestMinimize { win_id: u32 }
     ToplevelRequestMove { win_id: u32 }
     LayerSurfaceMap {
         win_id: u32, pid: i32, layer: u32, ns: str, w: u32, h: u32,
@@ -396,6 +397,9 @@ pub struct SurfaceState {
     pub layer_surface_id: u32
     pub layer_kind: u32
     pub layer_w: u32
+    pub layer_cfg_w: u32            // size last sent in a configure
+    pub layer_cfg_h: u32
+    pub layer_dirty: bool           // changed since the last commit
     pub layer_h: u32
     pub layer_anchor: u32
     pub layer_exclusive_zone: i32
@@ -1383,6 +1387,9 @@ priv fn dispatch_compositor(mut c: WlClient, opcode: u16, payload: [u8]) {
                 layer_surface_id: 0u32
                 layer_kind: 2u32
                 layer_w: 0u32
+                layer_cfg_w: 0u32
+                layer_cfg_h: 0u32
+                layer_dirty: false
                 layer_h: 0u32
                 layer_anchor: 0u32
                 layer_exclusive_zone: 0i32
@@ -1727,8 +1734,10 @@ priv fn dispatch_surface(
                 })
             }
         } else if c.surfaces[si].has_layer {
-            if !c.surfaces[si].initial_commit_done {
+            // First commit maps the surface; a later commit that changed size, anchor, margin, zone or layer updates it
+            if !c.surfaces[si].initial_commit_done || c.surfaces[si].layer_dirty {
                 c.surfaces[si].initial_commit_done = true
+                c.surfaces[si].layer_dirty = false
                 let ls_id = c.surfaces[si].layer_surface_id
                 let anc = c.surfaces[si].layer_anchor
                 // If anchored left+right (bit 4 | bit 8 = 12) and width==0, span full monitor width
@@ -1746,14 +1755,17 @@ priv fn dispatch_surface(
                 } else {
                     36u32
                 }
-                c.surfaces[si].layer_w = lw
-                c.surfaces[si].layer_h = lh
-                let ser = sc.bump_serial()
-                let h = osmund_wm.wl_wire.begin_msg(mut c.out_buf, ls_id, 0u16)
-                c.out_buf.push_u32_le(ser)
-                c.out_buf.push_u32_le(lw)
-                c.out_buf.push_u32_le(lh)
-                osmund_wm.wl_wire.finish_msg(mut c.out_buf, h, 0u16)
+                let resized = c.surfaces[si].layer_cfg_w != lw || c.surfaces[si].layer_cfg_h != lh
+                c.surfaces[si].layer_cfg_w = lw
+                c.surfaces[si].layer_cfg_h = lh
+                if resized {
+                    let ser = sc.bump_serial()
+                    let h = osmund_wm.wl_wire.begin_msg(mut c.out_buf, ls_id, 0u16)
+                    c.out_buf.push_u32_le(ser)
+                    c.out_buf.push_u32_le(lw)
+                    c.out_buf.push_u32_le(lh)
+                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, h, 0u16)
+                }
                 actions.push(.LayerSurfaceMap {
                     win_id: c.surfaces[si].win_id
                     pid: c.pid
@@ -2227,6 +2239,8 @@ priv fn dispatch_xdg_and_ext(
                 actions.push(.ToplevelRequestFullscreen { win_id: win_id, enable: true })
             } else if opcode == 12u16 {
                 actions.push(.ToplevelRequestFullscreen { win_id: win_id, enable: false })
+            } else if opcode == 13u16 {
+                actions.push(.ToplevelRequestMinimize { win_id: win_id })
             }
         }
         .XdgDecorationMgr => {
@@ -2275,6 +2289,9 @@ priv fn dispatch_xdg_and_ext(
             }
         }
         .LayerSurface { surface_id, win_id, .. } => {
+            if opcode <= 4u16 || opcode == 8u16 {
+                if find_surface_idx(c, surface_id) is .Some(di) { c.surfaces[di].layer_dirty = true }
+            }
             if opcode == 0u16 {
                 // set_size(uint width, uint height)
                 let .Some(w) = r.u32(payload) else { return }
