@@ -1,17 +1,19 @@
-# `osmund-wm` v2.0.0 — Head-to-Head Benchmark & Real-App Verification Report
+# `osmund-wm`: Head-to-Head Benchmark & Real-App Verification Report
+
+> **Which version was measured.** Binary size, line counts and idle memory: development builds of 31 December 2026, between 2.0.0 and 2.1.0-alpha.1. The published 2.1.0-alpha.1 Linux files are 1.19 MiB (`osmund-wm-optz`) and 1.76 MiB (`osmund-wm`). **Everything else is from 2.0.0 or earlier, with the CPU renderer, and has not been measured again**, including the comparison with Hyprland, start-up, layout, drawing, blur and Windows figures. The automatic comment on each pull request has current frame times from GitHub's machines.
 
 Measured on **Ubuntu 26.04 LTS (`x86_64` AVX2)** against live system **Hyprland 0.53.3** using [`bench/run_benchmark.py`](bench/run_benchmark.py), [`bench/compare_hyprland.py`](bench/compare_hyprland.py) (with `--config auto` loading the same 12-file / 224-bind `hyprland.conf` and per-query payload byte counts), and [`bench/soak_1000.py`](bench/soak_1000.py). Every compositor test runs in an isolated temporary `XDG_RUNTIME_DIR` without disturbing the live desktop.
 
 ---
 
-## 1. Head-to-Head Summary: `osmund-wm` v2.0.0 (Zero-Unsafe Bloodlang + Thin C UAPI Shims) vs Live Hyprland 0.53.3
+## 1. Head-to-Head Summary: `osmund-wm` (Zero-Unsafe Bloodlang + Thin C UAPI Shims) vs Live Hyprland 0.53.3
 
-| Metric | Live Hyprland 0.53.3 (C++ / Aquamarine) | `osmund-wm` v2.0.0 (Bloodlang `v0.0.26` + C UAPI) | Notes |
+| Metric | Live Hyprland 0.53.3 (C++ / Aquamarine) | `osmund-wm` (Bloodlang `v0.0.26` + C UAPI; versions above) | Notes |
 | --- | ---: | ---: | --- |
 | **Unsafe Bloodlang (`std.Unsafe`)** | C++ manual pointers | **0** (CI-enforced; about `32,600` lines of Bloodlang including tests and `2,100` of C) | Pure safe Bloodlang core + thin OS shims |
 | **Binary size** | **9.97 MiB** | **1.18 MiB (`--opt z`)** / **1.74 MiB (`--opt 3`)** | **5.7× – 8.4× smaller** |
 | **MCP server binary** | N/A | **790.4 KB (`0.77 MiB`)** (`osmund-wm-mcp`, 37 tools / 11 resources) | Opt-in default OFF (`osmund-wm mcp` exec handoff) |
-| **Shared libraries (`ldd`)** | **135** libs | **2** (`libc.so.6` + `ld-linux-x86-64.so.2`) | **67× fewer deps** |
+| **Shared libraries (`ldd`)** | **135** libs | **2** linked (`libc.so.6` + `ld-linux-x86-64.so.2`); the GPU renderer loads 54 in all | **67× fewer linked** |
 | **Wayland globals** | **63** | **65** (64 without timeline sync, 62 with `--no-dmabuf`) | `0` missing / `0` older versions vs Hyprland 0.53.3 |
 | **`hyprctl` IPC parity & median speedup** | 17/18 (`j/instances` CLI-side) | **18/18** (`11/11` schema checks PASS, **1.08×–1.30×** comparable-payload median) | Same `--config auto` (12 files, 224 binds) |
 | **Cold startup (1080p lazy-FB, 10 runs)** | ~400–1,200+ ms | **3.11 ms wall median** / **813 µs internal** | Sub-millisecond internal boot |
