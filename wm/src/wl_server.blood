@@ -1909,35 +1909,11 @@ priv fn apply_surface_commit_recursive(mut c: WlClient, si: u64, from_cache: boo
 }
 
 /// Works out a layer surface's size, configures it if that changed, and tells the compositor.
-priv fn update_layer_surface(mut c: WlClient, mut sc: ServerCounters, mut actions: Vec<WlAction>, si: u64) {
-    let ls_id = c.surfaces[si].layer_surface_id
+priv fn update_layer_surface(c: WlClient, mut actions: Vec<WlAction>, si: u64) {
     let anc = c.surfaces[si].layer_anchor
-    // If anchored left+right (bit 4 | bit 8 = 12) and width==0, span full monitor width
-    let lw = if c.surfaces[si].layer_w > 0u32 {
-        c.surfaces[si].layer_w
-    } else if (anc & 12u32) == 12u32 {
-        sc.logical_w().to_u32()
-    } else {
-        320u32
-    }
-    let lh = if c.surfaces[si].layer_h > 0u32 {
-        c.surfaces[si].layer_h
-    } else if (anc & 3u32) == 3u32 {
-        sc.logical_h().to_u32()
-    } else {
-        36u32
-    }
-    let resized = c.surfaces[si].layer_cfg_w != lw || c.surfaces[si].layer_cfg_h != lh
-    c.surfaces[si].layer_cfg_w = lw
-    c.surfaces[si].layer_cfg_h = lh
-    if resized {
-        let ser = sc.bump_serial()
-        let h = osmund_wm.wl_wire.begin_msg(mut c.out_buf, ls_id, 0u16)
-        c.out_buf.push_u32_le(ser)
-        c.out_buf.push_u32_le(lw)
-        c.out_buf.push_u32_le(lh)
-        osmund_wm.wl_wire.finish_msg(mut c.out_buf, h, 0u16)
-    }
+    // 0 = as much as there is between two opposite edges. The compositor knows how much, and answers with a configure.
+    let lw = if c.surfaces[si].layer_w > 0u32 || (anc & 12u32) == 12u32 { c.surfaces[si].layer_w } else { 320u32 }
+    let lh = if c.surfaces[si].layer_h > 0u32 || (anc & 3u32) == 3u32 { c.surfaces[si].layer_h } else { 36u32 }
     actions.push(.LayerSurfaceMap {
         win_id: c.surfaces[si].win_id
         pid: c.pid
@@ -2146,7 +2122,7 @@ priv fn dispatch_surface(
             if !c.surfaces[si].initial_commit_done || c.surfaces[si].layer_dirty {
                 c.surfaces[si].initial_commit_done = true
                 c.surfaces[si].layer_dirty = false
-                update_layer_surface(mut c, mut sc, mut actions, si)
+                update_layer_surface(c, mut actions, si)
             } else {
                 actions.push(.LayerSurfaceCommit { win_id: c.surfaces[si].win_id })
             }
@@ -5064,8 +5040,24 @@ priv fn WlServer.counters(s: WlServer) -> ServerCounters {
     }
 }
 
-/// The screen's size or scale changed while running. Announces it to every client: outputs first, then the new size of
-/// each panel, then the scale of every surface, so an idle bar redraws sharp without having to commit first.
+/// Tells a panel the size it has been given, if that is news to it.
+pub fn WlServer.configure_layer(mut s: WlServer, win_id: u32, w: u32, h: u32) {
+    let .Some((cid, sid)) = s.find_win_surface(win_id) else { return }
+    let .Some((ci, si)) = s.find_surface_idx_on_client(cid, sid) else { return }
+    if s.clients[ci].surfaces[si].layer_cfg_w == w && s.clients[ci].surfaces[si].layer_cfg_h == h { return }
+    s.clients[ci].surfaces[si].layer_cfg_w = w
+    s.clients[ci].surfaces[si].layer_cfg_h = h
+    let ls_id = s.clients[ci].surfaces[si].layer_surface_id
+    let hdr = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, ls_id, 0u16)
+    s.clients[ci].out_buf.push_u32_le(s.next_serial)
+    s.clients[ci].out_buf.push_u32_le(w)
+    s.clients[ci].out_buf.push_u32_le(h)
+    osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hdr, 0u16)
+    s.next_serial += 1u32
+}
+
+/// The screen's size or scale changed while running. Announces it to every client: outputs first, then the scale of every
+/// surface, so an idle bar redraws sharp without having to commit first. Laying out again gives panels their new size.
 pub fn WlServer.set_output(mut s: WlServer, width: i32, height: i32, scale_120: u32) needs { osmund_wm.os_unix.PosixScm } {
     if s.width == width && s.height == height && s.scale_120 == scale_120 { return }
     s.width = width
@@ -5104,11 +5096,6 @@ pub fn WlServer.set_output(mut s: WlServer, width: i32, height: i32, scale_120: 
             if output_version(s.clients[ci], id) < 2u32 { continue }
             let hd = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, id, 2u16)
             osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hd, 2u16)
-        }
-        for si in 0..s.clients[ci].surfaces.len() {
-            if s.clients[ci].surfaces[si].has_layer && s.clients[ci].surfaces[si].initial_commit_done {
-                update_layer_surface(mut s.clients[ci], mut sc, mut s.actions, si)
-            }
         }
         for si in 0..s.clients[ci].surfaces.len() {
             // Subsurfaces follow their parent

@@ -1048,59 +1048,70 @@ priv fn Compositor.ensure_fb(mut c: Compositor) {
     }
 }
 
-/// Recomputes monitor `reserved` insets and positions every mapped `zwlr_layer_shell_v1` surface inside the monitor's safe area.
+/// Places every panel and works out how much of the screen they reserve.
+///
+/// Panels that reserve space go first, from the overlay level down, each one inside what the ones before it left. The
+/// others then fit into the rest, except those with zone -1, which take the whole screen.
 pub fn Compositor.recompute_layers(mut c: Compositor) {
-    let rl = 0i32
-    let rt = 0i32
-    let rr = 0i32
-    let rb = 0i32
     let mon = c.monitors[c.focused_monitor]
-    let ins = c.safe_areas.insets_for(mon.name)
-    let sr = osmund_wm_core.safe_area.safe_rect_for(c.logical_width(), c.logical_height(), ins)
-    let mw = sr.w
-    let mh = sr.h
-
-    for i in 0..c.layers.len() {
-        let anc = c.layers[i].anchor
-        let l_w = c.layers[i].width
-        let l_h = c.layers[i].height
-        let m_left = c.layers[i].m_left
-        let m_right = c.layers[i].m_right
-        let m_top = c.layers[i].m_top
-        let m_bottom = c.layers[i].m_bottom
-        let ez = c.layers[i].exclusive_zone
-
-        let lw = if l_w > 0u32 { std.num.min(l_w.to_i32(), mw) } else { std.num.max(mw - m_left - m_right, 1i32) }
-        let lh = if l_h > 0u32 { std.num.min(l_h.to_i32(), mh) } else { std.num.max(mh - m_top - m_bottom, 1i32) }
-
-        let top = (anc & 1u32) != 0u32
-        let bot = (anc & 2u32) != 0u32
-        let left = (anc & 4u32) != 0u32
-        let right = (anc & 8u32) != 0u32
-
-        let rx = sr.x + (if left && right { m_left }
-            else if left { m_left }
-            else if right { mw - lw - m_right }
-            else { (mw - lw) / 2i32 })
-        let ry = sr.y + (if top && bot { m_top }
-            else if top { m_top }
-            else if bot { mh - lh - m_bottom }
-            else { (mh - lh) / 2i32 })
-
-        c.layers[i].rect = osmund_wm_core.layout.Rect { x: rx, y: ry, w: lw, h: lh }
-
-        if ez > 0i32 {
-            if top && !bot { rt = std.num.max(rt, ez + m_top) }
-            else if bot && !top { rb = std.num.max(rb, ez + m_bottom) }
-            else if left && !right { rl = std.num.max(rl, ez + m_left) }
-            else if right && !left { rr = std.num.max(rr, ez + m_right) }
+    let screen = osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: c.logical_width(), h: c.logical_height() }
+    let safe = osmund_wm_core.safe_area.safe_rect_for(screen.w, screen.h, c.safe_areas.insets_for(mon.name))
+    let free = safe
+    for pass in 0..2u32 {
+        for k in 0..4u32 {
+            let level = 3u32 - k
+            for i in 0..c.layers.len() {
+                if c.layers[i].layer != level { continue }
+                let edge = reserving_edge(c.layers[i])
+                if (edge != 0u32) != (pass == 0u32) { continue }
+                let rect = place_layer(c.layers[i], if c.layers[i].exclusive_zone < 0i32 { screen } else { free })
+                c.layers[i].rect = rect
+                let zone = c.layers[i].exclusive_zone
+                // At least a pixel is always left, whatever panels ask for
+                if edge == 1u32 {
+                    let n = std.num.clamp(zone + c.layers[i].m_top, 0i32, free.h - 1i32)
+                    free.y += n
+                    free.h -= n
+                } else if edge == 2u32 {
+                    free.h -= std.num.clamp(zone + c.layers[i].m_bottom, 0i32, free.h - 1i32)
+                } else if edge == 4u32 {
+                    let n = std.num.clamp(zone + c.layers[i].m_left, 0i32, free.w - 1i32)
+                    free.x += n
+                    free.w -= n
+                } else if edge == 8u32 {
+                    free.w -= std.num.clamp(zone + c.layers[i].m_right, 0i32, free.w - 1i32)
+                }
+            }
         }
     }
+    c.monitors[c.focused_monitor].reserved_l = free.x - safe.x
+    c.monitors[c.focused_monitor].reserved_t = free.y - safe.y
+    c.monitors[c.focused_monitor].reserved_r = safe.x + safe.w - free.x - free.w
+    c.monitors[c.focused_monitor].reserved_b = safe.y + safe.h - free.y - free.h
+}
 
-    c.monitors[c.focused_monitor].reserved_l = rl
-    c.monitors[c.focused_monitor].reserved_t = rt
-    c.monitors[c.focused_monitor].reserved_r = rr
-    c.monitors[c.focused_monitor].reserved_b = rb
+/// The edge a panel reserves space at (1 top, 2 bottom, 4 left, 8 right), or 0. Only panels on one edge, or spanning it,
+/// can: for one in a corner or in the middle it would not be clear which side to keep free.
+priv fn reserving_edge(l: LayerMeta) -> u32 {
+    if l.exclusive_zone <= 0i32 { return 0u32 }
+    let a = l.anchor & 15u32
+    if a == 1u32 || a == 13u32 { 1u32 } else if a == 2u32 || a == 14u32 { 2u32 }
+    else if a == 4u32 || a == 7u32 { 4u32 } else if a == 8u32 || a == 11u32 { 8u32 } else { 0u32 }
+}
+
+priv fn place_layer(l: LayerMeta, area: osmund_wm_core.layout.Rect) -> osmund_wm_core.layout.Rect {
+    let (x, w) = place_along(area.x, area.w, l.width, (l.anchor & 4u32) != 0u32, (l.anchor & 8u32) != 0u32, l.m_left, l.m_right)
+    let (y, h) = place_along(area.y, area.h, l.height, (l.anchor & 1u32) != 0u32, (l.anchor & 2u32) != 0u32, l.m_top, l.m_bottom)
+    osmund_wm_core.layout.Rect { x: x, y: y, w: w, h: h }
+}
+
+/// One direction of `place_layer`: position and length. `want` 0 = everything between the two edges, less the margins.
+priv fn place_along(start: i32, room: i32, want: u32, near: bool, far: bool, m_near: i32, m_far: i32) -> (i32, i32) {
+    if want == 0u32 { return (start + m_near, std.num.max(room - m_near - m_far, 1i32)) }
+    let len = std.num.min(want, 65535u32).to_i32()
+    if near == far { (start + (room - len) / 2i32, len) }
+    else if near { (start + m_near, len) }
+    else { (start + room - len - m_far, len) }
 }
 
 priv fn Compositor.ws_window_count(c: Compositor, wi: u64) -> u32 {
@@ -1180,6 +1191,9 @@ pub fn Compositor.apply_layout_to_clients(
 ) needs { osmund_wm.os_unix.PosixScm } {
     c.reconcile_layout()
     c.recompute_layout()
+    for i in 0..c.layers.len() {
+        srv.configure_layer(c.layers[i].win_id, c.layers[i].rect.w.to_u32(), c.layers[i].rect.h.to_u32())
+    }
     let vp = c.viewport()
     let b = c.config.palette.border_size
 
