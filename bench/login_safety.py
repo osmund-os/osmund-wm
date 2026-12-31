@@ -56,13 +56,18 @@ def shot(vm: VM, name: str) -> None:
         vm.screenshot(OUT / f"{name}.png")
 
 
-def client(vm: VM, target: str) -> None:
+def client(vm: VM, name: str) -> None:
     vm.run(
         "cd /home/tester; W=$(ls /run/user/1000 | grep -E '^wayland-[0-9]+$' | head -1); "
-        f"setsid setpriv --reuid 1000 --regid 1000 --clear-groups env HOME=/home/tester XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=$W foot sh -c 'touch /share/open; cat >{target}' >/dev/null 2>&1 &"
+        f"setsid setpriv --reuid 1000 --regid 1000 --clear-groups env HOME=/home/tester XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=$W foot sh -c 'cat >{name}' >/dev/null 2>&1 &"
     )
-    eventually((vm.share / "open").exists, 15)
-    time.sleep(0.3)
+    # However slow the machine is, the window is ready once it has echoed an Enter
+    def answers() -> bool:
+        vm.keys("ret")
+        time.sleep(0.3)
+        return bool(target.read_text() if (target := vm.share / Path(name).name).exists() else "")
+
+    eventually(answers, 60)
 
 
 def without_screen() -> None:
@@ -93,7 +98,7 @@ def main() -> int:
         check("the console keyboard is off", vm.run(KBMODE % 1) == K_OFF, vm.run(KBMODE % 1))
         client(vm, "/share/typed")
         vm.type("secret one\n")
-        check("typing reaches the window", eventually(lambda: read("typed") == "secret one\n"), repr(read("typed")))
+        check("typing reaches the window", eventually(lambda: read("typed").lstrip() == "secret one\n"), repr(read("typed")))
         shot(vm, "1-session")
 
         r = vm.run("setpriv --reuid 1000 --regid 1000 --clear-groups env XDG_SESSION_ID=$(cat /share/session-id) XDG_RUNTIME_DIR=/run/user/1000 timeout 10 /share/osmund-wm --backend drm; echo rc=$?")
@@ -106,7 +111,7 @@ def main() -> int:
         check("which can be typed on", vm.run(KBMODE % 2) != K_OFF, vm.run(KBMODE % 2))
         vm.type("on two\n")
         check("and gets the keys", eventually(lambda: "on two" in read("tty2")), repr(read("tty2")))
-        check("while the session gets none", read("typed") == "secret one\n", repr(read("typed")))
+        check("while the session gets none", read("typed").lstrip() == "secret one\n", repr(read("typed")))
         shot(vm, "2-other-console")
         cpu = lambda: int(vm.run("set -- $(cat /proc/$(pidof osmund-wm)/stat); echo $((${14} + ${15}))"))  # noqa: E731
         a = cpu()
@@ -116,7 +121,7 @@ def main() -> int:
         check("Ctrl+Alt+F1 comes back", eventually(lambda: active() == "tty1"), active())
         time.sleep(0.5)
         vm.type("again\n")
-        check("typing works again", eventually(lambda: read("typed") == "secret one\nagain\n"), repr(read("typed")))
+        check("typing works again", eventually(lambda: read("typed").lstrip() == "secret one\nagain\n"), repr(read("typed")))
         check("with the console keyboard off", vm.run(KBMODE % 1) == K_OFF)
         shot(vm, "3-back")
 
