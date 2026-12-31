@@ -84,7 +84,7 @@ def kernel_release(image: str) -> str:
 
 
 class VM:
-    def __init__(self, kernel: str, session: str, files: dict[str, Path], qemu: list[str]) -> None:
+    def __init__(self, kernel: str, session: str, files: dict[str, Path], qemu: list[str], serial: bool = False) -> None:
         self.dir = Path(tempfile.mkdtemp(prefix="osmvm_"))
         self.proc: subprocess.Popen | None = None
         atexit.register(self.close)
@@ -101,6 +101,8 @@ class VM:
             shutil.copy(src, self.share / name)
         self._initramfs(kernel_release(kernel))
         self.n = 0
+        if serial:
+            qemu = [*qemu, "-serial", f"unix:{self.dir}/serial,server=on,wait=off"]
         qmp = self.dir / "qmp"
         self.proc = subprocess.Popen(
             ["qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-smp", "4", "-m", "3G", "-display", "none", "-nodefaults", "-no-reboot",
@@ -118,6 +120,10 @@ class VM:
             except OSError:
                 time.sleep(0.05)
         self.qf = self.qmp.makefile("rw")
+        if serial:
+            self.tty = socket.socket(socket.AF_UNIX)
+            self.tty.connect(f"{self.dir}/serial")
+            self.tty.settimeout(10)
         self.qf.readline()
         self.cmd("qmp_capabilities")
         self.wait(lambda: (self.share / "cmd/up").exists(), 180, "the machine to boot")
@@ -168,6 +174,16 @@ class VM:
         tmp.rename(tmp.with_suffix(".sh"))
         self.wait(rc.exists, secs, f"`{script[:60]}`")
         return (self.share / "cmd" / f"{stem}.out").read_text().strip()
+
+    def serial(self, script: str) -> str:
+        """Runs `script` in a shell the test started on /dev/ttyS1."""
+        self.n += 1
+        # The shell echoes the line: the quotes keep the echo from looking like the markers
+        self.tty.sendall(f"echo 'BE''GIN{self.n}'; {script}; echo 'E''ND{self.n}'\n".encode())
+        out = b""
+        while f"END{self.n}".encode() not in out:
+            out += self.tty.recv(65536)
+        return out.decode(errors="replace").split(f"BEGIN{self.n}")[-1].split(f"END{self.n}")[0].replace("\r", "").strip()
 
     def keys(self, *chord: str) -> None:
         """Presses a chord on the virtual keyboard, then releases it."""

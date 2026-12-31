@@ -81,9 +81,50 @@ def without_screen() -> None:
         vm.close()
 
 
+def sleeps_and_wakes() -> None:
+    """A real suspend to RAM. The shared folder does not survive it, so what follows goes over a serial line. Plain VGA:
+    virtio's own driver loses its buffers in S3, whatever runs on it."""
+    vm = VM(KERNEL, SESSION, {"osmund-wm": WM}, ["-device", "VGA,xres=1280,yres=800"], serial=True)
+    (vm.share / "hypr.conf").write_text(CONF)
+    try:
+        vm.wait(lambda: (vm.share / "wm.log").exists() and "READY" in (vm.share / "wm.log").read_text(), 40, "the session")
+        client(vm, "/share/ready")
+        vm.run("cp $(command -v busybox) /run/busybox; stty -F /dev/ttyS1 raw -echo; setsid /run/busybox sh </dev/ttyS1 >/dev/ttyS1 2>&1 &")
+        vm.run(
+            f"W=$(ls /run/user/{UID} | grep -E '^wayland-[0-9]+$' | head -1); setsid setpriv --reuid {UID} --regid {UID} --clear-groups "
+            f"env HOME=/run/user/{UID} XDG_RUNTIME_DIR=/run/user/{UID} WAYLAND_DISPLAY=$W foot sh -c 'cat >/run/user/{UID}/typed' >/dev/null 2>&1 &"
+        )
+        typed = lambda: vm.serial(f"/run/busybox cat /run/user/{UID}/typed").strip()  # noqa: E731
+        eventually(lambda: (vm.type("x\n"), time.sleep(0.5), "x" in typed())[-1], 60)
+        time.sleep(0.5)
+        before, after = vm.dir / "before.png", vm.dir / "after.png"
+        vm.screenshot(before)
+        vm.run("(sleep 0.3; systemctl suspend) >/dev/null 2>&1 &")
+        status = lambda: vm.cmd("query-status")["return"]["status"]  # noqa: E731
+        check("suspends", eventually(lambda: status() == "suspended", 20), status())
+        vm.cmd("system_wakeup")
+        vm.serial("true")  # answers once programs run again
+
+        def same() -> bool:
+            vm.screenshot(after)
+            return after.read_bytes() == before.read_bytes()
+
+        check("after waking, the picture is back", eventually(same, 15))
+        vm.type("awake\n")
+        check("and typing works", eventually(lambda: typed().endswith("awake")), repr(typed()))
+        check("and shows", eventually(lambda: not same()))
+        shot(vm, "5-awake")
+    except (TimeoutError, OSError) as e:
+        check("the suspend test runs to its end", False, e)
+    finally:
+        vm.close()
+
+
 def main() -> int:
     blind = threading.Thread(target=without_screen)
     blind.start()
+    sleeper = threading.Thread(target=sleeps_and_wakes)
+    sleeper.start()
     vm = VM(KERNEL, SESSION, {"osmund-wm": WM}, ["-device", "virtio-vga,xres=1280,yres=800", "-device", "virtio-mouse-pci"])
     share = vm.share
     (share / "hypr.conf").write_text(CONF)
@@ -93,6 +134,7 @@ def main() -> int:
         check("starts as a login session", up, read("wm.err") + read("session.log"))
         if not up:
             blind.join()
+            sleeper.join()
             return 1
         check("on the real screen", "DrmKms" in read("wm.log"), read("wm.log"))
         check("the console keyboard is off", vm.run(KBMODE % 1) == K_OFF, vm.run(KBMODE % 1))
@@ -148,6 +190,7 @@ def main() -> int:
         vm.close()
 
     blind.join()
+    sleeper.join()
     print("FAILED: " + ", ".join(failures) if failures else "login safety: all checks passed")
     return 1 if failures else 0
 
