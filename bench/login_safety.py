@@ -98,8 +98,10 @@ def sleeps_and_wakes() -> None:
         eventually(lambda: (vm.type("x\n"), time.sleep(0.5), "x" in typed())[-1], 60)
         time.sleep(0.5)
         # /usr is a shared folder too: a program that touched a page of its own file for the first time after waking would
-        # hang on it. Read every file they have mapped into memory first.
-        vm.run("for p in $(pidof osmund-wm foot cat dbus-daemon systemd-logind); do busybox awk '$6 ~ /^\\// {print $6}' /proc/$p/maps; done | sort -u | while read -r f; do [ -f \"$f\" ] && cat \"$f\" >/dev/null; done")
+        # hang on it. Read every file they have mapped into memory first. That includes systemd-sleep, which freezes the
+        # session before sleeping and thaws it afterwards; the host's sleep hooks would run from /usr, so they are left out.
+        vm.run("mount -t tmpfs none /usr/lib/systemd/system-sleep; F=/usr/lib/systemd/systemd-sleep; cat $F $(ldd $F | busybox awk '/=> \\// {print $3}') >/dev/null")
+        vm.run("for p in 1 $(pidof osmund-wm foot cat dbus-daemon systemd-logind); do busybox awk '$6 ~ /^\\// {print $6}' /proc/$p/maps; done | sort -u | while read -r f; do [ -f \"$f\" ] && cat \"$f\" >/dev/null; done")
         before, after = vm.dir / "before.png", vm.dir / "after.png"
         vm.screenshot(before)
         # The serial line is off while asleep and loses what is sent to it, so the machine says when it is back
@@ -124,7 +126,7 @@ def sleeps_and_wakes() -> None:
 
         ok = eventually(arrives, 20)
         check("and typing works", ok, "" if ok else [typed(), vm.serial(
-            "for p in $(/run/busybox pidof osmund-wm foot cat systemd-logind); do echo; /run/busybox head -c 60 /proc/$p/stat; echo; /run/busybox cat /proc/$p/stack; done; /run/busybox dmesg | /run/busybox tail -3")])
+            "/run/busybox grep . /sys/fs/cgroup/user.slice/cgroup.events; for p in 1 $(/run/busybox pidof osmund-wm systemd-sleep systemd-logind); do echo; /run/busybox head -c 60 /proc/$p/stat; echo; /run/busybox cat /proc/$p/stack; done; /run/busybox dmesg | /run/busybox tail -3")])
         check("and shows", eventually(lambda: not same()))
         shot(vm, "5-awake")
     except (TimeoutError, OSError) as e:
