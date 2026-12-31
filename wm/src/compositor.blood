@@ -136,6 +136,7 @@ pub struct LayerMeta {
     pub blur: bool
     /// The monitor it is on. `rect` is relative to that monitor.
     pub monitor_id: u32
+    tied: bool                      // it asked for that monitor
     pub rect: osmund_wm_core.layout.Rect
 }
 
@@ -413,7 +414,7 @@ pub fn Compositor.new(
 pub fn Compositor.add_virtual_outputs(mut c: Compositor, total_count: u32) {
     if total_count <= 1u32 { return }
     let cap = std.num.min(total_count, 8u32)
-    let cur_x = c.width
+    let cur_x = c.logical_width()
     for idx in 1..cap {
         let num = idx + 1u32
         c.monitors.push(Monitor {
@@ -536,8 +537,7 @@ pub fn Compositor.set_screen(
     c.monitors[0u64].height = height
     c.monitors[0u64].refresh_mhz = refresh_mhz
     c.monitors[0u64].scale_120 = scale
-    srv.monitor_name = name.clone()
-    srv.set_output(width, height, scale)
+    c.publish_screens(mut srv)
     let (nw, nh) = (c.logical_width(), c.logical_height())
     // Floating windows keep their place relative to the screen, and stay reachable on a smaller one
     for i in 0..c.windows.len() {
@@ -2268,7 +2268,7 @@ pub fn Compositor.handle_wl_action(
             }
             let total_w = c.windows.len().to_u32()
             if total_w > c.telemetry.peak_windows { c.telemetry.peak_windows = total_w }
-            srv.notify_win_output_scale(win_id, c.monitors[c.focused_monitor].scale_120)
+            srv.notify_win_output_scale(win_id, c.monitors[c.focused_monitor].id, c.monitors[c.focused_monitor].scale_120)
             c.apply_layout_to_clients(mut srv)
             let wname = c.ws_name(target_ws)
             ipc.broadcast_event("openwindow>>$win_id,$wname,$app_id,$title")
@@ -2385,7 +2385,7 @@ pub fn Compositor.handle_wl_action(
                 c.toggle_morph_minimize(mut srv, mut ipc, c.morphglass.cluster_of(win_id))
             }
         }
-        .LayerSurfaceMap { win_id, pid, layer, ns, w, h, anchor, exclusive_zone, m_top, m_right, m_bottom, m_left, kb_interactivity } => {
+        .LayerSurfaceMap { screen, win_id, pid, layer, ns, w, h, anchor, exclusive_zone, m_top, m_right, m_bottom, m_left, kb_interactivity } => {
             for i in 0..c.layers.len() {
                 if c.layers[i].win_id == win_id {
                     // Already mapped: the client changed its size, position or layer (a panel growing to fit its content)
@@ -2404,17 +2404,19 @@ pub fn Compositor.handle_wl_action(
                     return
                 }
             }
+            let on = c.focused_monitor
+            for i in 0..c.monitors.len() { if c.monitors[i].id + 1u32 == screen { on = i } }
             let lrule = c.mods.evaluate_layer_rules(c.config.layer_rules, ns)
             c.layers.push(LayerMeta {
                 win_id: win_id, pid: pid, layer: layer, namespace_name: ns.clone()
                 width: w, height: h, anchor: anchor, exclusive_zone: exclusive_zone
                 m_top: m_top, m_right: m_right, m_bottom: m_bottom, m_left: m_left
                 kb_interactivity: kb_interactivity, no_anim: lrule.no_anim, blur: lrule.blur
-                monitor_id: c.monitors[c.focused_monitor].id
+                monitor_id: c.monitors[on].id, tied: screen != 0u32
                 rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: w.to_i32(), h: h.to_i32() }
             })
             c.recompute_layers()
-            srv.notify_win_output_scale(win_id, c.monitors[c.focused_monitor].scale_120)
+            srv.notify_win_output_scale(win_id, c.monitors[on].id, c.monitors[on].scale_120)
             c.apply_layout_to_clients(mut srv)
             ipc.broadcast_event("openlayer>>$ns")
         }
@@ -2646,7 +2648,7 @@ pub fn Compositor.handle_wl_action(
             })
             if parent_surface_id != 0u32 || parent_win_id != 0u32 {
                 srv.configure_popup(client_id, xdg_popup_id, xdg_surface_id, rel)
-                srv.notify_surface_output_scale(client_id, surface_id, c.monitors[c.focused_monitor].scale_120)
+                srv.notify_surface_output_scale(client_id, surface_id, c.monitors[c.focused_monitor].id, c.monitors[c.focused_monitor].scale_120)
             }
             c.bg_dirty = true
             c.damage_dirty = true
@@ -2661,7 +2663,7 @@ pub fn Compositor.handle_wl_action(
                     c.popups[i].rel_rect = rel
                     c.popups[i].screen_rect = osmund_wm_core.layout.Rect { x: px + rel.x, y: py + rel.y, w: rel.w, h: rel.h }
                     srv.configure_popup(client_id, xdg_popup_id, c.popups[i].xdg_surface_id, rel)
-                    srv.notify_surface_output_scale(client_id, c.popups[i].surface_id, c.monitors[c.focused_monitor].scale_120)
+                    srv.notify_surface_output_scale(client_id, c.popups[i].surface_id, c.monitors[c.focused_monitor].id, c.monitors[c.focused_monitor].scale_120)
                     break
                 }
             }
@@ -3903,7 +3905,7 @@ priv fn Compositor.handle_single_ipc(
         if spec.auto_pos {
             let max_x = 0i32
             for mi in 0..c.monitors.len() {
-                let rx = c.monitors[mi].x + c.monitors[mi].width
+                let rx = c.monitors[mi].x + unscale_px(c.monitors[mi].width, c.monitors[mi].scale_120)
                 if rx > max_x { max_x = rx }
             }
             mx = max_x
@@ -3936,6 +3938,7 @@ priv fn Compositor.handle_single_ipc(
         })
         c.ws_monitor[c.monitors[c.monitors.len() - 1u64].active_ws.to_u64()] = mid + 1u32
         ipc.broadcast_event(osmund_wm_core.plugin_host.evt_monitor_added_v2(mid, mname, mdesc))
+        c.publish_screens(mut srv)
         c.log_event("output created: $mname (${spec.width}x${spec.height})")
         c.bg_dirty = true
         c.damage_dirty = true
@@ -3954,7 +3957,21 @@ priv fn Compositor.handle_single_ipc(
                 let _ = try { let _ = c.monitors.remove(mi)?; true } catch { _ => false }
                 if c.focused_monitor > mi { c.focused_monitor -= 1u64 }
                 for w in 0..16u64 { if c.ws_monitor[w] == gone + 1u32 { c.ws_monitor[w] = stay + 1u32 } }
-                for li in 0..c.layers.len() { if c.layers[li].monitor_id == gone { c.layers[li].monitor_id = stay } }
+                // A panel made for this monitor closes with it, as its app may open one per monitor. Others move along.
+                let li = 0u64
+                while li < c.layers.len() {
+                    if c.layers[li].monitor_id != gone {
+                        li += 1u64
+                    } else if c.layers[li].tied {
+                        srv.close_layer(c.layers[li].win_id)
+                        let _ = try { let _ = c.layers.remove(li)?; true } catch { _ => false }
+                    } else {
+                        c.layers[li].monitor_id = stay
+                        srv.notify_win_output_scale(c.layers[li].win_id, stay, c.monitors[c.focused_monitor].scale_120)
+                        li += 1u64
+                    }
+                }
+                c.publish_screens(mut srv)
                 c.recompute_layers()
                 c.after_workspaces_moved(mut srv)
                 ipc.broadcast_event(osmund_wm_core.plugin_host.evt_monitor_removed(target_nm))
@@ -4217,7 +4234,7 @@ priv fn Compositor.handle_single_ipc(
                         if mi == c.focused_monitor { c.width = ms.width; c.height = ms.height }
                     }
                 }
-                srv.set_output(c.width, c.height, c.output_scale_120())
+                c.publish_screens(mut srv)
                 c.recompute_layers()
                 c.ensure_fb()
             }
@@ -4254,6 +4271,19 @@ priv fn parse_dir(arg: str) -> Option<osmund_wm_core.layout.Direction> {
     .None
 }
 
+/// Tells the Wayland side which monitors there are. Cheap when nothing changed.
+pub fn Compositor.publish_screens(c: Compositor, mut srv: osmund_wm.wl_server.WlServer) needs { osmund_wm.os_unix.PosixScm } {
+    let list: Vec<osmund_wm.wl_server.Screen> = Vec.with_capacity(c.monitors.len())
+    for i in 0..c.monitors.len() {
+        let m = c.monitors[i]
+        list.push(osmund_wm.wl_server.Screen {
+            id: m.id, name: m.name.clone(), desc: m.desc.clone(), x: m.x, y: m.y
+            width: m.width, height: m.height, scale_120: m.scale_120, refresh_mhz: m.refresh_mhz
+        })
+    }
+    srv.set_screens(move list, c.monitors[c.focused_monitor].id)
+}
+
 /// Makes monitor `idx` the current one. `width`, `active_workspace` and the rest of the working state always describe the
 /// current monitor; each other monitor keeps its own in `monitors`.
 priv fn Compositor.enter_monitor(mut c: Compositor, idx: u64) {
@@ -4285,6 +4315,7 @@ priv fn Compositor.enter_monitor(mut c: Compositor, idx: u64) {
 pub fn Compositor.focus_monitor(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, mut ipc: osmund_wm.hypr_ipc.IpcServer, idx: u64) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     if idx >= c.monitors.len() || idx == c.focused_monitor { return }
     c.enter_monitor(idx)
+    c.publish_screens(mut srv)
     c.apply_layout_to_clients(mut srv)
     ipc.broadcast_event("focusedmon>>${c.monitors[idx].name},${c.ws_name(c.active_workspace)}")
     ipc.broadcast_event("focusedmonv2>>${c.monitors[idx].name},${c.active_workspace}")
@@ -4413,7 +4444,7 @@ priv fn Compositor.after_workspaces_moved(mut c: Compositor, mut srv: osmund_wm.
         let .Some(h) = c.workspace_home(ws) else { continue }
         if c.windows[i].monitor_id == c.monitors[h].id { continue }
         c.windows[i].monitor_id = c.monitors[h].id
-        srv.notify_win_output_scale(c.windows[i].win_id, c.monitors[h].scale_120)
+        srv.notify_win_output_scale(c.windows[i].win_id, c.monitors[h].id, c.monitors[h].scale_120)
     }
     c.focused_win = c.ws_focused[c.ws_idx()]
     c.apply_layout_to_clients(mut srv)
@@ -4475,7 +4506,7 @@ pub fn Compositor.move_focused_to_workspace(
         c.windows[mi].workspace = dst.to_u32()
         if to_mon != c.focused_monitor {
             c.windows[mi].monitor_id = c.monitors[to_mon].id
-            srv.notify_win_output_scale(wid, c.monitors[to_mon].scale_120)
+            srv.notify_win_output_scale(wid, c.monitors[to_mon].id, c.monitors[to_mon].scale_120)
         }
         c.morphglass.unregister_window(wid)
     }
@@ -6078,14 +6109,14 @@ test "Compositor handles layer exclusive zones, Master+Dwindle layouts, and name
         win_id: 100u32, pid: 1000i32, layer: 2u32, namespace_name: "osmund-bar"
         width: 1920u32, height: 24u32, anchor: 13u32, exclusive_zone: 24i32
         m_top: 0i32, m_right: 0i32, m_bottom: 0i32, m_left: 0i32
-        kb_interactivity: 0u32, no_anim: false, blur: true, monitor_id: 0u32
+        kb_interactivity: 0u32, no_anim: false, blur: true, monitor_id: 0u32, tied: false
         rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 24i32 }
     })
     comp.layers.push(LayerMeta {
         win_id: 101u32, pid: 1000i32, layer: 2u32, namespace_name: "osmund-dock"
         width: 800u32, height: 48u32, anchor: 2u32, exclusive_zone: 48i32
         m_top: 0i32, m_right: 0i32, m_bottom: 0i32, m_left: 0i32
-        kb_interactivity: 0u32, no_anim: false, blur: true, monitor_id: 0u32
+        kb_interactivity: 0u32, no_anim: false, blur: true, monitor_id: 0u32, tied: false
         rect: osmund_wm_core.layout.Rect { x: 560i32, y: 1152i32, w: 800i32, h: 48i32 }
     })
     comp.recompute_layers()
@@ -6648,12 +6679,12 @@ test "a mapped layer surface follows later size changes, and exclusive or clicke
 
             // A panel opens 8px tall, then grows once its content has loaded
             comp.handle_wl_action(mut srv, mut ipc, .LayerSurfaceMap {
-                win_id: 9u32, pid: 2i32, layer: 3u32, ns: "osmund-panel", w: 400u32, h: 8u32, anchor: 9u32, exclusive_zone: 0i32
+                screen: 0u32, win_id: 9u32, pid: 2i32, layer: 3u32, ns: "osmund-panel", w: 400u32, h: 8u32, anchor: 9u32, exclusive_zone: 0i32
                 m_top: 10i32, m_right: 10i32, m_bottom: 0i32, m_left: 0i32, kb_interactivity: 0u32
             })
             assert comp.layers.len() == 1u64 && comp.layers[0u64].rect.h == 8i32 && comp.keyboard_target() == 1u32
             comp.handle_wl_action(mut srv, mut ipc, .LayerSurfaceMap {
-                win_id: 9u32, pid: 2i32, layer: 3u32, ns: "osmund-panel", w: 400u32, h: 600u32, anchor: 9u32, exclusive_zone: 0i32
+                screen: 0u32, win_id: 9u32, pid: 2i32, layer: 3u32, ns: "osmund-panel", w: 400u32, h: 600u32, anchor: 9u32, exclusive_zone: 0i32
                 m_top: 10i32, m_right: 10i32, m_bottom: 0i32, m_left: 0i32, kb_interactivity: 1u32
             })
             assert comp.layers.len() == 1u64

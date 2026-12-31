@@ -180,8 +180,9 @@ pub enum WlAction {
     ToplevelRequestMaximize { win_id: u32 }
     ToplevelRequestMinimize { win_id: u32 }
     ToplevelRequestMove { win_id: u32 }
+    /// `screen`: the id + 1 of the monitor the client asked for, 0 = any.
     LayerSurfaceMap {
-        win_id: u32, pid: i32, layer: u32, ns: str, w: u32, h: u32,
+        screen: u32, win_id: u32, pid: i32, layer: u32, ns: str, w: u32, h: u32,
         anchor: u32, exclusive_zone: i32, m_top: i32, m_right: i32, m_bottom: i32, m_left: i32,
         kb_interactivity: u32,
     }
@@ -439,7 +440,9 @@ pub struct SurfaceState {
     pub current_transform: osmund_wm_core.render.SurfaceTransform
     pub fractional_scale_obj_id: u32
     pub last_sent_scale_120: u32
-    pub entered_output: bool
+    /// Where it is, as the screen's id + 1 (0 = nowhere yet), and where it asked to be if it is a panel.
+    pub on_screen: u32
+    layer_screen: u32
     pub commit_serial: u64          // changes whenever the surface's pixels may have changed; unique per client
     pub input_region: osmund_wm_core.surface_tree.InputRegion
     pub pending_input: Option<osmund_wm_core.surface_tree.InputRegion>
@@ -553,6 +556,47 @@ priv fn TypedText.none() -> TypedText {
     TypedText { commit: "", preedit: "", has_preedit: false, pre_begin: 0i32, pre_end: 0i32, before: 0u32, after: 0u32 }
 }
 
+/// A monitor as apps are told about it. `x`, `y`: its place in the desktop, in logical pixels; `width`, `height`: pixels.
+pub struct Screen {
+    pub id: u32
+    pub name: str
+    pub desc: str
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub scale_120: u32
+    pub refresh_mhz: i32
+}
+
+/// The registry name of a monitor's `wl_output`. The first keeps the fixed one.
+priv fn screen_global(id: u32) -> u32 { if id == 0u32 { GLOBAL_OUTPUT } else { 1000u32 + id } }
+
+priv fn Screen.logical(p: Screen) -> (u32, u32) {
+    let s = std.num.max(p.scale_120, 60u32).to_i32()
+    (std.num.max((p.width * 120i32 + s / 2i32) / s, 1i32).to_u32(), std.num.max((p.height * 120i32 + s / 2i32) / s, 1i32).to_u32())
+}
+
+priv fn Screen.same_place(a: Screen, b: Screen) -> bool {
+    a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height && a.scale_120 == b.scale_120 && a.refresh_mhz == b.refresh_mhz
+}
+
+priv fn find_screen(screens: [Screen], id: u32) -> Option<u64> {
+    for i in 0..screens.len() { if screens[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn clone_screens(from: [Screen]) -> Vec<Screen> {
+    let out: Vec<Screen> = Vec.with_capacity(from.len())
+    for i in 0..from.len() {
+        out.push(Screen {
+            id: from[i].id, name: from[i].name.clone(), desc: from[i].desc.clone(), x: from[i].x, y: from[i].y
+            width: from[i].width, height: from[i].height, scale_120: from[i].scale_120, refresh_mhz: from[i].refresh_mhz
+        })
+    }
+    out
+}
+
 /// A `zwp_virtual_keyboard_v1` and the keymap it uploaded.
 @derive(Copy)
 pub struct VirtualKeyboardRecord {
@@ -576,8 +620,10 @@ pub struct WlClient {
     pub objects: Map<u32, ObjKind>
     pub surfaces: Vec<SurfaceState>
     pub positioners: Vec<XdgPositionerRecord>
-    pub outputs: Vec<u32>
-    pub xdg_outputs: Vec<(u32, u32)>    // (id, version)
+    pub outputs: Vec<(u32, u32)>            // (id, screen id)
+    pub xdg_outputs: Vec<(u32, u32, u32)>   // (id, version, screen id)
+    registries: Vec<u32>
+    screens: Vec<Screen>
     pub keyboards: Vec<u32>
     pub pointers: Vec<u32>
     pub touches: Vec<u32>
@@ -635,6 +681,8 @@ pub fn WlClient.new(id: u32, raw_fd: i32, pid: i32) -> WlClient {
         positioners: Vec.new()
         outputs: Vec.new()
         xdg_outputs: Vec.new()
+        registries: Vec.new()
+        screens: [Screen { id: 0u32, name: "HEADLESS-1", desc: "test", x: 0i32, y: 0i32, width: 1920i32, height: 1080i32, scale_120: 120u32, refresh_mhz: 60000i32 }]
         keyboards: Vec.new()
         pointers: Vec.new()
         touches: Vec.new()
@@ -820,8 +868,7 @@ pub struct WlServer {
     pub width: i32
     pub height: i32
     pub scale_120: u32
-    pub monitor_name: str
-    pub monitor_desc: str
+    pub screens: Vec<Screen>
     pub repeat_rate: i32
     pub repeat_delay: i32
     pub next_client_id: u32
@@ -921,8 +968,7 @@ pub fn WlServer.create(
         width: width
         height: height
         scale_120: if scale_120 >= 60u32 { scale_120 } else { 120u32 }
-        monitor_name: monitor_name.clone()
-        monitor_desc: monitor_desc.clone()
+        screens: [Screen { id: 0u32, name: monitor_name.clone(), desc: monitor_desc.clone(), x: 0i32, y: 0i32, width: width, height: height, scale_120: scale_120, refresh_mhz: 60000i32 }]
         repeat_rate: repeat_rate
         repeat_delay: repeat_delay
         next_client_id: 1u32
@@ -972,8 +1018,7 @@ pub fn WlServer.dummy_for_test(width: i32, height: i32) -> WlServer {
         width: width
         height: height
         scale_120: 120u32
-        monitor_name: "HEADLESS-1"
-        monitor_desc: "test"
+        screens: [Screen { id: 0u32, name: "HEADLESS-1", desc: "test", x: 0i32, y: 0i32, width: 1920i32, height: 1080i32, scale_120: 120u32, refresh_mhz: 60000i32 }]
         repeat_rate: 40i32
         repeat_delay: 250i32
         next_client_id: 1u32
@@ -1050,6 +1095,7 @@ pub fn WlServer.accept_new_clients(mut s: WlServer, mut new_fds: Vec<i32>) needs
             let cid = s.next_client_id
             s.next_client_id += 1u32
             let nc = WlClient.new(cid, raw, pid)
+            nc.screens = clone_screens(s.screens)
             if s.dmabuf_formats.len() > 0u64 { nc.dmabuf_formats = s.dmabuf_formats.clone() }
             s.clients.push(move nc)
             new_fds.push(raw)
@@ -1110,10 +1156,15 @@ priv fn send_delete_id(mut c: WlClient, obj_id: u32) {
             break
         }
     }
-    drop_id(mut c.outputs, obj_id)
+    drop_id(mut c.registries, obj_id)
+    for i in 0..c.outputs.len() {
+        if c.outputs[i].0 == obj_id {
+            let _ = try { let _ = c.outputs.remove(i)?; true } catch { _ => false }
+            break
+        }
+    }
     for i in 0..c.xdg_outputs.len() {
-        let (id, _) = c.xdg_outputs[i]
-        if id == obj_id {
+        if c.xdg_outputs[i].0 == obj_id {
             let _ = try { let _ = c.xdg_outputs.remove(i)?; true } catch { _ => false }
             break
         }
@@ -1334,13 +1385,14 @@ priv fn dispatch_display(mut c: WlClient, mut sc: ServerCounters, opcode: u16, p
     } else if opcode == 1u16 {
         if r.u32(payload) is .Some(reg_id) {
             c.objects.insert(reg_id, .Registry)
+            c.registries.push(reg_id)
             send_global(mut c, reg_id, GLOBAL_COMPOSITOR, "wl_compositor", 6u32)
             send_global(mut c, reg_id, GLOBAL_SUBCOMPOSITOR, "wl_subcompositor", 1u32)
             send_global(mut c, reg_id, GLOBAL_SHM, "wl_shm", 1u32)
             send_global(mut c, reg_id, GLOBAL_DATA_DEV_MGR, "wl_data_device_manager", 3u32)
             send_global(mut c, reg_id, GLOBAL_XDG_WM_BASE, "xdg_wm_base", 7u32)
             send_global(mut c, reg_id, GLOBAL_SEAT, "wl_seat", 9u32)
-            send_global(mut c, reg_id, GLOBAL_OUTPUT, "wl_output", 4u32)
+            for i in 0..c.screens.len() { send_global(mut c, reg_id, screen_global(c.screens[i].id), "wl_output", 4u32) }
             send_global(mut c, reg_id, GLOBAL_XDG_DECORATION, "zxdg_decoration_manager_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_LAYER_SHELL, "zwlr_layer_shell_v1", 5u32)
             send_global(mut c, reg_id, GLOBAL_SCREENCOPY, "zwlr_screencopy_manager_v1", 3u32)
@@ -1409,11 +1461,62 @@ priv fn dispatch_display(mut c: WlClient, mut sc: ServerCounters, opcode: u16, p
     }
 }
 
+/// Tells a client about a monitor through one of its `wl_output`s: everything at first, then what can change.
+priv fn describe_output(mut c: WlClient, obj: u32, screen: u32, first: bool) {
+    let .Some(i) = find_screen(c.screens, screen) else { return }
+    let ver = output_version(c, obj)
+    let hg = osmund_wm.wl_wire.begin_msg(mut c.out_buf, obj, 0u16)
+    c.out_buf.push_u32_le(c.screens[i].x.to_u32())
+    c.out_buf.push_u32_le(c.screens[i].y.to_u32())
+    c.out_buf.push_u32_le(344u32)
+    c.out_buf.push_u32_le(194u32)
+    c.out_buf.push_u32_le(0u32)
+    osmund_wm.wl_wire.push_str_wl(mut c.out_buf, "OSmund")
+    osmund_wm.wl_wire.push_str_wl(mut c.out_buf, c.screens[i].desc)
+    c.out_buf.push_u32_le(0u32)
+    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hg, 0u16)
+    let hm = osmund_wm.wl_wire.begin_msg(mut c.out_buf, obj, 1u16)
+    c.out_buf.push_u32_le(3u32) // current | preferred
+    c.out_buf.push_u32_le(c.screens[i].width.to_u32())
+    c.out_buf.push_u32_le(c.screens[i].height.to_u32())
+    c.out_buf.push_u32_le(std.num.max(c.screens[i].refresh_mhz, 1000i32).to_u32())
+    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hm, 1u16)
+    if ver >= 2u32 { send_u32(mut c, obj, 3u16, integer_buffer_scale(c.screens[i].scale_120)) }
+    if ver >= 4u32 && first {
+        let hn = osmund_wm.wl_wire.begin_msg(mut c.out_buf, obj, 4u16)
+        osmund_wm.wl_wire.push_str_wl(mut c.out_buf, c.screens[i].name)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hn, 4u16)
+        let hd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, obj, 5u16)
+        osmund_wm.wl_wire.push_str_wl(mut c.out_buf, c.screens[i].desc)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hd, 5u16)
+    }
+    if ver >= 2u32 && first { send_bare(mut c, obj, 2u16) }
+}
+
+/// The same through a `zxdg_output_v1`: place and size in logical pixels. The caller sends `done`.
+priv fn describe_xdg_output(mut c: WlClient, obj: u32, ver: u32, screen: u32, first: bool) {
+    let .Some(i) = find_screen(c.screens, screen) else { return }
+    let (lw, lh) = c.screens[i].logical()
+    pointer_msg2(mut c, obj, 0u16, c.screens[i].x.to_u32(), c.screens[i].y.to_u32())
+    pointer_msg2(mut c, obj, 1u16, lw, lh)
+    if ver >= 2u32 && first {
+        let hn = osmund_wm.wl_wire.begin_msg(mut c.out_buf, obj, 3u16)
+        osmund_wm.wl_wire.push_str_wl(mut c.out_buf, c.screens[i].name)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hn, 3u16)
+        let hd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, obj, 4u16)
+        osmund_wm.wl_wire.push_str_wl(mut c.out_buf, c.screens[i].desc)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hd, 4u16)
+    }
+}
+
+priv fn output_screen(c: WlClient, obj: u32) -> Option<u32> {
+    for i in 0..c.outputs.len() { if c.outputs[i].0 == obj { return .Some(c.outputs[i].1) } }
+    .None
+}
+
 priv fn dispatch_registry(
     mut c: WlClient,
     mut sc: ServerCounters,
-    mon_name: str,
-    mon_desc: str,
     opcode: u16,
     payload: [u8],
 ) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
@@ -1453,44 +1556,17 @@ priv fn dispatch_registry(
             osmund_wm.wl_wire.finish_msg(mut c.out_buf, hn, 1u16)
         }
     }
-    else if name == GLOBAL_OUTPUT {
+    else if name == GLOBAL_OUTPUT || name >= 1000u32 {
+        // Bound too late, the monitor may be gone already: the object then exists, but says nothing
+        let id = if name == GLOBAL_OUTPUT { 0u32 } else { name - 1000u32 }
         c.objects.insert(new_id, .Output { ver: ver })
-        c.outputs.push(new_id)
-        let hg = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 0u16)
-        c.out_buf.push_u32_le(0u32)
-        c.out_buf.push_u32_le(0u32)
-        c.out_buf.push_u32_le(344u32)
-        c.out_buf.push_u32_le(194u32)
-        c.out_buf.push_u32_le(0u32)
-        osmund_wm.wl_wire.push_str_wl(mut c.out_buf, "OSmund")
-        osmund_wm.wl_wire.push_str_wl(mut c.out_buf, mon_desc)
-        c.out_buf.push_u32_le(0u32)
-        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hg, 0u16)
-
-        let hm = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 1u16)
-        c.out_buf.push_u32_le(3u32) // current | preferred
-        c.out_buf.push_u32_le(sc.width.to_u32())
-        c.out_buf.push_u32_le(sc.height.to_u32())
-        c.out_buf.push_u32_le(60000u32)
-        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hm, 1u16)
-
-        if ver >= 2u32 {
-            let int_scale = integer_buffer_scale(sc.scale_120)
-            let hs = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 3u16)
-            c.out_buf.push_u32_le(int_scale)
-            osmund_wm.wl_wire.finish_msg(mut c.out_buf, hs, 3u16)
-        }
-        if ver >= 4u32 {
-            let hn = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 4u16)
-            osmund_wm.wl_wire.push_str_wl(mut c.out_buf, mon_name)
-            osmund_wm.wl_wire.finish_msg(mut c.out_buf, hn, 4u16)
-            let hdesc = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 5u16)
-            osmund_wm.wl_wire.push_str_wl(mut c.out_buf, mon_desc)
-            osmund_wm.wl_wire.finish_msg(mut c.out_buf, hdesc, 5u16)
-        }
-        if ver >= 2u32 {
-            let hd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 2u16)
-            osmund_wm.wl_wire.finish_msg(mut c.out_buf, hd, 2u16)
+        c.outputs.push((new_id, id))
+        describe_output(mut c, new_id, id, true)
+        for i in 0..c.surfaces.len() {
+            if c.surfaces[i].on_screen == id + 1u32 {
+                let sid = c.surfaces[i].surface_obj_id
+                send_u32(mut c, sid, 0u16, new_id)
+            }
         }
     }
     else if name == GLOBAL_XDG_DECORATION { c.objects.insert(new_id, .XdgDecorationMgr) }
@@ -1735,7 +1811,8 @@ priv fn dispatch_compositor(mut c: WlClient, opcode: u16, payload: [u8]) {
                 current_transform: id_tf
                 fractional_scale_obj_id: 0u32
                 last_sent_scale_120: 0u32
-                entered_output: false
+                on_screen: 0u32
+                layer_screen: 0u32
                 commit_serial: 0u64
                 input_region: osmund_wm_core.surface_tree.InputRegion.whole_surface()
                 pending_input: .None
@@ -1915,6 +1992,7 @@ priv fn update_layer_surface(c: WlClient, mut actions: Vec<WlAction>, si: u64) {
     let lw = if c.surfaces[si].layer_w > 0u32 || (anc & 12u32) == 12u32 { c.surfaces[si].layer_w } else { 320u32 }
     let lh = if c.surfaces[si].layer_h > 0u32 || (anc & 3u32) == 3u32 { c.surfaces[si].layer_h } else { 36u32 }
     actions.push(.LayerSurfaceMap {
+        screen: c.surfaces[si].layer_screen
         win_id: c.surfaces[si].win_id
         pid: c.pid
         layer: c.surfaces[si].layer_kind
@@ -2391,8 +2469,6 @@ priv fn find_positioner_idx(c: WlClient, pos_id: u32) -> Option<u64> {
 priv fn dispatch_xdg_and_ext(
     mut c: WlClient,
     mut sc: ServerCounters,
-    mon_name: str,
-    mon_desc: str,
     mut actions: Vec<WlAction>,
     mut new_win_reg: u32,
     kind: ObjKind,
@@ -2617,7 +2693,7 @@ priv fn dispatch_xdg_and_ext(
             if opcode == 0u16 {
                 let .Some(ls_id) = r.u32(payload) else { return }
                 let .Some(surf_id) = r.u32(payload) else { return }
-                let .Some(_out_id) = r.u32(payload) else { return }
+                let .Some(out_id) = r.u32(payload) else { return }
                 let .Some(layer) = r.u32(payload) else { return }
                 let ns = r.str_owned(payload) ?? "layer"
                 let wid = sc.alloc_win_id()
@@ -2628,6 +2704,7 @@ priv fn dispatch_xdg_and_ext(
                     c.surfaces[si].has_layer = true
                     c.surfaces[si].layer_surface_id = ls_id
                     c.surfaces[si].layer_kind = layer
+                    c.surfaces[si].layer_screen = if output_screen(c, out_id) is .Some(on) { on + 1u32 } else { 0u32 }
                     c.surfaces[si].app_id = ns
                 }
             } else if opcode == 1u16 {
@@ -2773,23 +2850,9 @@ priv fn dispatch_xdg_and_ext(
                 if r.u32(payload) is .Some(xoid) {
                     let out_id = r.u32(payload) ?? 0u32
                     c.objects.insert(xoid, .XdgOutput)
-                    c.xdg_outputs.push((xoid, ver))
-                    let hp = osmund_wm.wl_wire.begin_msg(mut c.out_buf, xoid, 0u16)
-                    c.out_buf.push_u32_le(0u32)
-                    c.out_buf.push_u32_le(0u32)
-                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hp, 0u16)
-                    let hs = osmund_wm.wl_wire.begin_msg(mut c.out_buf, xoid, 1u16)
-                    c.out_buf.push_u32_le(sc.logical_w().to_u32())
-                    c.out_buf.push_u32_le(sc.logical_h().to_u32())
-                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hs, 1u16)
-                    if ver >= 2u32 {
-                        let hn = osmund_wm.wl_wire.begin_msg(mut c.out_buf, xoid, 3u16)
-                        osmund_wm.wl_wire.push_str_wl(mut c.out_buf, mon_name)
-                        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hn, 3u16)
-                        let hdesc = osmund_wm.wl_wire.begin_msg(mut c.out_buf, xoid, 4u16)
-                        osmund_wm.wl_wire.push_str_wl(mut c.out_buf, mon_desc)
-                        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hdesc, 4u16)
-                    }
+                    let screen = output_screen(c, out_id) ?? 0u32
+                    c.xdg_outputs.push((xoid, ver, screen))
+                    describe_xdg_output(mut c, xoid, ver, screen, true)
                     // From v3, wl_output.done (v2+) commits these values and xdg_output.done is deprecated.
                     // GTK4 waits for it: without it the monitor scale stays 0 and Ghostty crashes.
                     let out_has_done = if c.objects.lookup(out_id) is .Some(o) {
@@ -4314,8 +4377,6 @@ priv fn dispatch_m20(
 priv fn dispatch_one_on_client(
     mut c: WlClient,
     mut sc: ServerCounters,
-    mon_name: str,
-    mon_desc: str,
     clip_mimes: [str],
     mut actions: Vec<WlAction>,
     mut new_win_reg: u32,
@@ -4326,7 +4387,7 @@ priv fn dispatch_one_on_client(
     let .Some(kind) = c.objects.lookup(obj_id) else { return .None }
     match kind {
         .Display => { dispatch_display(mut c, mut sc, opcode, payload); .None }
-        .Registry => { dispatch_registry(mut c, mut sc, mon_name, mon_desc, opcode, payload); .None }
+        .Registry => { dispatch_registry(mut c, mut sc, opcode, payload); .None }
         .Compositor => { dispatch_compositor(mut c, opcode, payload); .None }
         .Surface { .. } => {
             if opcode == 0u16 {
@@ -4498,7 +4559,7 @@ priv fn dispatch_one_on_client(
         }
         .Callback => .None
         _ => {
-            dispatch_xdg_and_ext(mut c, mut sc, mon_name, mon_desc, mut actions, mut new_win_reg, kind, obj_id, opcode, payload)
+            dispatch_xdg_and_ext(mut c, mut sc, mut actions, mut new_win_reg, kind, obj_id, opcode, payload)
             .None
         }
     }
@@ -5056,56 +5117,65 @@ pub fn WlServer.configure_layer(mut s: WlServer, win_id: u32, w: u32, h: u32) {
     s.next_serial += 1u32
 }
 
-/// The screen's size or scale changed while running. Announces it to every client: outputs first, then the scale of every
-/// surface, so an idle bar redraws sharp without having to commit first. Laying out again gives panels their new size.
-pub fn WlServer.set_output(mut s: WlServer, width: i32, height: i32, scale_120: u32) needs { osmund_wm.os_unix.PosixScm } {
-    if s.width == width && s.height == height && s.scale_120 == scale_120 { return }
-    s.width = width
-    s.height = height
-    s.scale_120 = scale_120
-    let sc = s.counters()
+/// The monitors changed: one was added, removed, moved, or given another size or scale. Announces what is new to every
+/// client, outputs before surfaces, so an idle bar redraws sharp without having to commit first. `current` has the focus.
+pub fn WlServer.set_screens(mut s: WlServer, move screens: Vec<Screen>, current: u32) needs { osmund_wm.os_unix.PosixScm } {
+    if find_screen(screens, current) is .Some(i) {
+        s.width = screens[i].width
+        s.height = screens[i].height
+        s.scale_120 = screens[i].scale_120
+    }
+    let news = screens.len() != s.screens.len()
+    for i in 0..screens.len() {
+        if find_screen(s.screens, screens[i].id) is .Some(k) { if !s.screens[k].same_place(screens[i]) || s.screens[k].name != screens[i].name { news = true } } else { news = true }
+    }
+    if !news { return }
+    let old = std.mem.replace(mut s.screens, move screens)
     for ci in 0..s.clients.len() {
-        for oi in 0..s.clients[ci].outputs.len() {
-            let id = s.clients[ci].outputs[oi]
-            let hm = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, id, 1u16)
-            s.clients[ci].out_buf.push_u32_le(3u32) // current | preferred
-            s.clients[ci].out_buf.push_u32_le(width.to_u32())
-            s.clients[ci].out_buf.push_u32_le(height.to_u32())
-            s.clients[ci].out_buf.push_u32_le(60000u32)
-            osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hm, 1u16)
-            if output_version(s.clients[ci], id) >= 2u32 {
-                let hs = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, id, 3u16)
-                s.clients[ci].out_buf.push_u32_le(integer_buffer_scale(scale_120))
-                osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hs, 3u16)
+        s.clients[ci].screens = clone_screens(s.screens)
+        for ri in 0..s.clients[ci].registries.len() {
+            let reg = s.clients[ci].registries[ri]
+            for i in 0..old.len() { if find_screen(s.screens, old[i].id) is .None { send_u32(mut s.clients[ci], reg, 1u16, screen_global(old[i].id)) } }
+            for i in 0..s.screens.len() {
+                if find_screen(old, s.screens[i].id) is .None { send_global(mut s.clients[ci], reg, screen_global(s.screens[i].id), "wl_output", 4u32) }
             }
         }
-        for xi in 0..s.clients[ci].xdg_outputs.len() {
-            let (id, ver) = s.clients[ci].xdg_outputs[xi]
-            let hl = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, id, 1u16)
-            s.clients[ci].out_buf.push_u32_le(sc.logical_w().to_u32())
-            s.clients[ci].out_buf.push_u32_le(sc.logical_h().to_u32())
-            osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hl, 1u16)
-            if ver < 3u32 {
-                let hd = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, id, 2u16)
-                osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hd, 2u16)
+        for i in 0..s.screens.len() {
+            let id = s.screens[i].id
+            let .Some(k) = find_screen(old, id) else { continue }
+            if old[k].same_place(s.screens[i]) { continue }
+            for oi in 0..s.clients[ci].outputs.len() {
+                let (obj, on) = s.clients[ci].outputs[oi]
+                if on == id { describe_output(mut s.clients[ci], obj, id, false) }
             }
-        }
-        // wl_output.done applies all of the above together
-        for oi in 0..s.clients[ci].outputs.len() {
-            let id = s.clients[ci].outputs[oi]
-            if output_version(s.clients[ci], id) < 2u32 { continue }
-            let hd = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, id, 2u16)
-            osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hd, 2u16)
-        }
-        for si in 0..s.clients[ci].surfaces.len() {
-            // Subsurfaces follow their parent
-            if s.clients[ci].surfaces[si].is_subsurface { continue }
-            let sid = s.clients[ci].surfaces[si].surface_obj_id
-            let _ = notify_scale_on_client_recursive(mut s.clients[ci], sid, scale_120, 0u32)
+            for xi in 0..s.clients[ci].xdg_outputs.len() {
+                let (obj, ver, on) = s.clients[ci].xdg_outputs[xi]
+                if on != id { continue }
+                describe_xdg_output(mut s.clients[ci], obj, ver, id, false)
+                if ver < 3u32 { send_bare(mut s.clients[ci], obj, 2u16) }
+            }
+            // wl_output.done applies all of the above together
+            for oi in 0..s.clients[ci].outputs.len() {
+                let (obj, on) = s.clients[ci].outputs[oi]
+                if on == id && output_version(s.clients[ci], obj) >= 2u32 { send_bare(mut s.clients[ci], obj, 2u16) }
+            }
+            for si in 0..s.clients[ci].surfaces.len() {
+                // Subsurfaces follow their parent
+                if s.clients[ci].surfaces[si].is_subsurface || s.clients[ci].surfaces[si].on_screen != id + 1u32 { continue }
+                let sid = s.clients[ci].surfaces[si].surface_obj_id
+                let _ = notify_scale_on_client_recursive(mut s.clients[ci], sid, id, s.screens[i].scale_120, 0u32)
+            }
         }
         flush_client_out(mut s.clients[ci])
     }
-    s.next_serial = sc.next_serial
+}
+
+/// The monitor a panel asked for is gone, and the panel with it.
+pub fn WlServer.close_layer(mut s: WlServer, win_id: u32) {
+    let .Some((cid, sid)) = s.find_win_surface(win_id) else { return }
+    let .Some((ci, si)) = s.find_surface_idx_on_client(cid, sid) else { return }
+    let ls = s.clients[ci].surfaces[si].layer_surface_id
+    send_bare(mut s.clients[ci], ls, 1u16)
 }
 
 priv fn output_version(c: WlClient, id: u32) -> u32 {
@@ -5200,8 +5270,6 @@ pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool nee
         let pool_op = dispatch_one_on_client(
             mut s.clients[c_idx],
             mut sc,
-            s.monitor_name,
-            s.monitor_desc,
             s.clipboard.mimes,
             mut s.actions,
             mut new_win,
@@ -5452,7 +5520,7 @@ pub fn WlServer.send_popup_done(
 
 /// Notifies a surface (and its subsurfaces) of a monitor's fractional scale (`scale_120`, e.g. 120=1x, 180=1.5x, 240=2x).
 /// Emits `wp_fractional_scale_v1.preferred_scale(scale_120)` and `wl_surface.preferred_buffer_scale` on change!
-priv fn notify_scale_on_client_recursive(mut c: WlClient, surf_obj_id: u32, scale_120: u32, depth: u32) -> bool {
+priv fn notify_scale_on_client_recursive(mut c: WlClient, surf_obj_id: u32, screen: u32, scale_120: u32, depth: u32) -> bool {
     if depth >= 16u32 { return false }
     let .Some(si) = find_surface_idx(c, surf_obj_id) else { return false }
     let changed = false
@@ -5475,20 +5543,23 @@ priv fn notify_scale_on_client_recursive(mut c: WlClient, surf_obj_id: u32, scal
         }
         changed = true
     }
-    // wl_surface.enter(output), once. Kept apart from the scale: a client that asked for its fractional scale before
-    // mapping already has that, but still needs to know its output (mpv sizes its video from it)
-    if !c.surfaces[si].entered_output && c.outputs.len() > 0u64 {
-        c.surfaces[si].entered_output = true
-        let he = osmund_wm.wl_wire.begin_msg(mut c.out_buf, surf_obj_id, 0u16)
-        c.out_buf.push_u32_le(c.outputs[0u64])
-        osmund_wm.wl_wire.finish_msg(mut c.out_buf, he, 0u16)
+    // wl_surface.enter and leave. Kept apart from the scale: a client that asked for its fractional scale before mapping
+    // already has that, but still needs to know its output (mpv sizes its video from it)
+    let was = c.surfaces[si].on_screen
+    if was != screen + 1u32 {
+        c.surfaces[si].on_screen = screen + 1u32
+        for oi in 0..c.outputs.len() {
+            let (obj, on) = c.outputs[oi]
+            if on + 1u32 == was { send_u32(mut c, surf_obj_id, 1u16, obj) }
+            if on == screen { send_u32(mut c, surf_obj_id, 0u16, obj) }
+        }
         changed = true
     }
     let total = c.surfaces.len()
     for ci in 0..total {
         if c.surfaces[ci].is_subsurface && c.surfaces[ci].parent_surface_id == surf_obj_id {
             let child_sid = c.surfaces[ci].surface_obj_id
-            if notify_scale_on_client_recursive(mut c, child_sid, eff_scale, depth + 1u32) {
+            if notify_scale_on_client_recursive(mut c, child_sid, screen, eff_scale, depth + 1u32) {
                 changed = true
             }
         }
@@ -5500,10 +5571,11 @@ pub fn WlServer.notify_surface_output_scale(
     mut s: WlServer,
     client_id: u32,
     surface_obj_id: u32,
+    screen: u32,
     scale_120: u32,
 ) needs { osmund_wm.os_unix.PosixScm } {
     let .Some(ci) = s.find_client_idx_by_id(client_id) else { return }
-    if notify_scale_on_client_recursive(mut s.clients[ci], surface_obj_id, scale_120, 0u32) {
+    if notify_scale_on_client_recursive(mut s.clients[ci], surface_obj_id, screen, scale_120, 0u32) {
         flush_client_out(mut s.clients[ci])
     }
 }
@@ -5511,10 +5583,11 @@ pub fn WlServer.notify_surface_output_scale(
 pub fn WlServer.notify_win_output_scale(
     mut s: WlServer,
     win_id: u32,
+    screen: u32,
     scale_120: u32,
 ) needs { osmund_wm.os_unix.PosixScm } {
     if s.find_win_surface(win_id) is .Some((cid, sid)) {
-        s.notify_surface_output_scale(cid, sid, scale_120)
+        s.notify_surface_output_scale(cid, sid, screen, scale_120)
     }
 }
 
@@ -6115,10 +6188,9 @@ pub fn WlServer.fire_frame_callbacks(mut s: WlServer, time_ms: u32) needs { osmu
             if pn > 0u64 {
                 for pi in 0..pn {
                     let pcb = s.clients[ci].surfaces[si].active_pres_cbs[pi]
-                    if s.clients[ci].outputs.len() > 0u64 {
-                        let hs = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, pcb, 0u16) // sync_output
-                        s.clients[ci].out_buf.push_u32_le(s.clients[ci].outputs[0u64])
-                        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hs, 0u16)
+                    for oi in 0..s.clients[ci].outputs.len() {
+                        let (obj, on) = s.clients[ci].outputs[oi]
+                        if on + 1u32 == s.clients[ci].surfaces[si].on_screen { send_u32(mut s.clients[ci], pcb, 0u16, obj) } // sync_output
                     }
                     let hp = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, pcb, 1u16) // presented
                     s.clients[ci].out_buf.push_u32_le((sec >> 32u64).to_u32())
@@ -6417,18 +6489,18 @@ test "wl_subsurface synced vs desynced commit semantics, place_above/below, and 
         provide { osmund_wm.os_unix.PosixScm } {
             let b = std.bytes.Bytes.new()
             b.push_u32_le(31u32); b.push_u32_le(21u32); b.push_u32_le(20u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 11u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 11u32, 1u16, b.view_of())
             b.clear(); b.push_u32_le(32u32); b.push_u32_le(22u32); b.push_u32_le(20u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 11u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 11u32, 1u16, b.view_of())
 
             // Child 21 starts SYNCED (default): set_position(12, 34), place_below(parent=20), attach(buf=101), commit()
             b.clear(); b.push_u32_le(12u32); b.push_u32_le(34u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 31u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 31u32, 1u16, b.view_of())
             b.clear(); b.push_u32_le(20u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 31u32, 3u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 31u32, 3u16, b.view_of())
             b.clear(); b.push_u32_le(101u32); b.push_u32_le(0u32); b.push_u32_le(0u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 21u32, 1u16, b.view_of())
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 21u32, 6u16, b.view_of()[0u64..0u64])
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 21u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 21u32, 6u16, b.view_of()[0u64..0u64])
 
             // Verify synced subsurface cached its buffer & did NOT apply yet until parent commits!
             let .Some(s21) = find_surface_idx(c, 21u32) else { assert false; return }
@@ -6438,10 +6510,10 @@ test "wl_subsurface synced vs desynced commit semantics, place_above/below, and 
             assert c.surfaces[s21].rel_x == 0i32 && c.surfaces[s21].pending_x == 12i32
 
             // Child 22 switches to DESYNC (opcode 5), attaches buf 102, and commits -> applies IMMEDIATELY!
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 32u32, 5u16, b.view_of()[0u64..0u64])
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 32u32, 5u16, b.view_of()[0u64..0u64])
             b.clear(); b.push_u32_le(102u32); b.push_u32_le(0u32); b.push_u32_le(0u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 22u32, 1u16, b.view_of())
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 22u32, 6u16, b.view_of()[0u64..0u64])
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 22u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 22u32, 6u16, b.view_of()[0u64..0u64])
 
             let .Some(s22) = find_surface_idx(c, 22u32) else { assert false; return }
             assert !c.surfaces[s22].synced
@@ -6449,20 +6521,20 @@ test "wl_subsurface synced vs desynced commit semantics, place_above/below, and 
 
             // Parent 20 sets buffer_scale=2, buffer_transform=1 (90 deg), wp_viewport src+dst, then commits!
             b.clear(); b.push_u32_le(2u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 20u32, 8u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 20u32, 8u16, b.view_of())
             b.clear(); b.push_u32_le(1u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 20u32, 7u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 20u32, 7u16, b.view_of())
             // wp_viewporter.get_viewport(vp=40, surf=20)
             b.clear(); b.push_u32_le(40u32); b.push_u32_le(20u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 12u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 12u32, 1u16, b.view_of())
             // wp_viewport.set_source(256, 512, 1024, 768) & set_destination(320, 240)
             b.clear(); b.push_u32_le(256u32); b.push_u32_le(512u32); b.push_u32_le(1024u32); b.push_u32_le(768u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 40u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 40u32, 1u16, b.view_of())
             b.clear(); b.push_u32_le(320u32); b.push_u32_le(240u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 40u32, 2u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 40u32, 2u16, b.view_of())
 
             // Parent 20 commits -> atomically applies parent transform/viewport AND child 21 cached buffer, position, & z_order!
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 20u32, 6u16, b.view_of()[0u64..0u64])
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 20u32, 6u16, b.view_of()[0u64..0u64])
 
             let .Some(s20) = find_surface_idx(c, 20u32) else { assert false; return }
             assert c.surfaces[s20].current_transform.buffer_scale == 2i32
@@ -6479,14 +6551,16 @@ test "wl_subsurface synced vs desynced commit semantics, place_above/below, and 
 
             // wp_fractional_scale_manager_v1.get_fractional_scale(fs=41, surf=20) -> preferred_scale(180)
             b.clear(); b.push_u32_le(41u32); b.push_u32_le(20u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 13u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 13u32, 1u16, b.view_of())
             assert c.surfaces[s20].fractional_scale_obj_id == 41u32
             assert c.surfaces[s20].last_sent_scale_120 == 180u32
             // It already has its scale, yet mapping it must still announce the output
-            c.outputs.push(90u32)
-            assert !c.surfaces[s20].entered_output && notify_scale_on_client_recursive(mut c, 20u32, 180u32, 0u32)
-            assert c.surfaces[s20].entered_output && !notify_scale_on_client_recursive(mut c, 20u32, 180u32, 0u32)
-            assert notify_scale_on_client_recursive(mut c, 20u32, 240u32, 0u32)
+            c.outputs.push((90u32, 0u32))
+            c.outputs.push((91u32, 5u32))
+            assert c.surfaces[s20].on_screen == 0u32 && notify_scale_on_client_recursive(mut c, 20u32, 0u32, 180u32, 0u32)
+            assert c.surfaces[s20].on_screen == 1u32 && !notify_scale_on_client_recursive(mut c, 20u32, 0u32, 180u32, 0u32)
+            assert notify_scale_on_client_recursive(mut c, 20u32, 5u32, 180u32, 0u32) && c.surfaces[s20].on_screen == 6u32
+            assert notify_scale_on_client_recursive(mut c, 20u32, 5u32, 240u32, 0u32)
             assert c.surfaces[s20].last_sent_scale_120 == 240u32
         }
     }
@@ -6519,34 +6593,34 @@ test "xdg_positioner, xdg_popup, and wl_data_device start_drag wire protocol sta
 
             // xdg_surface 30 -> toplevel 31 on parent surface 20
             b.clear(); b.push_u32_le(30u32); b.push_u32_le(20u32)
-            let _ = dispatch_one_on_client(mut c1, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 11u32, 2u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c1, mut sc, empty_mimes, mut actions, mut new_win, 11u32, 2u16, b.view_of())
             b.clear(); b.push_u32_le(31u32)
-            let _ = dispatch_one_on_client(mut c1, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 30u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c1, mut sc, empty_mimes, mut actions, mut new_win, 30u32, 1u16, b.view_of())
 
             // xdg_positioner 40: size 180x120, anchor_rect (10,20,40,24), anchor bottom-left (6), gravity bottom-right (8), flip+slide (15), reactive
             b.clear(); b.push_u32_le(40u32)
-            let _ = dispatch_one_on_client(mut c1, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 11u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c1, mut sc, empty_mimes, mut actions, mut new_win, 11u32, 1u16, b.view_of())
             b.clear(); b.push_u32_le(180u32); b.push_u32_le(120u32)
-            let _ = dispatch_one_on_client(mut c1, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 40u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c1, mut sc, empty_mimes, mut actions, mut new_win, 40u32, 1u16, b.view_of())
             b.clear(); b.push_u32_le(10u32); b.push_u32_le(20u32); b.push_u32_le(40u32); b.push_u32_le(24u32)
-            let _ = dispatch_one_on_client(mut c1, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 40u32, 2u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c1, mut sc, empty_mimes, mut actions, mut new_win, 40u32, 2u16, b.view_of())
             b.clear(); b.push_u32_le(6u32)
-            let _ = dispatch_one_on_client(mut c1, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 40u32, 3u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c1, mut sc, empty_mimes, mut actions, mut new_win, 40u32, 3u16, b.view_of())
             b.clear(); b.push_u32_le(8u32)
-            let _ = dispatch_one_on_client(mut c1, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 40u32, 4u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c1, mut sc, empty_mimes, mut actions, mut new_win, 40u32, 4u16, b.view_of())
             b.clear(); b.push_u32_le(15u32)
-            let _ = dispatch_one_on_client(mut c1, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 40u32, 5u16, b.view_of())
-            let _ = dispatch_one_on_client(mut c1, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 40u32, 7u16, b.view_of()[0u64..0u64])
+            let _ = dispatch_one_on_client(mut c1, mut sc, empty_mimes, mut actions, mut new_win, 40u32, 5u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c1, mut sc, empty_mimes, mut actions, mut new_win, 40u32, 7u16, b.view_of()[0u64..0u64])
 
             // xdg_surface 32 -> xdg_popup 33 parented to xdg_surface 30 using positioner 40 -> grab -> reposition(token=77)
             b.clear(); b.push_u32_le(32u32); b.push_u32_le(21u32)
-            let _ = dispatch_one_on_client(mut c1, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 11u32, 2u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c1, mut sc, empty_mimes, mut actions, mut new_win, 11u32, 2u16, b.view_of())
             b.clear(); b.push_u32_le(33u32); b.push_u32_le(30u32); b.push_u32_le(40u32)
-            let _ = dispatch_one_on_client(mut c1, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 32u32, 2u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c1, mut sc, empty_mimes, mut actions, mut new_win, 32u32, 2u16, b.view_of())
             b.clear(); b.push_u32_le(99u32); b.push_u32_le(12u32)
-            let _ = dispatch_one_on_client(mut c1, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 33u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c1, mut sc, empty_mimes, mut actions, mut new_win, 33u32, 1u16, b.view_of())
             b.clear(); b.push_u32_le(40u32); b.push_u32_le(77u32)
-            let _ = dispatch_one_on_client(mut c1, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 33u32, 2u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c1, mut sc, empty_mimes, mut actions, mut new_win, 33u32, 2u16, b.view_of())
 
             assert actions.len() == 3u64
             if actions[0u64] is .PopupCreate { xdg_popup_id, parent_surface_id, positioner, .. } {
@@ -6561,27 +6635,27 @@ test "xdg_positioner, xdg_popup, and wl_data_device start_drag wire protocol sta
 
             // Wire DnD: create data_source (50) + data_device (51) on c1, offer "text/plain", set_actions(3), start_drag(50, 20, 22, 15)
             b.clear(); b.push_u32_le(50u32)
-            let _ = dispatch_one_on_client(mut c1, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 12u32, 0u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c1, mut sc, empty_mimes, mut actions, mut new_win, 12u32, 0u16, b.view_of())
             b.clear(); b.push_u32_le(51u32); b.push_u32_le(6u32)
-            let _ = dispatch_one_on_client(mut c1, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 12u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c1, mut sc, empty_mimes, mut actions, mut new_win, 12u32, 1u16, b.view_of())
             b.clear(); osmund_wm.wl_wire.push_str_wl(mut b, "text/plain")
-            let _ = dispatch_one_on_client(mut c1, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 50u32, 0u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c1, mut sc, empty_mimes, mut actions, mut new_win, 50u32, 0u16, b.view_of())
             b.clear(); b.push_u32_le(3u32)
-            let _ = dispatch_one_on_client(mut c1, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 50u32, 2u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c1, mut sc, empty_mimes, mut actions, mut new_win, 50u32, 2u16, b.view_of())
             b.clear(); b.push_u32_le(50u32); b.push_u32_le(20u32); b.push_u32_le(22u32); b.push_u32_le(15u32)
-            let op = dispatch_one_on_client(mut c1, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 51u32, 0u16, b.view_of())
+            let op = dispatch_one_on_client(mut c1, mut sc, empty_mimes, mut actions, mut new_win, 51u32, 0u16, b.view_of())
             assert op is .StartDrag { source_obj_id: 50u32, origin_surface_id: 20u32, icon_surface_id: 22u32, serial: 15u32 }
             assert c1.data_sources[0u64].dnd_actions == 3u32 && c1.data_sources[0u64].mimes.len() == 1u64
 
             // Target client c2 receives a DnD DataOffer (0xFF000001) and sends accept + set_actions + finish
             c2.objects.insert(0xFF00_0001u32, .DataOffer { is_ctrl: false, is_dnd: true })
             b.clear(); b.push_u32_le(15u32); osmund_wm.wl_wire.push_str_wl(mut b, "text/plain")
-            let op_acc = dispatch_one_on_client(mut c2, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 0xFF00_0001u32, 0u16, b.view_of())
+            let op_acc = dispatch_one_on_client(mut c2, mut sc, empty_mimes, mut actions, mut new_win, 0xFF00_0001u32, 0u16, b.view_of())
             assert op_acc is .DragAccept { offer_obj_id: 0xFF00_0001u32, .. }
             b.clear(); b.push_u32_le(3u32); b.push_u32_le(2u32)
-            let op_act = dispatch_one_on_client(mut c2, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 0xFF00_0001u32, 4u16, b.view_of())
+            let op_act = dispatch_one_on_client(mut c2, mut sc, empty_mimes, mut actions, mut new_win, 0xFF00_0001u32, 4u16, b.view_of())
             assert op_act is .DragSetActions { offer_obj_id: 0xFF00_0001u32, dnd_actions: 3u32, preferred_action: 2u32 }
-            let op_fin = dispatch_one_on_client(mut c2, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 0xFF00_0001u32, 3u16, b.view_of()[0u64..0u64])
+            let op_fin = dispatch_one_on_client(mut c2, mut sc, empty_mimes, mut actions, mut new_win, 0xFF00_0001u32, 3u16, b.view_of()[0u64..0u64])
             assert op_fin is .DragFinish { offer_obj_id: 0xFF00_0001u32 }
         }
     }
@@ -6603,7 +6677,7 @@ test "Milestones 13-20 protocols: 64 globals, zwp_linux_dmabuf_v1, syncobj, tear
             // 1. wl_display.get_registry(2) advertises 64 globals (Hyprland 0.53.3 minus explicit sync)
             let b = std.bytes.Bytes.new()
             b.push_u32_le(2u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 1u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 1u32, 1u16, b.view_of())
             let reg_out = c.out_buf.view_of()
             let global_count = 0u32
             let pos = 0u64
@@ -6626,26 +6700,26 @@ test "Milestones 13-20 protocols: 64 globals, zwp_linux_dmabuf_v1, syncobj, tear
 
             // Create surface 20
             b.clear(); b.push_u32_le(20u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 10u32, 0u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 10u32, 0u16, b.view_of())
 
             // DMABUF: create_params(30) -> add(plane=0, off=0, stride=7680, mod=0) -> create_immed(buf=31, 1920x1080, XRGB2101010)
             b.clear(); b.push_u32_le(30u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 11u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 11u32, 1u16, b.view_of())
             b.clear(); b.push_u32_le(0u32); b.push_u32_le(0u32); b.push_u32_le(7680u32); b.push_u32_le(0u32); b.push_u32_le(0u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 30u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 30u32, 1u16, b.view_of())
             b.clear(); b.push_u32_le(31u32); b.push_u32_le(1920u32); b.push_u32_le(1080u32); b.push_u32_le(osmund_wm_core.dmabuf.DRM_FORMAT_XRGB2101010); b.push_u32_le(0u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 30u32, 3u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 30u32, 3u16, b.view_of())
             assert c.dmabuf_buffers.len() == 1u64
             assert c.dmabuf_buffers[0u64].obj_id == 31u32 && c.dmabuf_buffers[0u64].buf.width == 1920i32
             assert osmund_wm_core.dmabuf.is_hdr_format(c.dmabuf_buffers[0u64].buf.format)
 
             // Syncobj: a timeline that cannot be imported is a protocol error (invalid_timeline), not a silent no-op
             b.clear(); b.push_u32_le(41u32); b.push_u32_le(20u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 12u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 12u32, 1u16, b.view_of())
             let .Some(s20) = find_surface_idx(c, 20u32) else { assert false; return }
             assert c.surfaces[s20].syncobj_obj_id == 41u32 && !c.fatal
             b.clear(); b.push_u32_le(40u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 12u32, 2u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 12u32, 2u16, b.view_of())
             assert c.fatal && c.sync_timelines.len() == 0u64
             c.fatal = false
             // A buffer without an acquire point is refused at commit
@@ -6658,22 +6732,22 @@ test "Milestones 13-20 protocols: 64 globals, zwp_linux_dmabuf_v1, syncobj, tear
 
             // Tearing control + Content type (Game = 3)
             b.clear(); b.push_u32_le(50u32); b.push_u32_le(20u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 13u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 13u32, 1u16, b.view_of())
             b.clear(); b.push_u32_le(1u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 50u32, 0u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 50u32, 0u16, b.view_of())
             b.clear(); b.push_u32_le(51u32); b.push_u32_le(20u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 14u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 14u32, 1u16, b.view_of())
             b.clear(); b.push_u32_le(3u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 51u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 51u32, 1u16, b.view_of())
             assert c.surfaces[s20].tearing_hint && c.surfaces[s20].content_type == .Game
 
             // Session lock + idle notifier actions
             b.clear(); b.push_u32_le(60u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 15u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 15u32, 1u16, b.view_of())
             b.clear(); b.push_u32_le(61u32); b.push_u32_le(20u32); b.push_u32_le(7u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 60u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 60u32, 1u16, b.view_of())
             b.clear(); b.push_u32_le(62u32); b.push_u32_le(5000u32); b.push_u32_le(6u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 16u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 16u32, 1u16, b.view_of())
             assert actions.len() == 3u64
             assert actions[0u64] is .SessionLockAcquire { client_id: 5u32, lock_obj_id: 60u32 }
             assert actions[1u64] is .SessionLockSurface { client_id: 5u32, surface_id: 20u32 }
@@ -6700,7 +6774,7 @@ priv fn test_bind_global(
     osmund_wm.wl_wire.push_str_wl(mut pb, giface)
     pb.push_u32_le(gver)
     pb.push_u32_le(nid)
-    let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 2u32, 0u16, pb.view_of())
+    let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 2u32, 0u16, pb.view_of())
 }
 
 test "Milestone 20: all 12 new Wayland protocols & 4 bumped versions (64 globals, explicit sync hidden)" {
@@ -6719,7 +6793,7 @@ test "Milestone 20: all 12 new Wayland protocols & 4 bumped versions (64 globals
             let b = std.bytes.Bytes.new()
             // Bind wl_registry(2) and verify bumped versions: xdg_wm_base v7, layer_shell v5, dmabuf v5, presentation v2
             b.push_u32_le(2u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 1u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 1u32, 1u16, b.view_of())
             let saw_xdg_v7 = false
             let saw_layer_v5 = false
             let saw_dma_v5 = false
@@ -6754,7 +6828,7 @@ test "Milestone 20: all 12 new Wayland protocols & 4 bumped versions (64 globals
             test_bind_global(mut c, mut sc, mut actions, mut new_win, GLOBAL_XDG_OUTPUT, "zxdg_output_manager_v1", 3u32, 81u32)
             c.out_buf.clear()
             b.clear(); b.push_u32_le(82u32); b.push_u32_le(80u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 81u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 81u32, 1u16, b.view_of())
             let xo_out = c.out_buf.view_of()
             let last_obj = 0u32
             let last_op = 0u16
@@ -6790,24 +6864,24 @@ test "Milestone 20: all 12 new Wayland protocols & 4 bumped versions (64 globals
             // Create surface 20 + xdg_surface 21 + xdg_toplevel 22 + surface 25 (xwayland) + layer_surface 26 (v5 exclusive_edge)
             b.clear(); b.push_u32_le(20u32); dispatch_compositor(mut c, 0u16, b.view_of())
             b.clear(); b.push_u32_le(21u32); b.push_u32_le(20u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 11u32, 2u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 11u32, 2u16, b.view_of())
             b.clear(); b.push_u32_le(22u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 21u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 21u32, 1u16, b.view_of())
             let wid = new_win
             assert wid != 0u32
 
             // 1. hyprland_ctm_control_manager_v1: set_ctm_for_output + commit -> PoolOp.CommitCtm
             b.clear(); b.push_u32_le(7u32)
             for mi in 0..9u32 { b.push_u32_le(if mi == 0u32 || mi == 4u32 || mi == 8u32 { 256u32 } else { 0u32 }) }
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 54u32, 0u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 54u32, 0u16, b.view_of())
             assert c.pending_ctms.len() == 1u64
-            let op_ctm = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 54u32, 1u16, b.view_of()[0u64..0u64])
+            let op_ctm = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 54u32, 1u16, b.view_of()[0u64..0u64])
             assert op_ctm is .CommitCtm
 
             // 2. hyprland_lock_notifier_v1: get_lock_notification(100) while session_locked=true emits immediate `locked` (op 0)
             c.out_buf.clear()
             b.clear(); b.push_u32_le(100u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 55u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 55u32, 1u16, b.view_of())
             assert c.lock_notifications.len() == 1u64 && c.lock_notifications[0u64] == 100u32
             if osmund_wm.wl_wire.peek_header(c.out_buf.view_of(), 0u64) is .Some(lh) {
                 assert lh.object_id == 100u32 && lh.opcode == 0u16
@@ -6815,23 +6889,23 @@ test "Milestone 20: all 12 new Wayland protocols & 4 bumped versions (64 globals
 
             // 3. hyprland_surface_manager_v1: get_hyprland_surface(101, surf=20) -> set_opacity(128=0.5) & set_visible_region(99)
             b.clear(); b.push_u32_le(101u32); b.push_u32_le(20u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 56u32, 0u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 56u32, 0u16, b.view_of())
             b.clear(); b.push_u32_le(128u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 101u32, 0u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 101u32, 0u16, b.view_of())
             b.clear(); b.push_u32_le(99u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 101u32, 2u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 101u32, 2u16, b.view_of())
 
             // 4. hyprland_toplevel_mapping_manager_v1: valid handle emits window_address(op 0); invalid emits failed(op 1)
             c.objects.insert(102u32, .ForeignToplevelHandle { win_id: wid })
             c.out_buf.clear()
             b.clear(); b.push_u32_le(103u32); b.push_u32_le(102u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 57u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 57u32, 1u16, b.view_of())
             if osmund_wm.wl_wire.peek_header(c.out_buf.view_of(), 0u64) is .Some(mh) {
                 assert mh.object_id == 103u32 && mh.opcode == 0u16
             } else { assert false }
             c.out_buf.clear()
             b.clear(); b.push_u32_le(104u32); b.push_u32_le(9999u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 57u32, 0u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 57u32, 0u16, b.view_of())
             if osmund_wm.wl_wire.peek_header(c.out_buf.view_of(), 0u64) is .Some(fh) {
                 assert fh.object_id == 104u32 && fh.opcode == 1u16
             } else { assert false }
@@ -6839,15 +6913,15 @@ test "Milestone 20: all 12 new Wayland protocols & 4 bumped versions (64 globals
             // 5. org_kde_kwin_server_decoration_manager: create(105, 20) -> mode(2); request_mode(1) -> mode(2)
             c.out_buf.clear()
             b.clear(); b.push_u32_le(105u32); b.push_u32_le(20u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 58u32, 0u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 58u32, 0u16, b.view_of())
             b.clear(); b.push_u32_le(1u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 105u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 105u32, 1u16, b.view_of())
             assert c.out_buf.len() >= 24u64
 
             // 6. wl_drm authenticate(42) -> authenticated(op 2)
             c.out_buf.clear()
             b.clear(); b.push_u32_le(42u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 59u32, 0u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 59u32, 0u16, b.view_of())
             if osmund_wm.wl_wire.peek_header(c.out_buf.view_of(), 0u64) is .Some(dh) {
                 assert dh.object_id == 59u32 && dh.opcode == 2u16
             } else { assert false }
@@ -6855,9 +6929,9 @@ test "Milestone 20: all 12 new Wayland protocols & 4 bumped versions (64 globals
             // 7. wp_drm_lease_device_v1: create_lease_request(106) -> submit(107) emits finished(op 1); release emits released(op 3)
             c.out_buf.clear()
             b.clear(); b.push_u32_le(106u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 60u32, 0u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 60u32, 0u16, b.view_of())
             b.clear(); b.push_u32_le(107u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 106u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 106u32, 1u16, b.view_of())
             if osmund_wm.wl_wire.peek_header(c.out_buf.view_of(), 0u64) is .Some(dlh) {
                 assert dlh.object_id == 107u32 && dlh.opcode == 1u16
             } else { assert false }
@@ -6865,13 +6939,13 @@ test "Milestone 20: all 12 new Wayland protocols & 4 bumped versions (64 globals
             // 8. wp_pointer_warp_v1 + 9. xdg_system_bell_v1 + 10. xdg_toplevel_tag_manager_v1
             actions.clear()
             b.clear(); b.push_u32_le(20u32); b.push_u32_le(6u32); b.push_u32_le(50u32 << 8u32); b.push_u32_le(75u32 << 8u32); b.push_u32_le(1u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 61u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 61u32, 1u16, b.view_of())
             b.clear(); b.push_u32_le(20u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 62u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 62u32, 1u16, b.view_of())
             b.clear(); b.push_u32_le(22u32); osmund_wm.wl_wire.push_str_wl(mut b, "main-editor")
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 63u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 63u32, 1u16, b.view_of())
             b.clear(); b.push_u32_le(22u32); osmund_wm.wl_wire.push_str_wl(mut b, "Primary Code Window")
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 63u32, 2u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 63u32, 2u16, b.view_of())
             assert actions.len() == 4u64
             assert actions[0u64] is .PointerWarp { local_x: 50i32, local_y: 75i32, .. }
             assert actions[1u64] is .SystemBell { win_id: _ }
@@ -6881,27 +6955,27 @@ test "Milestone 20: all 12 new Wayland protocols & 4 bumped versions (64 globals
             // 11. xwayland_shell_v1: get_xwayland_surface(108, surf=25) -> set_serial(lo=0x22, hi=0x11) + commit
             b.clear(); b.push_u32_le(25u32); dispatch_compositor(mut c, 0u16, b.view_of())
             b.clear(); b.push_u32_le(108u32); b.push_u32_le(25u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 64u32, 1u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 64u32, 1u16, b.view_of())
             b.clear(); b.push_u32_le(0x22u32); b.push_u32_le(0x11u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 108u32, 0u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 108u32, 0u16, b.view_of())
             actions.clear()
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 25u32, 6u16, b.view_of()[0u64..0u64])
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 25u32, 6u16, b.view_of()[0u64..0u64])
             assert actions.len() == 1u64 && actions[0u64] is .XWaylandSurfaceSerial { serial: 0x0000_0011_0000_0022u64, .. }
 
             // 12. zwp_text_input_manager_v1: create_text_input(109) -> activate(6, 20)
             b.clear(); b.push_u32_le(109u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 65u32, 0u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 65u32, 0u16, b.view_of())
             actions.clear()
             b.clear(); b.push_u32_le(6u32); b.push_u32_le(20u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 109u32, 0u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 109u32, 0u16, b.view_of())
             assert c.text_input_enabled && actions.len() == 1u64 && actions[0u64] is .ImeUpdate { active: true, .. }
 
             // Layer shell v5 set_exclusive_edge(opcode 9)
             b.clear(); b.push_u32_le(26u32); dispatch_compositor(mut c, 0u16, b.view_of())
             b.clear(); b.push_u32_le(110u32); b.push_u32_le(26u32); b.push_u32_le(0u32); b.push_u32_le(2u32); osmund_wm.wl_wire.push_str_wl(mut b, "bar")
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 12u32, 0u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 12u32, 0u16, b.view_of())
             b.clear(); b.push_u32_le(1u32)
-            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 110u32, 9u16, b.view_of())
+            let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 110u32, 9u16, b.view_of())
             let .Some(s26) = find_surface_idx(c, 26u32) else { assert false; return }
             assert c.surfaces[s26].layer_exclusive_edge == 1u32
 
