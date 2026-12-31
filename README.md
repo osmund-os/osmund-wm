@@ -6,7 +6,7 @@
 - **Standalone Repository:** <https://github.com/osmund-os/osmund-wm>
 - **Canonical Config Paths (`--config auto`):** `~/.config/osmund/wm.conf` → `~/.config/osmund/hyprland.conf` → `/usr/share/osmund/hypr/hyprland.conf` → `~/.config/hypr/hyprland.conf` (1-to-1 Hyprland fallback)
 
-> **Low footprint ≠ slow:** By eliminating third-party C++ runtime stacks, hidden GC pauses, and redundant memory copies, `osmund-wm` ships as a **1.05 MiB (`1.10 MB`, `--opt z`) / 1.61 MiB (`1.69 MB`, `--opt 3`)** Linux binary (`libc.so.6` + `ld-linux` only) and **515 KB (`--opt z`) / 735 KB (`--opt 3`)** Windows binary, with **0.00% idle CPU**, **1.57–1.93 MiB idle PSS** (`1.82–1.93 MiB` with full 12-file / 224-bind `--config auto`), **~3.11 ms wall (`813 µs` internal) cold start**, **~1.10× comparable-payload median IPC speedup** vs live Hyprland 0.53.3, **63 default Wayland globals (`65` with `--experimental-dmabuf`)**, and **37 opt-in MCP tools / 11 resources**.
+> **Low footprint ≠ slow:** By eliminating third-party C++ runtime stacks, hidden GC pauses, and redundant memory copies, `osmund-wm` ships as a **1.10 MiB (`1.15 MB`, `--opt z`) / 1.69 MiB (`1.77 MB`, `--opt 3`)** Linux binary (`libc.so.6` + `ld-linux` only) and **515 KB (`--opt z`) / 735 KB (`--opt 3`)** Windows binary, with **0.00% idle CPU**, **1.57–1.93 MiB idle PSS** (`1.82–1.93 MiB` with full 12-file / 224-bind `--config auto`), **~3.11 ms wall (`813 µs` internal) cold start**, **~1.10× comparable-payload median IPC speedup** vs live Hyprland 0.53.3, **63 default Wayland globals (`65` with `--experimental-dmabuf`)**, and **37 opt-in MCP tools / 11 resources**.
 
 ---
 
@@ -18,7 +18,7 @@ Measured on **Ubuntu 26.04 LTS (`x86_64` AVX2)** against live system **Hyprland 
 | --- | ---: | ---: | ---: | --- |
 | **Unsafe Bloodlang (`std.Unsafe`)** | C++ manual pointers | **0** (CI-enforced; thin ~863 LOC C UAPI shim) | **0** (CI-enforced; thin ~492 LOC Win32 C shim) | Memory & FD safety in all WM/protocol logic |
 | **Third-party shared libs / DLLs** | **135** libs | **0** (`libc.so.6` + `ld-linux` only) | **0** (Windows OS + CRT DLLs only) | Zero dependency bloat / instant load |
-| **WM binary (`--opt z` / `--opt 3`)** | **9.97 MiB** | **1.05 MiB (`1.10 MB`, `--opt z`)** / **1.61 MiB (`1.69 MB`, `--opt 3`)** | **515 KB** / **735 KB** | **6× – 9.5× smaller (Linux)** |
+| **WM binary (`--opt z` / `--opt 3`)** | **9.97 MiB** | **1.10 MiB (`1.15 MB`, `--opt z`)** / **1.69 MiB (`1.77 MB`, `--opt 3`)** | **515 KB** / **735 KB** | **5.9× – 9.1× smaller (Linux)** |
 | **MCP server binary (37 tools / 11 res)** | N/A | **790.4 KB** (`0.77 MiB`) | **680.5 KB** | Native Bloodlang `mcp.stdio` + C IPC shim |
 | **Idle CPU (1s VFR / event wait)** | — | **0.00%** | **0.00%** | Zero background wakeups when idle |
 | **Active CPU (5-client burst)** | — | **~10–16%** | Event-driven `select()` | Minimal active CPU budget |

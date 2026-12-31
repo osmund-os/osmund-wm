@@ -9,7 +9,7 @@ Measured on **Ubuntu 26.04 LTS (`x86_64` AVX2)** against live system **Hyprland 
 | Metric | Live Hyprland 0.53.3 (C++ / Aquamarine) | `osmund-wm` v2.0.0 (Bloodlang `v0.0.26` + C UAPI) | Notes |
 | --- | ---: | ---: | --- |
 | **Unsafe Bloodlang (`std.Unsafe`)** | C++ manual pointers | **0** (CI-enforced; `25,663` Blood LOC + `1,645` C shim LOC) | Pure safe Bloodlang core + thin OS shims |
-| **Binary size** | **9.97 MiB** | **1.05 MiB (`1.10 MB`, `--opt z`)** / **1.61 MiB (`1.69 MB`, `--opt 3`)** | **6× – 9.5× smaller** |
+| **Binary size** | **9.97 MiB** | **1.10 MiB (`1.15 MB`, `--opt z`)** / **1.69 MiB (`1.77 MB`, `--opt 3`)** | **5.9× – 9.1× smaller** |
 | **MCP server binary** | N/A | **790.4 KB (`0.77 MiB`)** (`osmund-wm-mcp`, 37 tools / 11 resources) | Opt-in default OFF (`osmund-wm mcp` exec handoff) |
 | **Shared libraries (`ldd`)** | **135** libs | **2** (`libc.so.6` + `ld-linux-x86-64.so.2`) | **67× fewer deps** |
 | **Wayland globals** | **63** | **63 default (`wl_shm`)** / **65 (`--experimental-dmabuf`)** | `0` missing / `0` older versions vs Hyprland 0.53.3 |
