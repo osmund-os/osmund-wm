@@ -32,6 +32,7 @@ priv struct CliConfig {
     virtual_outputs: u32
     enable_mcp: bool
     experimental_dmabuf: bool
+    renderer: str
     render_fb: bool
     enable_ipc: bool
     run_exec_once: bool
@@ -56,6 +57,7 @@ priv fn default_cli() -> CliConfig {
         virtual_outputs: 1u32
         enable_mcp: false
         experimental_dmabuf: true
+        renderer: "auto"
         render_fb: true
         enable_ipc: true
         run_exec_once: false
@@ -115,6 +117,9 @@ priv fn parse_args(args: [str]) -> CliConfig {
             cfg.enable_mcp = true
         } else if a == "--experimental-dmabuf" {
             cfg.experimental_dmabuf = true
+        } else if a == "--renderer" && i + 1u64 < args.len() {
+            i += 1u64
+            cfg.renderer = args[i].clone()
         } else if a == "--no-dmabuf" {
             cfg.experimental_dmabuf = false
         } else if a == "--no-fb" {
@@ -350,7 +355,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
             return 0u8
         }
         if args[i] == "--help" || args[i] == "-h" {
-            let _ = try { std.sys.Stdio.write_out("usage: osmund-wm [--backend auto|drm|wayland|headless] [--config auto|PATH] [--width N] [--height N] [--scale F] [--no-dmabuf] [--no-ipc] [--run-exec-once] [--version]\n")?; true } catch { _ => false }
+            let _ = try { std.sys.Stdio.write_out("usage: osmund-wm [--backend auto|drm|wayland|headless] [--config auto|PATH] [--width N] [--height N] [--scale F] [--renderer auto|gpu|cpu|software] [--no-dmabuf] [--no-ipc] [--run-exec-once] [--version]\n")?; true } catch { _ => false }
             return 0u8
         }
     }
@@ -499,6 +504,28 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 move hypr_cfg,
             )
             comp.drm_handle = disp.drm_handle
+            // auto: the GPU for a real or nested screen; a headless session stays small and needs no driver
+            let want_gpu = cli.renderer == "gpu" || cli.renderer == "software" || (cli.renderer == "auto" && disp.kind != .Headless)
+            if want_gpu {
+                let sw = cli.renderer == "software"
+                if comp.gpu.open(if sw { 0u64 } else { osmund_wm.os_unix.PosixScm.drm_render_rdev() }, sw) {
+                    let fmts: [u32; 8] = [
+                        osmund_wm_core.dmabuf.DRM_FORMAT_XRGB8888, osmund_wm_core.dmabuf.DRM_FORMAT_ARGB8888,
+                        osmund_wm_core.dmabuf.DRM_FORMAT_XBGR8888, osmund_wm_core.dmabuf.DRM_FORMAT_ABGR8888,
+                        osmund_wm_core.dmabuf.DRM_FORMAT_XRGB2101010, osmund_wm_core.dmabuf.DRM_FORMAT_XBGR2101010,
+                        osmund_wm_core.dmabuf.DRM_FORMAT_ABGR16161616F, osmund_wm_core.dmabuf.DRM_FORMAT_NV12,
+                    ]
+                    for fi in 0..fmts.len() {
+                        let mods = comp.gpu.modifiers(fmts[fi])
+                        for mi in 0..mods.len() {
+                            let (m, _) = mods[mi]
+                            srv.dmabuf_formats.push((fmts[fi], m))
+                        }
+                    }
+                } else {
+                    std.sys.Stdio.eprintln("osmund-wm: no usable GPU renderer, drawing on the CPU")
+                }
+            }
             if cli.virtual_outputs > 1u32 { comp.add_virtual_outputs(cli.virtual_outputs) }
             if comp.config_path == "auto" {
                 comp.safe_areas = osmund_wm_core.safe_area.load_safe_areas(comp.home_dir)
@@ -630,6 +657,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                     // The new buffer is composited or queued for flip, so the ones it replaced are free
                     srv.release_after_flip()
                     if !comp.direct_scanout_active && disp.kind != .Headless && comp.fb.len() == (comp.width.to_u64() * comp.height.to_u64()) {
+                        comp.sync_fb()
                         let pnow = std.perf.now_ns()
                         if comp.retry.can_attempt(pnow) {
                             let outcome = disp.present(comp.fb, comp.width, comp.height)
@@ -641,6 +669,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
             }
 
             if !cli.dump_ppm.is_empty() {
+                comp.sync_fb()
                 try { comp.dump_ppm(cli.dump_ppm)? } catch {
                     e => { std.sys.Stdio.eprintln("osmund-wm: dump-ppm failed: $e") }
                 }

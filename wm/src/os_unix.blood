@@ -87,6 +87,33 @@ pub extern service PosixScm {
         clip_h: i32,
         opa: u8,
     ) -> u32 = "osw_sys_blit_linear_dmabuf"
+    fn gl_open(want_rdev: u64, software: u32) -> u32 = "osw_sys_gl_open"
+    fn gl_close() = "osw_sys_gl_close"
+    fn gl_renderer(mut out: [u8]) -> u64 = "osw_sys_gl_renderer"
+    fn gl_modifiers(fourcc: u32, mut mods: [u64], mut external: [u32]) -> u64 = "osw_sys_gl_modifiers"
+    fn gl_import(
+        fds: [i32],
+        offsets: [u32],
+        strides: [u32],
+        modifier: u64,
+        w: i32,
+        h: i32,
+        fourcc: u32,
+        target: u32,
+    ) -> u32 = "osw_sys_gl_import"
+    fn gl_texture(w: i32, h: i32) -> u32 = "osw_sys_gl_texture"
+    fn gl_delete_texture(tex: u32) = "osw_sys_gl_delete_texture"
+    fn gl_upload(tex: u32, y: i32, w: i32, h: i32, stride: u32, data: [u8]) -> u32 = "osw_sys_gl_upload"
+    fn gl_framebuffer(tex: u32) -> u32 = "osw_sys_gl_framebuffer"
+    fn gl_delete_framebuffer(fbo: u32) = "osw_sys_gl_delete_framebuffer"
+    fn gl_target(fbo: u32, w: i32, h: i32) = "osw_sys_gl_target"
+    fn gl_scissor(x: i32, y: i32, w: i32, h: i32) = "osw_sys_gl_scissor"
+    fn gl_blend(on: u32) = "osw_sys_gl_blend"
+    fn gl_program(vertex: [u8], fragment: [u8]) -> u32 = "osw_sys_gl_program"
+    fn gl_uniform(program: u32, name: [u8]) -> i32 = "osw_sys_gl_uniform"
+    fn gl_quad(program: u32, floc: i32, f: [f32], iloc: i32, i: [i32], target: u32, tex: u32) = "osw_sys_gl_quad"
+    fn gl_finish() = "osw_sys_gl_finish"
+    fn gl_read(w: i32, h: i32, mut out: [u32]) -> u32 = "osw_sys_gl_read"
     fn xwayland_spawn(wl_disp: [u8], display_num: i32) -> i32 = "osw_sys_xwayland_spawn"
     fn vt_switch(handle: i32, vt_num: i32) -> u32 = "osw_sys_vt_switch"
 }

@@ -81,6 +81,13 @@ pub fn is_hdr_format(fmt: u32) -> bool {
         || fmt == DRM_FORMAT_ABGR16161616F
 }
 
+/// Formats without a usable alpha channel.
+@budget(max_heap_allocs: 0)
+pub fn is_opaque_format(fmt: u32) -> bool {
+    fmt == DRM_FORMAT_XRGB8888 || fmt == DRM_FORMAT_XBGR8888 || fmt == DRM_FORMAT_XRGB2101010
+        || fmt == DRM_FORMAT_XBGR2101010 || fmt == DRM_FORMAT_NV12
+}
+
 /// A client's imported `wp_linux_drm_syncobj_timeline_v1`.
 @derive(Copy, Eq, Show)
 pub struct SyncTimeline {
