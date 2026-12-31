@@ -4,5 +4,8 @@ Comment=Zero-unsafe pure-Bloodlang Hyprland-compatible Wayland compositor for OS
 Exec=osmund-wm --backend drm --config auto --run-exec-once
 Icon=osmund
 Type=Application
+# Not ready for real logins yet: hidden from login screens until the hardware tests pass
+NoDisplay=true
+Hidden=true
 DesktopNames=Hyprland
 Keywords=wayland;compositor;hyprland;bloodlang;osmund;

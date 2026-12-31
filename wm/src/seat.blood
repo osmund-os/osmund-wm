@@ -1,0 +1,414 @@
+/// Session control through systemd-logind, over a minimal D-Bus client. No C and no libdbus.
+///
+/// While we control the session, logind mutes the console keyboard, opens the screen and input devices for us, and
+/// takes them away when the user switches to another console. It undoes all of it by itself if this process dies, so a
+/// crash cannot leave the console muted. If another compositor controls the session, `Seat.open` fails.
+namespace osmund_wm.seat
+
+priv const MSG_CALL: u8 = 1u8
+priv const MSG_RETURN: u8 = 2u8
+priv const MSG_ERROR: u8 = 3u8
+priv const MSG_SIGNAL: u8 = 4u8
+priv const DBUS: str = "org.freedesktop.DBus"
+priv const DBUS_PATH: str = "/org/freedesktop/DBus"
+priv const LOGIN1: str = "org.freedesktop.login1"
+priv const MANAGER_PATH: str = "/org/freedesktop/login1"
+priv const MANAGER: str = "org.freedesktop.login1.Manager"
+priv const SESSION: str = "org.freedesktop.login1.Session"
+
+/// What logind told us, for the main loop to act on.
+@derive(Copy, Eq, Show)
+pub enum SeatEvent {
+    /// Stop using a device. `Seat` has already answered logind.
+    Pause { major: u32, minor: u32 }
+    /// Use the device again, through this new descriptor (the receiver owns it).
+    Resume { major: u32, minor: u32, fd: i32 }
+    /// The machine woke from suspend: the screen has to be set up again.
+    Woke
+    /// logind has gone.
+    Lost
+}
+
+pub struct Seat {
+    pub fd: i32
+    serial: u32
+    session: str
+    in_buf: std.bytes.Bytes
+    fds: std.VecDeque<i32>
+    pub events: Vec<SeatEvent>
+    rx: [u8; 4096]
+    rx_fds: [i32; 16]
+}
+
+pub fn Seat.none() -> Seat {
+    Seat {
+        fd: -1i32, serial: 0u32, session: "", in_buf: std.bytes.Bytes.new(), fds: std.VecDeque.new()
+        events: Vec.new(), rx: [0u8; 4096], rx_fds: [-1i32; 16]
+    }
+}
+
+// ---- D-Bus wire format (little endian) ----
+
+priv fn align(mut b: std.bytes.Bytes, n: u64) {
+    while b.len() % n != 0u64 { b.push_byte(0u8) }
+}
+
+priv fn put_str(mut b: std.bytes.Bytes, s: str) {
+    align(mut b, 4u64)
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+    b.push_byte(0u8)
+}
+
+/// One header field: `(byte code, variant of a string-like type)`.
+priv fn put_field(mut b: std.bytes.Bytes, code: u8, kind: u8, value: str) {
+    align(mut b, 8u64)
+    b.push_byte(code)
+    b.push_byte(1u8)
+    b.push_byte(kind)
+    b.push_byte(0u8)
+    if kind == 0x67u8 {
+        // 'g' (signature) has a one-byte length
+        b.push_byte(value.len().to_u8())
+        b.push_str(value)
+        b.push_byte(0u8)
+    } else {
+        put_str(mut b, value)
+    }
+}
+
+/// What to call, and the D-Bus types of its arguments.
+priv struct Method {
+    iface: str
+    member: str
+    signature: str
+}
+
+/// Builds a method call. `body` is already marshalled to match `signature`.
+priv fn build_call(serial: u32, path: str, m: Method, body: [u8]) -> std.bytes.Bytes {
+    let fields = std.bytes.Bytes.new()
+    let dest = if m.iface == DBUS { DBUS } else { LOGIN1 }
+    // The array starts at offset 16 of the message, a multiple of 8, so aligning inside it alone is right
+    put_field(mut fields, 1u8, 0x6Fu8, path)
+    put_field(mut fields, 2u8, 0x73u8, m.iface)
+    put_field(mut fields, 3u8, 0x73u8, m.member)
+    put_field(mut fields, 6u8, 0x73u8, dest)
+    if !m.signature.is_empty() { put_field(mut fields, 8u8, 0x67u8, m.signature) }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x6Cu8)
+    out.push_byte(MSG_CALL)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(serial)
+    out.push_u32_le(fields.len().to_u32())
+    out.push_bytes(fields.view_of())
+    align(mut out, 8u64)
+    out.push_bytes(body)
+    out
+}
+
+/// A received message, copied out of the stream.
+priv struct Message {
+    kind: u8
+    reply_to: u32
+    member: str
+    body: std.bytes.Bytes
+    fds: u32
+}
+
+priv fn u32_at(b: [u8], off: u64) -> u32 {
+    if off + 4u64 > b.len() { return 0u32 }
+    std.bytes.load_u32_le(b, off)
+}
+
+priv fn str_at(b: [u8], off: u64) -> str {
+    let n = u32_at(b, off).to_u64()
+    if off + 4u64 + n > b.len() { return "" }
+    try { std.text.from_utf8_slice(b[off + 4u64..off + 4u64 + n])? } catch { _ => "" }
+}
+
+/// Length of the first message in `b`, or `.None` while it is incomplete. `0` means the stream is not D-Bus.
+priv fn message_len(b: [u8]) -> Option<u64> {
+    if b.len() < 16u64 { return .None }
+    let fields = u32_at(b, 12u64).to_u64()
+    let body = u32_at(b, 4u64).to_u64()
+    if b[0u64] != 0x6Cu8 || fields > 65536u64 || body > 1_048_576u64 { return .Some(0u64) }
+    let total = (16u64 + fields + 7u64) / 8u64 * 8u64 + body
+    if b.len() < total { .None } else { .Some(total) }
+}
+
+priv fn parse_message(b: [u8]) -> Message {
+    let fend = 16u64 + u32_at(b, 12u64).to_u64()
+    let m = Message { kind: b[1u64], reply_to: 0u32, member: "", body: std.bytes.Bytes.new(), fds: 0u32 }
+    let off = 16u64
+    while off + 4u64 <= fend {
+        // Every field we get is (code, variant) with a one-letter signature
+        let code = b[off]
+        let kind = b[off + 2u64]
+        off += 4u64
+        if kind == 0x67u8 {
+            off += b[off].to_u64() + 2u64
+        } else if kind == 0x75u8 {
+            if code == 5u8 { m.reply_to = u32_at(b, off) }
+            if code == 9u8 { m.fds = u32_at(b, off) }
+            off += 4u64
+        } else {
+            if code == 3u8 { m.member = str_at(b, off) }
+            off += u32_at(b, off).to_u64() + 5u64
+        }
+        off = (off + 7u64) / 8u64 * 8u64
+    }
+    let start = (fend + 7u64) / 8u64 * 8u64
+    if start < b.len() { m.body.push_bytes(b[start..b.len()]) }
+    m
+}
+
+// ---- Connection ----
+
+priv fn Seat.send(mut s: Seat, data: [u8]) -> bool needs { osmund_wm.os_unix.PosixScm } {
+    let none: [i32; 0] = []
+    osmund_wm.os_unix.PosixScm.send_with_fds(s.fd, data, none) == data.len().to_i64()
+}
+
+/// Reads whatever has arrived. Returns `false` once the bus has hung up.
+priv fn Seat.fill(mut s: Seat) -> bool needs { osmund_wm.os_unix.PosixScm } {
+    loop () {
+        let nfds = 0u64
+        let n = osmund_wm.os_unix.PosixScm.recv_with_fds(s.fd, mut s.rx, mut s.rx_fds, mut nfds)
+        if n == -1i64 { return true }
+        if n <= 0i64 { return false }
+        s.in_buf.push_bytes(s.rx[0u64..n.to_u64()])
+        for i in 0..nfds { s.fds.push_back(s.rx_fds[i]) }
+        continue()
+    }
+}
+
+priv fn Seat.drop_input(mut s: Seat, n: u64) {
+    let rest = s.in_buf.view_of()[n..s.in_buf.len()].to_vec()
+    s.in_buf.clear()
+    s.in_buf.push_bytes(rest)
+}
+
+/// Waits up to five seconds for `ready` text during the D-Bus handshake, which is line based.
+priv fn Seat.expect_line(mut s: Seat, prefix: str) -> bool needs { osmund_wm.os_unix.PosixScm, std.sys.Clock } {
+    for _ in 0..5000u32 {
+        if !s.fill() { return false }
+        let v = s.in_buf.view_of()
+        for i in 1..v.len() {
+            if v[i - 1u64] == 13u8 && v[i] == 10u8 {
+                let line = try { std.text.from_utf8_slice(v[0u64..i - 1u64])? } catch { _ => "" }
+                s.drop_input(i + 1u64)
+                return line.starts_with(prefix)
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// Next complete message, or `.None`.
+priv fn Seat.next_message(mut s: Seat) -> Option<Message> {
+    let .Some(n) = message_len(s.in_buf.view_of()) else { return .None }
+    if n == 0u64 {
+        s.in_buf.clear()
+        return .None
+    }
+    let m = parse_message(s.in_buf.view_of()[0u64..n])
+    s.drop_input(n)
+    .Some(m)
+}
+
+priv fn Seat.post(mut s: Seat, path: str, m: Method, body: [u8]) -> u32 needs { osmund_wm.os_unix.PosixScm } {
+    s.serial += 1u32
+    if !s.send(build_call(s.serial, path, m, body).view_of()) { return 0u32 }
+    s.serial
+}
+
+/// Calls a method and waits for its reply. Signals that arrive meanwhile are handled as usual.
+priv fn Seat.call(mut s: Seat, path: str, m: Method, body: [u8]) -> Option<Message> needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock } {
+    let serial = s.post(path, m, body)
+    if serial == 0u32 { return .None }
+    for _ in 0..5000u32 {
+        if !s.fill() { return .None }
+        loop () {
+            let .Some(got) = s.next_message() else { break }
+            if got.reply_to == serial && (got.kind == MSG_RETURN || got.kind == MSG_ERROR) {
+                return if got.kind == MSG_RETURN { .Some(got) } else { .None }
+            }
+            s.handle(got)
+            continue()
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .None
+}
+
+priv fn device_body(major: u32, minor: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(major)
+    b.push_u32_le(minor)
+    b
+}
+
+priv fn Seat.handle(mut s: Seat, m: Message) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    let got = -1i32
+    for i in 0..m.fds {
+        if s.fds.pop_front() is .Some(fd) {
+            if i == 0u32 { got = fd } else { osmund_wm.os_unix.close_raw_fd(fd) }
+        }
+    }
+    if m.kind == MSG_SIGNAL {
+        let b = m.body.view_of()
+        let major = u32_at(b, 0u64)
+        let minor = u32_at(b, 4u64)
+        if m.member == "PauseDevice" {
+            s.events.push(.Pause { major: major, minor: minor })
+            // "pause" asks first and waits for this answer; "force" and "gone" have already happened
+            if str_at(b, 8u64) == "pause" {
+                let _ = s.post(s.session.clone(), Method { iface: SESSION, member: "PauseDeviceComplete", signature: "uu" }, device_body(major, minor).view_of())
+            }
+            return
+        }
+        if m.member == "ResumeDevice" && got >= 0i32 {
+            s.events.push(.Resume { major: major, minor: minor, fd: got })
+            return
+        }
+        if m.member == "PrepareForSleep" && u32_at(b, 0u64) == 0u32 { s.events.push(.Woke) }
+    }
+    if got >= 0i32 { osmund_wm.os_unix.close_raw_fd(got) }
+}
+
+/// Takes control of this login session. `.None` when there is no logind, no session, or it is already controlled.
+pub fn Seat.open(bus_address: str, session_id: str) -> Option<Seat> needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock } {
+    let path = "/run/dbus/system_bus_socket"
+    if bus_address.starts_with("unix:path=") {
+        let rest = bus_address[10u64..bus_address.len()]
+        path = rest[0u64..rest.find(",") ?? rest.len()].clone()
+    }
+    let s = Seat.none()
+    s.fd = osmund_wm.os_unix.PosixScm.connect_unix(path)
+    if s.fd < 0i32 { return .None }
+    // EXTERNAL without an identity: the bus reads our uid from the socket
+    let nul: [u8; 1] = [0u8]
+    let ok = s.send(nul) && s.send("AUTH EXTERNAL\r\n") && s.expect_line("DATA")
+        && s.send("DATA\r\n") && s.expect_line("OK")
+        && s.send("NEGOTIATE_UNIX_FD\r\n") && s.expect_line("AGREE_UNIX_FD")
+        && s.send("BEGIN\r\n")
+        && s.call(DBUS_PATH, Method { iface: DBUS, member: "Hello", signature: "" }, nul[0u64..0u64]) is .Some(_)
+        && s.take_control(session_id)
+    if ok { return .Some(s) }
+    s.close()
+    .None
+}
+
+priv fn Seat.take_control(mut s: Seat, session_id: str) -> bool needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock } {
+    let empty: [u8; 0] = []
+    let id = std.bytes.Bytes.new()
+    put_str(mut id, session_id)
+    let .Some(r) = s.call(MANAGER_PATH, Method { iface: MANAGER, member: "GetSession", signature: "s" }, id.view_of()) else { return false }
+    s.session = str_at(r.body.view_of(), 0u64)
+    let rules: [str; 2] = [
+        "type='signal',sender='${LOGIN1}',interface='${SESSION}',path='${s.session}'",
+        "type='signal',sender='${LOGIN1}',interface='${MANAGER}',member='PrepareForSleep'",
+    ]
+    for i in 0..rules.len() {
+        let b = std.bytes.Bytes.new()
+        put_str(mut b, rules[i])
+        if s.call(DBUS_PATH, Method { iface: DBUS, member: "AddMatch", signature: "s" }, b.view_of()) is .None { return false }
+    }
+    // force = false: never take a session from a compositor that is already running in it
+    let no: [u8; 4] = [0u8; 4]
+    if s.call(s.session.clone(), Method { iface: SESSION, member: "TakeControl", signature: "b" }, no) is .None { return false }
+    let _ = s.call(s.session.clone(), Method { iface: SESSION, member: "Activate", signature: "" }, empty)
+    true
+}
+
+/// Opens a device through logind. The caller owns the descriptor and must give the device back with `release`.
+pub fn Seat.take_device(mut s: Seat, major: u32, minor: u32) -> i32 needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock } {
+    if s.fd < 0i32 || major == 0u32 { return -1i32 }
+    let .Some(r) = s.call(s.session.clone(), Method { iface: SESSION, member: "TakeDevice", signature: "uu" }, device_body(major, minor).view_of()) else { return -1i32 }
+    let fd = -1i32
+    for i in 0..r.fds {
+        if s.fds.pop_front() is .Some(got) {
+            if i == 0u32 { fd = got } else { osmund_wm.os_unix.close_raw_fd(got) }
+        }
+    }
+    fd
+}
+
+pub fn Seat.release(mut s: Seat, major: u32, minor: u32) needs { osmund_wm.os_unix.PosixScm } {
+    if s.fd >= 0i32 { let _ = s.post(s.session.clone(), Method { iface: SESSION, member: "ReleaseDevice", signature: "uu" }, device_body(major, minor).view_of()) }
+}
+
+/// Asks logind to show another console (Ctrl+Alt+F1..F12). Our devices are paused before it appears.
+pub fn Seat.switch_vt(mut s: Seat, vt: u32) needs { osmund_wm.os_unix.PosixScm } {
+    if s.fd < 0i32 { return }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(vt)
+    let _ = s.post("/org/freedesktop/login1/seat/auto", Method { iface: "org.freedesktop.login1.Seat", member: "SwitchTo", signature: "u" }, b.view_of())
+}
+
+/// Reads pending messages into `events`.
+pub fn Seat.dispatch(mut s: Seat) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    if s.fd < 0i32 { return }
+    let alive = s.fill()
+    loop () {
+        let .Some(m) = s.next_message() else { break }
+        s.handle(m)
+        continue()
+    }
+    if !alive {
+        s.close()
+        s.events.push(.Lost)
+    }
+}
+
+/// Gives the session back. logind then restores the console.
+pub fn Seat.close(mut s: Seat) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    if s.fd < 0i32 { return }
+    let empty: [u8; 0] = []
+    if !s.session.is_empty() { let _ = s.post(s.session.clone(), Method { iface: SESSION, member: "ReleaseControl", signature: "" }, empty) }
+    osmund_wm.os_unix.close_raw_fd(s.fd)
+    s.fd = -1i32
+    while s.fds.pop_front() is .Some(fd) { osmund_wm.os_unix.close_raw_fd(fd) }
+}
+
+/// `(major, minor)` from a sysfs `dev` file such as `226:1`.
+pub fn read_devnum(path: str) -> (u32, u32) needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    parse_devnum(text)
+}
+
+priv fn parse_devnum(text: str) -> (u32, u32) {
+    let t = text.trim()
+    let c = t.find(":") ?? t.len()
+    if c + 1u64 >= t.len() { return (0u32, 0u32) }
+    ((std.num.parse_u64(t[0u64..c]) ?? 0u64).to_u32(), (std.num.parse_u64(t[c + 1u64..t.len()]) ?? 0u64).to_u32())
+}
+
+test "D-Bus messages: calls are aligned and framed, replies and signals parse, broken streams are refused" {
+    let body = device_body(226u32, 1u32)
+    let m = build_call(7u32, "/org/freedesktop/login1/session/_32", Method { iface: SESSION, member: "TakeDevice", signature: "uu" }, body.view_of())
+    let v = m.view_of()
+    assert message_len(v) == .Some(v.len()) && v.len() % 8u64 == 0u64
+    assert message_len(v[0u64..v.len() - 1u64]) is .None && message_len(v[0u64..10u64]) is .None
+    let p = parse_message(v)
+    assert p.kind == MSG_CALL && p.member == "TakeDevice" && u32_at(p.body.view_of(), 0u64) == 226u32 && u32_at(p.body.view_of(), 4u64) == 1u32
+
+    // A reply carrying a descriptor: REPLY_SERIAL and UNIX_FDS are u32 fields
+    let r = std.bytes.Bytes.new()
+    r.push_byte(0x6Cu8); r.push_byte(MSG_RETURN); r.push_byte(0u8); r.push_byte(1u8)
+    r.push_u32_le(8u32); r.push_u32_le(99u32); r.push_u32_le(24u32)
+    r.push_byte(5u8); r.push_byte(1u8); r.push_byte(0x75u8); r.push_byte(0u8); r.push_u32_le(7u32)
+    r.push_byte(8u8); r.push_byte(1u8); r.push_byte(0x67u8); r.push_byte(0u8)
+    r.push_byte(1u8); r.push_byte(0x68u8); r.push_byte(0u8); r.push_byte(0u8)
+    r.push_byte(9u8); r.push_byte(1u8); r.push_byte(0x75u8); r.push_byte(0u8); r.push_u32_le(1u32)
+    r.push_u32_le(0u32); r.push_u32_le(0u32)
+    let q = parse_message(r.view_of())
+    assert message_len(r.view_of()) == .Some(48u64) && q.kind == MSG_RETURN && q.reply_to == 7u32 && q.fds == 1u32 && q.body.len() == 8u64
+
+    let junk: [u8; 16] = [0xFFu8; 16]
+    assert message_len(junk) == .Some(0u64)
+    assert parse_devnum("226:1\n") == (226u32, 1u32) && parse_devnum("nonsense") == (0u32, 0u32)
+}

@@ -520,26 +520,21 @@ uint64_t osw_sys_drm_render_rdev(void) {
     return 0;
 }
 
-int32_t osw_sys_drm_open(int32_t *out_w, int32_t *out_h, int32_t *out_refresh_mhz,
+/* Sets up the first connected screen on `fd` (a card opened by logind). On failure the caller keeps `fd`. */
+int32_t osw_sys_drm_open(int32_t fd, int32_t *out_w, int32_t *out_h, int32_t *out_refresh_mhz,
                          uint8_t *name_buf, size_t name_cap, uint64_t *name_len) {
     if (name_len) *name_len = 0;
     int slot = -1;
     for (int i = 0; i < 4; i++) {
         if (!g_drm[i].in_use) { slot = i; break; }
     }
-    if (slot < 0) return -1;
+    if (slot < 0 || fd < 0) return -1;
 
-    for (int card = 0; card < 8; card++) {
-        char path[32];
-        snprintf(path, sizeof(path), "/dev/dri/card%d", card);
-        int fd = open(path, O_RDWR | O_CLOEXEC);
-        if (fd < 0) continue;
-
+    {
         struct drm_mode_card_res res;
         memset(&res, 0, sizeof(res));
         if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0 || res.count_connectors == 0 || res.count_crtcs == 0) {
-            close(fd);
-            continue;
+            return -1;
         }
         uint32_t conns[32], crtcs[16], encs[32], fbs[32];
         res.connector_id_ptr = (uint64_t)(uintptr_t)conns;
@@ -551,8 +546,7 @@ int32_t osw_sys_drm_open(int32_t *out_w, int32_t *out_h, int32_t *out_refresh_mh
         if (res.count_encoders > 32) res.count_encoders = 32;
         if (res.count_fbs > 32) res.count_fbs = 32;
         if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
-            close(fd);
-            continue;
+            return -1;
         }
 
         for (uint32_t ci = 0; ci < res.count_connectors; ci++) {
@@ -607,7 +601,7 @@ int32_t osw_sys_drm_open(int32_t *out_w, int32_t *out_h, int32_t *out_refresh_mh
                                    &o->handle[0], &o->pitch[0], &o->size[0], &o->fb_id[0], &o->map[0]) < 0 ||
                 drm_create_dumb_fb(fd, o->mode.hdisplay, o->mode.vdisplay,
                                    &o->handle[1], &o->pitch[1], &o->size[1], &o->fb_id[1], &o->map[1]) < 0) {
-                close(fd);
+                memset(o, 0, sizeof(*o));
                 return -1;
             }
 
@@ -630,7 +624,7 @@ int32_t osw_sys_drm_open(int32_t *out_w, int32_t *out_h, int32_t *out_refresh_mh
                         ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
                     }
                 }
-                close(fd);
+                memset(o, 0, sizeof(*o));
                 return -1;
             }
 
@@ -646,9 +640,23 @@ int32_t osw_sys_drm_open(int32_t *out_w, int32_t *out_h, int32_t *out_refresh_mh
             }
             return slot;
         }
-        close(fd);
     }
     return -1;
+}
+
+/* Puts our picture back after another console or suspend: the CRTC may have been reprogrammed or switched off. */
+uint32_t osw_sys_drm_restore(int32_t handle) {
+    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use) return 0u;
+    DrmOutput *o = &g_drm[handle];
+    struct drm_mode_crtc set;
+    memset(&set, 0, sizeof(set));
+    set.crtc_id = o->crtc_id;
+    set.fb_id = o->fb_id[o->front];
+    set.set_connectors_ptr = (uint64_t)(uintptr_t)&o->conn_id;
+    set.count_connectors = 1;
+    set.mode = o->mode;
+    set.mode_valid = 1;
+    return ioctl(o->fd, DRM_IOCTL_MODE_SETCRTC, &set) == 0 ? 1u : 0u;
 }
 
 uint32_t osw_sys_drm_present(int32_t handle, const uint32_t *pixels, size_t pixels_len,
@@ -715,29 +723,11 @@ void osw_sys_drm_close(int32_t handle) {
  * Direct Linux evdev Input (/dev/input/event*) — Zero libinput!
  * ============================================================================ */
 
-uint64_t osw_sys_evdev_open_all(int32_t *fds_out, size_t max_fds) {
-    uint64_t count = 0;
-    for (int i = 0; i < 32 && count < max_fds; i++) {
-        char path[32];
-        snprintf(path, sizeof(path), "/dev/input/event%d", i);
-        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) continue;
-        unsigned long evbits[2] = {0, 0};
-        if (ioctl(fd, EVIOCGBIT(0, sizeof(evbits)), evbits) < 0) {
-            close(fd);
-            continue;
-        }
-        int useful = ((evbits[0] & (1UL << EV_KEY)) != 0) ||
-                     ((evbits[0] & (1UL << EV_REL)) != 0) ||
-                     ((evbits[0] & (1UL << EV_ABS)) != 0) ||
-                     ((evbits[0] & (1UL << EV_SW)) != 0);
-        if (!useful) {
-            close(fd);
-            continue;
-        }
-        fds_out[count++] = fd;
-    }
-    return count;
+/* 1 = `fd` is an input device with keys, motion or switches. */
+uint32_t osw_sys_evdev_usable(int32_t fd) {
+    unsigned long ev[2] = {0, 0};
+    if (fd < 0 || ioctl(fd, EVIOCGBIT(0, sizeof(ev)), ev) < 0) return 0u;
+    return (ev[0] & ((1UL << EV_KEY) | (1UL << EV_REL) | (1UL << EV_ABS) | (1UL << EV_SW))) ? 1u : 0u;
 }
 
 int32_t osw_sys_evdev_read(int32_t fd, uint16_t *type_out, uint16_t *code_out, int32_t *val_out) {
@@ -994,19 +984,4 @@ int32_t osw_sys_xwayland_spawn(const uint8_t *wl_disp, size_t wl_len, int32_t di
         _exit(127);
     }
     return (int32_t)pid;
-}
-
-uint32_t osw_sys_vt_switch(int32_t handle, int32_t vt_num) {
-    if (vt_num < 1 || vt_num > 12) return 0u;
-    if (handle >= 0 && handle < 4 && g_drm[handle].in_use) {
-        ioctl(g_drm[handle].fd, DRM_IOCTL_DROP_MASTER, 0);
-    }
-    char cmd[64];
-    snprintf(cmd, sizeof(cmd), "chvt %d", vt_num);
-    pid_t pid = fork();
-    if (pid == 0) {
-        execlp("chvt", "chvt", cmd + 5, (char *)NULL);
-        _exit(127);
-    }
-    return pid > 0 ? 1u : 0u;
 }

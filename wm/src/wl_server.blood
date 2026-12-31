@@ -736,6 +736,8 @@ pub struct WlServer {
     pub next_serial: u32
     pub focused_win: u32
     pub focused_client_id: u32
+    pub kbd_depressed: u32          // current modifiers, sent to whichever client gains focus
+    pub kbd_locked: u32
     pub focused_surface_id: u32
     pub pointer_win: u32
     pub pointer_client_id: u32
@@ -829,6 +831,8 @@ pub fn WlServer.create(
         next_serial: 1u32
         focused_win: 0u32
         focused_client_id: 0u32
+        kbd_depressed: 0u32
+        kbd_locked: 0u32
         focused_surface_id: 0u32
         pointer_win: 0u32
         pointer_client_id: 0u32
@@ -873,6 +877,8 @@ pub fn WlServer.dummy_for_test(width: i32, height: i32) -> WlServer {
         next_serial: 1u32
         focused_win: 0u32
         focused_client_id: 0u32
+        kbd_depressed: 0u32
+        kbd_locked: 0u32
         focused_surface_id: 0u32
         pointer_win: 0u32
         pointer_client_id: 0u32
@@ -5141,6 +5147,14 @@ pub fn WlServer.set_keyboard_focus_surface(
                 s.clients[ci].out_buf.push_u32_le(surface_obj_id)
                 osmund_wm.wl_wire.push_u32_array_wl(mut s.clients[ci].out_buf, empty_keys)
                 osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h, 1u16)
+                // Required after every enter: the client cannot know what was pressed while it had no focus
+                let hm = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, kid, 4u16)
+                s.clients[ci].out_buf.push_u32_le(ser)
+                s.clients[ci].out_buf.push_u32_le(s.kbd_depressed)
+                s.clients[ci].out_buf.push_u32_le(0u32)
+                s.clients[ci].out_buf.push_u32_le(s.kbd_locked)
+                s.clients[ci].out_buf.push_u32_le(0u32)
+                osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hm, 4u16)
             }
             if !s.clipboard.mimes.is_empty() {
                 for di in 0..s.clients[ci].data_devices.len() {
