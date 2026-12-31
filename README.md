@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Alpha: do not use `osmund-wm` as your real Linux login session yet.** Running it nested in a window (`--backend wayland`) or headless is fine. When it runs directly on hardware (`--backend drm`, which is what `osmund-wm.desktop` starts, or `--backend auto` from a text console):
 >
-> - plugging in monitors, and more than one monitor, aren't handled yet
+> - only one monitor is used at a time: if it is unplugged the picture moves to another, but there is no extended desktop yet
 > - touchpads, touchscreens and hotplugged devices are handled, but tested only with simulated devices
 > - suspend, like everything here, has been tested only in a virtual machine, never on real hardware
 
