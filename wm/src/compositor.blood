@@ -3907,6 +3907,9 @@ priv fn Compositor.handle_single_ipc(
                         if mi == 0u64 { c.width = ms.width; c.height = ms.height }
                     }
                 }
+                srv.set_output(c.width, c.height, c.output_scale_120())
+                c.recompute_layers()
+                c.ensure_fb()
             }
             if osmund_wm_core.hypr_config.apply_keyword(mut c.config, k, v) {
                 if k == "input:kb_layout" || k == "input:kb_variant" || k == "input:kb_options" {
