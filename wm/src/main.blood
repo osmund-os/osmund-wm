@@ -272,7 +272,8 @@ priv fn run_mcp_bench(iters: u64) needs { std.sys.Stdio } fails { std.sys.IoErro
             app_id: "foot", initial_class: "foot"
             floating: false, fullscreen: false, pseudo: false, pinned: false
             stay_focused: false, no_focus: false, no_follow_mouse: false, no_anim: true
-            opacity: 255u8, rounding: 8i32, group_id: 0u32
+            opacity: 255u8, rule_opacity_q8: 0u32, rounding: 8i32, group_id: 0u32
+            fullscreen_mode: 0u32, force_rgbx: false, tags: Vec.new()
             float_rect: osmund_wm_core.layout.Rect { x: (wi.to_i32() - 1i32) * 320i32, y: 32i32, w: 310i32, h: 1020i32 }
         })
     }
@@ -471,6 +472,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 },
                 move hypr_cfg,
             )
+            comp.drm_handle = disp.drm_handle
             if cli.virtual_outputs > 1u32 { comp.add_virtual_outputs(cli.virtual_outputs) }
             if comp.config_path == "auto" {
                 comp.safe_areas = osmund_wm_core.safe_area.load_safe_areas(comp.home_dir)
@@ -499,6 +501,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
 
                 let anim_active = comp.tick_animations()
                 let now_ns = std.perf.now_ns()
+                comp.tick_idle(mut srv, now_ns)
                 let retry_rem = comp.retry.remaining_backoff_ns(now_ns)
                 let timeout_opt = osmund_wm_core.pipeline.PresentGate.poll_timeout_ns(
                     osmund_wm_core.pipeline.PollDemand {
@@ -508,6 +511,23 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                         vfr_enabled: comp.config.vfr
                     },
                 )
+                if timeout_opt is .None && comp.idle_mgr.timers.len() > 0u64 {
+                    // Only wake for idle timers when a client (`hypridle`) has active non-idle timers;
+                    // preserves 0.00% idle CPU when no idle notifier clients are connected!
+                    let min_rem_ns = 0u64
+                    let elapsed_ms = if now_ns > comp.idle_mgr.last_activity_ns {
+                        (now_ns - comp.idle_mgr.last_activity_ns) / 1_000_000u64
+                    } else { 0u64 }
+                    for iti in 0..comp.idle_mgr.timers.len() {
+                        let t = comp.idle_mgr.timers[iti]
+                        if !t.is_idle {
+                            let rem_ms = if t.timeout_ms > elapsed_ms { t.timeout_ms - elapsed_ms } else { 1u64 }
+                            let rem_ns = rem_ms * 1_000_000u64
+                            if min_rem_ns == 0u64 || rem_ns < min_rem_ns { min_rem_ns = rem_ns }
+                        }
+                    }
+                    if min_rem_ns > 0u64 { timeout_opt = .Some(min_rem_ns) }
+                }
                 let ready_n = try { std.sys.Poll.wait(mut poller, mut events, timeout_opt)? } catch { _ => 0u64 }
 
                 let poll_backend = false
@@ -568,7 +588,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
 
                 if comp.damage_dirty {
                     comp.composite_and_present(mut srv)
-                    if disp.kind != .Headless && comp.fb.len() == (comp.width.to_u64() * comp.height.to_u64()) {
+                    if !comp.direct_scanout_active && disp.kind != .Headless && comp.fb.len() == (comp.width.to_u64() * comp.height.to_u64()) {
                         let pnow = std.perf.now_ns()
                         if comp.retry.can_attempt(pnow) {
                             let outcome = disp.present(comp.fb, comp.width, comp.height)

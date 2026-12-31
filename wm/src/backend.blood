@@ -24,6 +24,11 @@ pub enum BackendEvent {
     PointerMotionAbs { x: i32, y: i32 }
     PointerMotionRel { dx: i32, dy: i32 }
     PointerButton { button: u32, pressed: bool }
+    PointerGestureSwipeBegin { fingers: u32 }
+    PointerGestureSwipeUpdate { dx: i32, dy: i32 }
+    PointerGestureSwipeEnd { cancelled: bool }
+    PointerGesturePinchUpdate { scale_milli: i32 }
+    TabletAxis { x_fixed: i32, y_fixed: i32, pressure: u32, tilt_x: i32, tilt_y: i32, proximity_in: bool, tip_down: bool }
     LidSwitch { closed: bool }
     CloseRequested
 }
@@ -450,9 +455,17 @@ pub fn DisplayBackend.poll_events(mut b: DisplayBackend, mut out: Vec<BackendEve
                     let rc = osmund_wm.os_unix.PosixScm.evdev_read(fd, mut et, mut ec, mut ev)
                     if rc <= 0i32 { break }
                     if et == 1u16 {
-                        // EV_KEY (keys & mouse buttons)
+                        // EV_KEY (keys, mouse buttons & tablet tool/touch)
                         if ec >= 272u16 && ec <= 279u16 {
                             out.push(.PointerButton { button: ec.to_u32(), pressed: ev != 0i32 })
+                        } else if ec == 320u16 || ec == 330u16 {
+                            // BTN_TOOL_PEN (320) / BTN_TOUCH (330)
+                            out.push(.TabletAxis {
+                                x_fixed: -1i32, y_fixed: -1i32, pressure: 0u32
+                                tilt_x: 0i32, tilt_y: 0i32
+                                proximity_in: if ec == 320u16 { ev != 0i32 } else { true }
+                                tip_down: if ec == 330u16 { ev != 0i32 } else { false }
+                            })
                         } else if ev == 0i32 || ev == 1i32 {
                             out.push(.Key { keycode: ec.to_u32(), pressed: ev == 1i32 })
                         }
@@ -460,6 +473,19 @@ pub fn DisplayBackend.poll_events(mut b: DisplayBackend, mut out: Vec<BackendEve
                         // EV_REL (mouse motion)
                         if ec == 0u16 { out.push(.PointerMotionRel { dx: ev, dy: 0i32 }) }
                         else if ec == 1u16 { out.push(.PointerMotionRel { dx: 0i32, dy: ev }) }
+                    } else if et == 3u16 {
+                        // EV_ABS (stylus / touch coordinates, pressure & tilt)
+                        if ec == 0u16 {
+                            out.push(.TabletAxis { x_fixed: ev << 8i32, y_fixed: -1i32, pressure: 0u32, tilt_x: 0i32, tilt_y: 0i32, proximity_in: true, tip_down: false })
+                        } else if ec == 1u16 {
+                            out.push(.TabletAxis { x_fixed: -1i32, y_fixed: ev << 8i32, pressure: 0u32, tilt_x: 0i32, tilt_y: 0i32, proximity_in: true, tip_down: false })
+                        } else if ec == 24u16 {
+                            out.push(.TabletAxis { x_fixed: -1i32, y_fixed: -1i32, pressure: std.num.clamp(ev, 0i32, 65535i32).to_u32(), tilt_x: 0i32, tilt_y: 0i32, proximity_in: true, tip_down: ev > 0i32 })
+                        } else if ec == 26u16 {
+                            out.push(.TabletAxis { x_fixed: -1i32, y_fixed: -1i32, pressure: 0u32, tilt_x: ev * 1000i32, tilt_y: 0i32, proximity_in: true, tip_down: false })
+                        } else if ec == 27u16 {
+                            out.push(.TabletAxis { x_fixed: -1i32, y_fixed: -1i32, pressure: 0u32, tilt_x: 0i32, tilt_y: ev * 1000i32, proximity_in: true, tip_down: false })
+                        }
                     } else if et == 5u16 && ec == 0u16 {
                         // EV_SW + SW_LID
                         out.push(.LidSwitch { closed: ev != 0i32 })

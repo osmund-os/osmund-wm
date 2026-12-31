@@ -100,10 +100,10 @@ pub fn IpcServer.accept_event_subscribers(mut ipc: IpcServer) needs { std.os.Lib
     let _ = std.os.into_raw(move listener)
 }
 
-/// Broadcasts a Hyprland socket2 event line (e.g. `openwindow>>...`).
+/// Broadcasts a Hyprland socket2 event line (e.g. `openwindow>>...` or `plugin_host.evt_*`).
 pub fn IpcServer.broadcast_event(mut ipc: IpcServer, event_line: str) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     if ipc.event_subscribers.len() == 0u64 { return }
-    let payload = "${event_line}\n"
+    let payload = if event_line.ends_with("\n") { event_line.clone() } else { "${event_line}\n" }
     let bytes: [u8] = payload
     let empty_fds: [i32; 0] = []
     let i: u64 = 0u64

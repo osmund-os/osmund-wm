@@ -89,8 +89,12 @@ pub struct WindowMeta {
     pub no_follow_mouse: bool
     pub no_anim: bool
     pub opacity: u8
+    pub rule_opacity_q8: u32
     pub rounding: i32
     pub group_id: u32
+    pub fullscreen_mode: u32
+    pub force_rgbx: bool
+    pub tags: Vec<str>
     pub float_rect: osmund_wm_core.layout.Rect
 }
 
@@ -182,6 +186,27 @@ pub struct Compositor {
     pub retry: osmund_wm_core.pipeline.OutputRetryState
     pub takeover: osmund_wm_core.semantic.TakeoverGate
     pub safe_areas: osmund_wm_core.safe_area.SafeAreaConfig
+    pub drm_handle: i32
+    pub direct_scanout_active: bool
+    pub color_state: osmund_wm_core.dmabuf.OutputColorState
+    pub xwayland: osmund_wm_core.xwayland.XWaylandManager
+    pub session_lock: osmund_wm_core.protocols_live.SessionLock
+    pub idle_mgr: osmund_wm_core.protocols_live.IdleManager
+    pub ptr_constraint: osmund_wm_core.protocols_live.PointerConstraint
+    pub ime: osmund_wm_core.protocols_live.ImeState
+    pub xkb: osmund_wm_core.input_stack.XkbState
+    pub gestures: osmund_wm_core.input_stack.GestureTracker
+    pub tablet: osmund_wm_core.input_stack.TabletState
+    pub plugins: osmund_wm_core.plugin_host.PluginHost
+    pub ws_names: Map<u32, str>
+    pub urgent_win: u32
+    pub dpms_on: bool
+    pub ignore_group_lock: bool
+    pub last_error: str
+    pub rolling_log: Vec<str>
+    pub global_shortcuts: Vec<str>
+    pub notifications: Vec<str>
+    pub next_monitor_id: u32
     pub telemetry: FrameTelemetry
 }
 
@@ -218,6 +243,17 @@ pub fn Compositor.new(
     special_map.insert("sharing-indicators", 12u32)
 
     let anim_on = config.animations_enabled
+    let xw_cfg = osmund_wm_core.xwayland.XWaylandConfig {
+        enabled: config.xwayland_enabled
+        lazy: true
+        force_zero_scaling: config.xwayland_force_zero_scaling
+        use_nearest_neighbor: true
+    }
+    let xkb_init = osmund_wm_core.input_stack.XkbState.from_spec(
+        config.kb_layout, config.kb_variant, config.kb_options,
+    )
+    let rlog: Vec<str> = Vec.with_capacity(64u64)
+    rlog.push("osmund-wm 2.0.0 ready")
     let mon = Monitor {
         id: 0u32
         name: init.mon_name.clone()
@@ -286,6 +322,27 @@ pub fn Compositor.new(
         retry: osmund_wm_core.pipeline.OutputRetryState.new()
         takeover: osmund_wm_core.semantic.TakeoverGate.new()
         safe_areas: osmund_wm_core.safe_area.SafeAreaConfig.empty()
+        drm_handle: -1i32
+        direct_scanout_active: false
+        color_state: osmund_wm_core.dmabuf.OutputColorState.sdr_default()
+        xwayland: osmund_wm_core.xwayland.XWaylandManager.new(xw_cfg)
+        session_lock: osmund_wm_core.protocols_live.SessionLock.unlocked()
+        idle_mgr: osmund_wm_core.protocols_live.IdleManager.new(std.perf.now_ns())
+        ptr_constraint: osmund_wm_core.protocols_live.PointerConstraint.none()
+        ime: osmund_wm_core.protocols_live.ImeState.inactive()
+        xkb: move xkb_init
+        gestures: osmund_wm_core.input_stack.GestureTracker.idle()
+        tablet: osmund_wm_core.input_stack.TabletState.idle()
+        plugins: osmund_wm_core.plugin_host.PluginHost.new()
+        ws_names: Map.new()
+        urgent_win: 0u32
+        dpms_on: true
+        ignore_group_lock: false
+        last_error: ""
+        rolling_log: move rlog
+        global_shortcuts: Vec.new()
+        notifications: Vec.new()
+        next_monitor_id: 1u32
         telemetry: FrameTelemetry.new()
     }
 }
@@ -319,6 +376,189 @@ pub fn Compositor.add_virtual_outputs(mut c: Compositor, total_count: u32) {
             focused: false
         })
         cur_x += c.width
+        if num >= c.next_monitor_id { c.next_monitor_id = num }
+    }
+}
+
+priv fn Compositor.log_event(mut c: Compositor, line: str) {
+    if c.rolling_log.len() >= 64u64 {
+        let _ = try { let _ = c.rolling_log.remove(0u64)?; true } catch { _ => false }
+    }
+    c.rolling_log.push(line.clone())
+}
+
+priv fn Compositor.sync_session_lock_flags(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+) {
+    let locked = c.session_lock.is_locked()
+    c.session_locked = locked
+    srv.session_locked = locked
+    c.takeover.set_session_locked(locked)
+}
+
+/// Applies a 256-entry hardware DRM gamma LUT for colour temperature `kelvin` (1000K..10000K).
+pub fn Compositor.apply_gamma_kelvin(
+    mut c: Compositor,
+    kelvin: u32,
+) -> bool needs { osmund_wm.os_unix.PosixScm } {
+    let k = std.num.clamp(kelvin, 1000u32, 10000u32)
+    c.color_state.gamma_temp_k = k
+    let mults = osmund_wm_core.dmabuf.gamma_multipliers_for_kelvin(k)
+    let r_lut: [u16; 256] = [0u16; 256]
+    let g_lut: [u16; 256] = [0u16; 256]
+    let b_lut: [u16; 256] = [0u16; 256]
+    for i in 0..256u32 {
+        let iu = i.to_u64()
+        r_lut[iu] = osmund_wm_core.dmabuf.gamma_lut_entry(i, 256u32, mults.r_q16)
+        g_lut[iu] = osmund_wm_core.dmabuf.gamma_lut_entry(i, 256u32, mults.g_q16)
+        b_lut[iu] = osmund_wm_core.dmabuf.gamma_lut_entry(i, 256u32, mults.b_q16)
+    }
+    if c.drm_handle >= 0i32 {
+        return osmund_wm.os_unix.PosixScm.drm_set_gamma(c.drm_handle, r_lut, g_lut, b_lut) != 0u32
+    }
+    true
+}
+
+priv fn Compositor.notify_user_activity(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+    now_ns: u64,
+) needs { osmund_wm.os_unix.PosixScm } {
+    if c.idle_mgr.timers.len() == 0u64 {
+        c.idle_mgr.last_activity_ns = now_ns
+        return
+    }
+    for i in 0..c.idle_mgr.timers.len() {
+        if c.idle_mgr.timers[i].is_idle {
+            srv.send_idle_notification(c.idle_mgr.timers[i].client_id, c.idle_mgr.timers[i].obj_id, false)
+        }
+    }
+    let _ = c.idle_mgr.notify_activity(now_ns)
+}
+
+/// Evaluates all `ext_idle_notifier_v1` timers (zero work when no idle clients are connected!).
+pub fn Compositor.tick_idle(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+    now_ns: u64,
+) needs { osmund_wm.os_unix.PosixScm } {
+    let n = c.idle_mgr.timers.len()
+    if n == 0u64 { return }
+    let prev_idle: [bool; 32] = [false; 32]
+    let lim = std.num.min(n, 32u64)
+    for i in 0..lim { prev_idle[i] = c.idle_mgr.timers[i].is_idle }
+    let newly = c.idle_mgr.tick(now_ns)
+    if newly == 0u32 { return }
+    for i in 0..lim {
+        if !prev_idle[i] && c.idle_mgr.timers[i].is_idle {
+            srv.send_idle_notification(c.idle_mgr.timers[i].client_id, c.idle_mgr.timers[i].obj_id, true)
+        }
+    }
+}
+
+priv fn Compositor.apply_gesture_outcome(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+    mut ipc: osmund_wm.hypr_ipc.IpcServer,
+    outcome: osmund_wm_core.input_stack.GestureOutcome,
+) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    match outcome {
+        .WorkspaceNext => { let _ = c.run_dispatcher(mut srv, mut ipc, "workspace", "e+1") }
+        .WorkspacePrev => { let _ = c.run_dispatcher(mut srv, mut ipc, "workspace", "e-1") }
+        .OverviewToggle => { let _ = c.run_dispatcher(mut srv, mut ipc, "overview", "toggle") }
+        .ZoomIn | .ZoomOut | .None => {}
+    }
+}
+
+priv fn f64_to_q8(v: f64) -> u32 {
+    std.num.clamp((v * 255.0 + 0.5).to_i64(), 0i64, 255i64).to_u32()
+}
+
+priv fn Compositor.resolve_win_visuals(
+    c: Compositor,
+    win_id: u32,
+    is_focused: bool,
+    is_fullscreen: bool,
+) -> osmund_wm_core.effects.WindowVisualState {
+    let rule_op = 0u32
+    if c.find_window_meta(win_id) is .Some(mi) {
+        rule_op = c.windows[mi].rule_opacity_q8
+    }
+    osmund_wm_core.effects.resolve_window_visuals(osmund_wm_core.effects.WindowVisualQuery {
+        is_focused: is_focused
+        is_fullscreen: is_fullscreen
+        rule_opacity_q8: rule_op
+        active_opacity_q8: f64_to_q8(c.config.active_opacity)
+        inactive_opacity_q8: f64_to_q8(c.config.inactive_opacity)
+        fullscreen_opacity_q8: f64_to_q8(c.config.fullscreen_opacity)
+        dim_inactive: c.config.dim_inactive
+        dim_strength_q8: f64_to_q8(c.config.dim_strength)
+    })
+}
+
+/// Zero-alloc in-place darkening pass for `decoration:dim_inactive` (`dim_factor_q8 in 1..=255`).
+@budget(max_heap_allocs: 0)
+priv fn dim_fb_rect(mut fb: [u32], fb_w: i32, fb_h: i32, r: osmund_wm_core.layout.Rect, dim_factor_q8: u32) {
+    if dim_factor_q8 == 0u32 || r.w <= 0i32 || r.h <= 0i32 { return }
+    let keep = 255u32 - std.num.min(dim_factor_q8, 255u32)
+    let x0 = std.num.clamp(r.x, 0i32, fb_w)
+    let y0 = std.num.clamp(r.y, 0i32, fb_h)
+    let x1 = std.num.clamp(r.x + r.w, x0, fb_w)
+    let y1 = std.num.clamp(r.y + r.h, y0, fb_h)
+    let w_u = fb_w.to_u64()
+    for yy in y0.to_u64()..y1.to_u64() {
+        let ro = yy * w_u
+        for xx in x0.to_u64()..x1.to_u64() {
+            let px = fb[ro + xx]
+            let nr = (((px >> 16u32) & 0xFFu32) * keep) / 255u32
+            let ng = (((px >> 8u32) & 0xFFu32) * keep) / 255u32
+            let nb = ((px & 0xFFu32) * keep) / 255u32
+            fb[ro + xx] = 0xFF00_0000u32 | (nr << 16u32) | (ng << 8u32) | nb
+        }
+    }
+}
+
+/// Renders a Hyprland `groupbar` tab strip AND draws each tab's real window title using the
+/// zero-dep 5x7 bitmap glyph renderer (`osmund_wm_core.effects.draw_text_5x7`).
+pub fn Compositor.draw_groupbar_with_titles(
+    mut c: Compositor,
+    frame: osmund_wm_core.layout.Rect,
+    gi: u64,
+) {
+    if gi >= c.groups.len() { return }
+    let tab_count = c.groups[gi].members.len()
+    if tab_count == 0u64 { return }
+    let bar_h = c.config.groupbar_height
+    osmund_wm_core.render.draw_groupbar(
+        mut c.fb, c.width, c.height, frame,
+        tab_count, c.groups[gi].active_idx,
+        bar_h,
+        c.config.groupbar_active_bg,
+        c.config.groupbar_inactive_bg,
+        c.config.group_border_active,
+    )
+    let gap = 4i32
+    let total_gap = gap * (tab_count.to_i32() - 1i32)
+    let tab_w = std.num.max((frame.w - total_gap) / tab_count.to_i32(), 4i32)
+    let by = std.num.max(frame.y - bar_h - 2i32, 0i32)
+    let ty = by + std.num.max((bar_h - 7i32) / 2i32, 1i32)
+    for ti in 0..tab_count {
+        let tx = frame.x + ti.to_i32() * (tab_w + gap) + 4i32
+        let max_tw = std.num.max(tab_w - 8i32, 0i32)
+        if max_tw < 5i32 { continue }
+        let mwid = c.groups[gi].members[ti]
+        let label = "WIN"
+        if c.find_window_meta(mwid) is .Some(wmi) {
+            if !c.windows[wmi].title.is_empty() {
+                label = c.windows[wmi].title.clone()
+            } else if !c.windows[wmi].app_id.is_empty() {
+                label = c.windows[wmi].app_id.clone()
+            }
+        }
+        let _ = osmund_wm_core.effects.draw_text_5x7(
+            mut c.fb, c.width, c.height, tx, ty, max_tw, label, c.config.groupbar_text_color,
+        )
     }
 }
 
@@ -362,6 +602,9 @@ priv fn Compositor.ws_idx(c: Compositor) -> u64 {
 }
 
 priv fn Compositor.ws_name(c: Compositor, ws: u32) -> str {
+    if c.ws_names.lookup(ws) is .Some(custom) {
+        if !custom.is_empty() { return custom }
+    }
     if ws >= 1u32 && ws <= 10u32 { return "$ws" }
     let keys = c.special_names.keys_view()
     for i in 0..keys.len() {
@@ -867,15 +1110,36 @@ pub fn Compositor.handle_backend_event(
     match ev {
         .CloseRequested => { c.running = false }
         .Key { keycode, pressed } => {
+            let now_ns = std.perf.now_ns()
+            c.notify_user_activity(mut srv, now_ns)
             if c.config.ai_mcp_enabled && pressed && keycode == 1u32 {
                 // Only active when AI MCP is turned on: KEY_ESC double-tap within 600ms engages TakeoverGate!
-                if c.takeover.record_escape(std.perf.now_ns()) {
+                if c.takeover.record_escape(now_ns) {
                     ipc.broadcast_event("takeover>>escape_double_press")
                 }
             }
             let mod_changed = c.input.update_modifier(keycode, pressed)
+            // Ctrl+Alt+F1..F12 hardware VT switch (Milestone 16)
+            let ctrl_alt = osmund_wm_core.hypr_config.MOD_CTRL | osmund_wm_core.hypr_config.MOD_ALT
+            if pressed && (c.input.mods & ctrl_alt) == ctrl_alt {
+                let vt_num = if keycode >= 59u32 && keycode <= 68u32 {
+                    (keycode - 58u32).to_i32()
+                } else if keycode == 87u32 {
+                    11i32
+                } else if keycode == 88u32 {
+                    12i32
+                } else {
+                    0i32
+                }
+                if vt_num >= 1i32 && vt_num <= 12i32 {
+                    let _ = osmund_wm.os_unix.PosixScm.vt_switch(c.drm_handle, vt_num)
+                    return
+                }
+            }
+
+            let is_locked = c.session_lock.is_locked()
             // Popup grab stack: Escape dismisses topmost grabbed popup; other keys route to grabbed popup!
-            if !c.session_locked {
+            if !is_locked {
                 if c.top_grabbed_popup_idx() is .Some(pi) {
                     if pressed && keycode == 1u32 {
                         let _ = c.dismiss_top_grabbed_popup(mut srv)
@@ -890,13 +1154,19 @@ pub fn Compositor.handle_backend_event(
                 }
             }
             if mod_changed {
-                srv.send_keyboard_modifiers(c.focused_win, c.input.xkb_depressed(), 0u32, c.input.xkb_locked())
+                if is_locked {
+                    if c.session_lock.state == .LockedActive && c.session_lock.lock_client_id != 0u32 {
+                        srv.send_keyboard_modifiers_client(c.session_lock.lock_client_id, c.input.xkb_depressed(), 0u32, c.input.xkb_locked())
+                    }
+                } else {
+                    srv.send_keyboard_modifiers(c.focused_win, c.input.xkb_depressed(), 0u32, c.input.xkb_locked())
+                }
             }
             let kctx = osmund_wm_core.input.KeyMatchCtx {
                 mods: c.input.mods
                 keycode: keycode
                 pressed: pressed
-                session_locked: c.session_locked
+                session_locked: is_locked
             }
             if osmund_wm_core.input.match_keybind(c.config.binds, kctx, c.input.active_submap) is .Some(bi) {
                 let disp = c.config.binds[bi].dispatcher.clone()
@@ -904,26 +1174,50 @@ pub fn Compositor.handle_backend_event(
                 let _ = c.run_dispatcher(mut srv, mut ipc, disp, arg)
                 return
             }
-            if !c.session_locked && c.focused_win != 0u32 {
+            if is_locked {
+                // Fail-closed: NEVER deliver keys to normal windows while locked!
+                if c.session_lock.state == .LockedActive && c.session_lock.lock_client_id != 0u32 {
+                    srv.send_keyboard_key_client(c.session_lock.lock_client_id, now_ms, keycode, pressed)
+                }
+                return
+            }
+            if c.focused_win != 0u32 {
                 srv.send_keyboard_key(c.focused_win, now_ms, keycode, pressed)
             }
         }
         .PointerMotionAbs { x, y } => {
+            c.notify_user_activity(mut srv, std.perf.now_ns())
             let mname = c.monitors[c.focused_monitor].name
-            let (nx, ny) = osmund_wm_core.safe_area.clamp_cursor_to_safe(
+            let (sx, sy) = osmund_wm_core.safe_area.clamp_cursor_to_safe(
                 x, y, c.width, c.height, c.safe_areas.insets_for(mname), c.safe_areas.clamp_cursor_for(mname),
             )
+            let nx = c.ptr_constraint.constrain_x(sx)
+            let ny = c.ptr_constraint.constrain_y(sy)
             c.handle_pointer_move(mut srv, mut ipc, nx, ny, now_ms)
         }
         .PointerMotionRel { dx, dy } => {
+            let now_ns = std.perf.now_ns()
+            c.notify_user_activity(mut srv, now_ns)
+            if !c.session_lock.is_locked() && srv.focused_client_id != 0u32 {
+                srv.send_relative_pointer_motion(srv.focused_client_id, now_ns / 1000u64, dx, dy)
+            }
             let mname = c.monitors[c.focused_monitor].name
-            let (nx, ny) = osmund_wm_core.safe_area.clamp_cursor_to_safe(
+            let (sx, sy) = osmund_wm_core.safe_area.clamp_cursor_to_safe(
                 c.input.cursor_x + dx, c.input.cursor_y + dy, c.width, c.height,
                 c.safe_areas.insets_for(mname), c.safe_areas.clamp_cursor_for(mname),
             )
+            let nx = c.ptr_constraint.constrain_x(sx)
+            let ny = c.ptr_constraint.constrain_y(sy)
             c.handle_pointer_move(mut srv, mut ipc, nx, ny, now_ms)
         }
         .PointerButton { button, pressed } => {
+            c.notify_user_activity(mut srv, std.perf.now_ns())
+            if c.session_lock.is_locked() {
+                if c.session_lock.state == .LockedActive && c.session_lock.lock_client_id != 0u32 {
+                    srv.send_pointer_button_client(c.session_lock.lock_client_id, now_ms, button, pressed)
+                }
+                return
+            }
             // Active Wayland Drag-and-Drop: release drops or cancels!
             if !pressed && srv.drag.active {
                 let _ = srv.end_drag_drop()
@@ -952,7 +1246,7 @@ pub fn Compositor.handle_backend_event(
                     mods: c.input.mods
                     keycode: button
                     pressed: true
-                    session_locked: c.session_locked
+                    session_locked: c.session_lock.is_locked()
                 }
                 if osmund_wm_core.input.match_keybind(c.config.binds, mctx, c.input.active_submap) is .Some(bi) {
                     let disp = c.config.binds[bi].dispatcher.clone()
@@ -988,6 +1282,47 @@ pub fn Compositor.handle_backend_event(
                 srv.send_pointer_button(hit.win_id, now_ms, button, pressed)
             }
         }
+        .PointerGestureSwipeBegin { fingers } => {
+            c.notify_user_activity(mut srv, std.perf.now_ns())
+            if !c.session_lock.is_locked() && c.config.workspace_swipe {
+                c.gestures.begin(fingers)
+            }
+        }
+        .PointerGestureSwipeUpdate { dx, dy } => {
+            c.notify_user_activity(mut srv, std.perf.now_ns())
+            if !c.session_lock.is_locked() {
+                c.gestures.update_swipe(dx, dy)
+            }
+        }
+        .PointerGestureSwipeEnd { cancelled } => {
+            c.notify_user_activity(mut srv, std.perf.now_ns())
+            if cancelled {
+                c.gestures = osmund_wm_core.input_stack.GestureTracker.idle()
+            } else if !c.session_lock.is_locked() {
+                let outcome = c.gestures.end(
+                    c.config.workspace_swipe_distance,
+                    c.config.workspace_swipe_invert,
+                    c.config.workspace_swipe_fingers,
+                )
+                c.apply_gesture_outcome(mut srv, mut ipc, outcome)
+            }
+        }
+        .PointerGesturePinchUpdate { scale_milli } => {
+            c.notify_user_activity(mut srv, std.perf.now_ns())
+            if !c.session_lock.is_locked() {
+                c.gestures.update_pinch(scale_milli)
+            }
+        }
+        .TabletAxis { x_fixed, y_fixed, pressure, tilt_x, tilt_y, proximity_in, tip_down } => {
+            c.notify_user_activity(mut srv, std.perf.now_ns())
+            c.tablet.proximity_in = proximity_in
+            if x_fixed >= 0i32 { c.tablet.x_fixed = x_fixed }
+            if y_fixed >= 0i32 { c.tablet.y_fixed = y_fixed }
+            if pressure > 0u32 { c.tablet.pressure = pressure }
+            if tilt_x != 0i32 { c.tablet.tilt_x = tilt_x }
+            if tilt_y != 0i32 { c.tablet.tilt_y = tilt_y }
+            c.tablet.tip_down = tip_down
+        }
         .LidSwitch { closed } => {
             let key_str = if closed { "switch:on:Lid Switch" } else { "switch:off:Lid Switch" }
             for i in 0..c.config.binds.len() {
@@ -1009,13 +1344,25 @@ priv fn Compositor.handle_pointer_move(
     ny: i32,
     now_ms: u32,
 ) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
-    c.input.cursor_x = nx
-    c.input.cursor_y = ny
+    let cx = c.ptr_constraint.constrain_x(nx)
+    let cy = c.ptr_constraint.constrain_y(ny)
+    c.input.cursor_x = cx
+    c.input.cursor_y = cy
+    if c.drm_handle >= 0i32 {
+        let _ = osmund_wm.os_unix.PosixScm.drm_move_cursor(c.drm_handle, cx, cy)
+    }
     if c.draw_cursor_enabled { c.bg_dirty = true; c.damage_dirty = true }
+
+    if c.session_lock.is_locked() {
+        if c.session_lock.state == .LockedActive && c.session_lock.lock_client_id != 0u32 && c.session_lock.lock_surface_id != 0u32 {
+            srv.send_pointer_motion_surface(c.session_lock.lock_client_id, c.session_lock.lock_surface_id, 0u32, now_ms, cx, cy)
+        }
+        return
+    }
 
     // Active Wayland Drag-and-Drop: route enter/motion/leave across clients & repaint drag icon!
     if srv.drag.active {
-        let hit = c.hit_test_surface(srv, nx, ny)
+        let hit = c.hit_test_surface(srv, cx, cy)
         srv.update_drag_motion(hit.client_id, hit.surface_id, now_ms, hit.local_x, hit.local_y)
         if srv.drag.icon_surface_id != 0u32 {
             c.bg_dirty = true
@@ -1025,8 +1372,8 @@ priv fn Compositor.handle_pointer_move(
     }
 
     if c.input.drag_active {
-        let dx = nx - c.input.drag_start_x
-        let dy = ny - c.input.drag_start_y
+        let dx = cx - c.input.drag_start_x
+        let dy = cy - c.input.drag_start_y
         if c.find_window_meta(c.input.drag_win_id) is .Some(mi) {
             if c.input.drag_is_resize {
                 c.windows[mi].float_rect.w = std.num.max(c.input.drag_orig_rect.w + dx, 120i32)
@@ -1041,7 +1388,7 @@ priv fn Compositor.handle_pointer_move(
         return
     }
 
-    let hit = c.hit_test_surface(srv, nx, ny)
+    let hit = c.hit_test_surface(srv, cx, cy)
     if !hit.is_popup && hit.win_id != 0u32 && hit.win_id != c.focused_win && c.config.follow_mouse == 1i32 && c.top_grabbed_popup_idx() is .None {
         let skip = if c.find_window_meta(hit.win_id) is .Some(mi) { c.windows[mi].no_follow_mouse } else { false }
         if !skip { c.focus_window_id(mut srv, mut ipc, hit.win_id) }
@@ -1101,12 +1448,17 @@ pub fn Compositor.handle_wl_action(
             let fy = if eval.has_move { eval.y } else { (c.height - fh) / 2i32 }
             let opa_f = if eval.opacity >= 0.0 { eval.opacity } else { c.config.active_opacity }
             let opa_u8 = std.num.clamp((opa_f * 255.0 + 0.5).to_i64(), 0i64, 255i64).to_u8()
+            let rule_opa_q8 = if eval.opacity >= 0.0 {
+                std.num.clamp((eval.opacity * 255.0 + 0.5).to_i64(), 1i64, 255i64).to_u32()
+            } else {
+                0u32
+            }
 
             c.windows.push(WindowMeta {
                 win_id: win_id
                 pid: pid
                 workspace: target_ws
-                monitor_id: 0u32
+                monitor_id: c.monitors[c.focused_monitor].id
                 title: title.clone()
                 initial_title: title.clone()
                 app_id: app_id.clone()
@@ -1120,8 +1472,12 @@ pub fn Compositor.handle_wl_action(
                 no_follow_mouse: eval.no_follow_mouse
                 no_anim: eval.no_anim
                 opacity: opa_u8
+                rule_opacity_q8: rule_opa_q8
                 rounding: eval.rounding
                 group_id: 0u32
+                fullscreen_mode: if eval.fullscreen { 2u32 } else { 0u32 }
+                force_rgbx: false
+                tags: Vec.new()
                 float_rect: osmund_wm_core.layout.Rect { x: fx, y: fy, w: fw, h: fh }
             })
             let tws = target_ws.to_u64()
@@ -1218,7 +1574,7 @@ pub fn Compositor.handle_wl_action(
             if c.find_window_meta(win_id) is .Some(wi) {
                 c.windows[wi].title = title.clone()
                 ipc.broadcast_event("windowtitle>>$win_id")
-                ipc.broadcast_event("windowtitlev2>>$win_id,$title")
+                ipc.broadcast_event(osmund_wm_core.plugin_host.evt_window_title_v2("0x$win_id", title))
             }
         }
         .ToplevelAppId { win_id, app_id } => {
@@ -1227,9 +1583,10 @@ pub fn Compositor.handle_wl_action(
         .ToplevelRequestFullscreen { win_id, enable } => {
             if c.find_window_meta(win_id) is .Some(wi) {
                 c.windows[wi].fullscreen = enable
+                c.windows[wi].fullscreen_mode = if enable { 2u32 } else { 0u32 }
                 c.apply_layout_to_clients(mut srv)
                 let fs_n = if enable { 1u32 } else { 0u32 }
-                ipc.broadcast_event("fullscreen>>$fs_n")
+                ipc.broadcast_event(osmund_wm_core.plugin_host.evt_fullscreen(fs_n))
             }
         }
         .ToplevelRequestMaximize { win_id } => {
@@ -1296,12 +1653,138 @@ pub fn Compositor.handle_wl_action(
             c.render_fb = was_render
             c.telemetry.screencopies += 1u64
         }
-        .SessionLockChanged { locked } => {
-            c.session_locked = locked
-            srv.session_locked = locked
-            c.takeover.set_session_locked(locked)
+        .ImageCopyRequest { client_id, frame_obj_id, buf_id } => {
+            let was_render = c.render_fb
+            c.render_fb = true
+            c.ensure_fb()
+            if c.bg_dirty || c.telemetry.frames_rendered == 0u64 {
+                c.bg_dirty = true
+                c.composite_and_present(mut srv)
+            }
+            srv.complete_image_copy(
+                client_id, frame_obj_id, buf_id,
+                c.fb, c.width.to_u32(), c.height.to_u32(),
+                std.perf.now_ns(),
+            )
+            c.render_fb = was_render
+            c.telemetry.screencopies += 1u64
+        }
+        .SessionLockAcquire { client_id, lock_obj_id } => {
+            let _ = c.session_lock.acquire(client_id, lock_obj_id)
+            c.sync_session_lock_flags(mut srv)
+            srv.set_keyboard_focus(0u32)
             c.bg_dirty = true
             c.damage_dirty = true
+        }
+        .SessionLockSurface { client_id, surface_id } => {
+            if c.session_lock.state == .LockedActive && c.session_lock.lock_client_id == client_id {
+                c.session_lock.lock_surface_id = surface_id
+                srv.set_keyboard_focus_surface(client_id, surface_id, 0u32)
+                c.bg_dirty = true
+                c.damage_dirty = true
+            }
+        }
+        .SessionLockUnlock { client_id } => {
+            if c.session_lock.unlock(client_id) {
+                c.sync_session_lock_flags(mut srv)
+                srv.set_keyboard_focus(c.focused_win)
+                c.bg_dirty = true
+                c.damage_dirty = true
+            }
+        }
+        .ClientDisconnected { client_id } => {
+            // Fail-closed: if the active lock client dies, stay locked in `LockedClientDead` (solid black)!
+            c.session_lock.on_client_disconnect(client_id)
+            c.sync_session_lock_flags(mut srv)
+            if c.session_lock.is_locked() {
+                c.bg_dirty = true
+                c.damage_dirty = true
+            }
+            let ti = c.idle_mgr.timers.len()
+            while ti > 0u64 {
+                ti -= 1u64
+                if c.idle_mgr.timers[ti].client_id == client_id {
+                    let _ = try { let _ = c.idle_mgr.timers.remove(ti)?; true } catch { _ => false }
+                }
+            }
+            let ii = c.idle_mgr.inhibitors.len()
+            while ii > 0u64 {
+                ii -= 1u64
+                if (c.idle_mgr.inhibitors[ii] >> 32u64).to_u32() == client_id {
+                    let _ = try { let _ = c.idle_mgr.inhibitors.remove(ii)?; true } catch { _ => false }
+                }
+            }
+            if c.ptr_constraint.client_id == client_id {
+                c.ptr_constraint = osmund_wm_core.protocols_live.PointerConstraint.none()
+            }
+            if c.ime.focused_client_id == client_id {
+                c.ime = osmund_wm_core.protocols_live.ImeState.inactive()
+            }
+        }
+        .IdleTimerAdd { client_id, obj_id, timeout_ms, respect_inhibit } => {
+            c.idle_mgr.add_timer(client_id, obj_id, timeout_ms, respect_inhibit)
+        }
+        .IdleTimerRemove { client_id, obj_id } => {
+            for i in 0..c.idle_mgr.timers.len() {
+                if c.idle_mgr.timers[i].client_id == client_id && c.idle_mgr.timers[i].obj_id == obj_id {
+                    let _ = try { let _ = c.idle_mgr.timers.remove(i)?; true } catch { _ => false }
+                    break
+                }
+            }
+        }
+        .IdleInhibitAdd { client_id, surface_id } => {
+            c.idle_mgr.add_inhibitor(client_id, surface_id)
+        }
+        .IdleInhibitRemove { client_id, surface_id } => {
+            c.idle_mgr.remove_inhibitor(client_id, surface_id)
+        }
+        .PointerConstraintSet { locked, client_id, surface_id } => {
+            let rx = 0i32
+            let ry = 0i32
+            let rw = c.width
+            let rh = c.height
+            if srv.find_surface_idx_on_client(client_id, surface_id) is .Some((ci, si)) {
+                let wid = srv.clients[ci].surfaces[si].win_id
+                if wid != 0u32 {
+                    for ti in 0..c.tiled.len() {
+                        if c.tiled[ti].win_id == wid {
+                            rx = c.tiled[ti].client.x; ry = c.tiled[ti].client.y
+                            rw = c.tiled[ti].client.w; rh = c.tiled[ti].client.h
+                            break
+                        }
+                    }
+                    if c.find_window_meta(wid) is .Some(mi) {
+                        if c.windows[mi].floating {
+                            rx = c.windows[mi].float_rect.x; ry = c.windows[mi].float_rect.y
+                            rw = c.windows[mi].float_rect.w; rh = c.windows[mi].float_rect.h
+                        }
+                    }
+                }
+            }
+            c.ptr_constraint = osmund_wm_core.protocols_live.PointerConstraint {
+                kind: if locked { .Locked } else { .Confined }
+                client_id: client_id
+                surface_id: surface_id
+                region_x: rx, region_y: ry, region_w: rw, region_h: rh
+                locked_x: c.input.cursor_x, locked_y: c.input.cursor_y
+            }
+        }
+        .PointerConstraintClear { client_id, surface_id } => {
+            if c.ptr_constraint.client_id == client_id && (surface_id == 0u32 || c.ptr_constraint.surface_id == surface_id) {
+                c.ptr_constraint = osmund_wm_core.protocols_live.PointerConstraint.none()
+            }
+        }
+        .ImeUpdate { client_id, active, surrounding, purpose } => {
+            c.ime.active = active
+            c.ime.focused_client_id = client_id
+            c.ime.surrounding_text = surrounding.clone()
+            c.ime.content_purpose = purpose
+            c.ime.serial += 1u32
+        }
+        .GammaLutApplied => {
+            if c.drm_handle >= 0i32 {
+                let _ = osmund_wm.os_unix.PosixScm.drm_set_gamma(c.drm_handle, srv.gamma_r, srv.gamma_g, srv.gamma_b)
+            }
         }
         .VirtualKey { keycode, pressed } => {
             c.handle_backend_event(mut srv, mut ipc, .Key { keycode: keycode, pressed: pressed })
@@ -1598,6 +2081,7 @@ pub fn Compositor.composite_and_present(
     mut c: Compositor,
     mut srv: osmund_wm.wl_server.WlServer,
 ) needs { osmund_wm.os_unix.PosixScm } {
+    c.direct_scanout_active = false
     if c.layout_dirty { c.recompute_layout() }
     if c.render_fb { c.ensure_fb() }
 
@@ -1605,10 +2089,102 @@ pub fn Compositor.composite_and_present(
     let pal = c.config.palette
     let b = pal.border_size
 
+    // Milestone 15: Fail-closed `ext_session_lock_manager_v1` rendering!
+    // When locked, NEVER render normal windows/layers/popups: render solid black on
+    // `LockedClientDead`, or solid black + lock surface only on `LockedActive`.
+    if c.session_lock.is_locked() {
+        if c.render_fb && c.fb.len() == (c.width.to_u64() * c.height.to_u64()) {
+            osmund_wm_core.render.simd_fill_u32(mut c.fb, 0xFF00_0000u32)
+            if c.session_lock.state == .LockedActive && c.session_lock.lock_client_id != 0u32 && c.session_lock.lock_surface_id != 0u32 {
+                c.blit_surface_tree(
+                    srv, c.session_lock.lock_client_id, c.session_lock.lock_surface_id,
+                    0i32, 0i32, c.width, c.height, 0i32, 0i32, c.width, c.height,
+                    false, 255u8, true, 0u32,
+                )
+            }
+            if c.draw_cursor_enabled {
+                osmund_wm_core.render.draw_cursor(mut c.fb, c.width, c.height, c.input.cursor_x, c.input.cursor_y)
+            }
+            c.bg_dirty = false
+        }
+        c.dirty_list.clear()
+        let now_ms_lk = (std.perf.now_ns() / 1_000_000u64).to_u32()
+        srv.fire_frame_callbacks(now_ms_lk)
+        let dt_lk = std.perf.now_ns() - t0
+        c.telemetry.frames_rendered += 1u64
+        c.telemetry.full_frames += 1u64
+        c.telemetry.frame_total_ns += dt_lk
+        if dt_lk > c.telemetry.frame_max_ns { c.telemetry.frame_max_ns = dt_lk }
+        c.damage_dirty = false
+        return
+    }
+
+    // Milestone 13: Zero-copy DMABUF Direct Scanout + VRR / Tearing evaluation
+    let cur_ws_sc = c.ws_idx().to_u32()
+    let fs_win = 0u32
+    for wi in 0..c.windows.len() {
+        if c.windows[wi].workspace == cur_ws_sc && c.windows[wi].fullscreen {
+            fs_win = c.windows[wi].win_id
+            break
+        }
+    }
+    let vrr_mode: osmund_wm_core.dmabuf.VrrMode = if c.config.vrr == 1i32 { .Always }
+        else if c.config.vrr == 2i32 { .FullscreenOnly }
+        else if c.config.vrr >= 3i32 { .FullscreenGameOrVideo }
+        else { .Off }
+    let has_overlays = c.popups.len() > 0u64 || srv.drag.active
+    for li in 0..c.layers.len() {
+        if c.layers[li].layer >= 2u32 { has_overlays = true; break }
+    }
+    let mon_nm_sc = c.monitors[c.focused_monitor].name
+    let has_dead_zones = if c.safe_areas.find_idx(mon_nm_sc) is .Some(sai) {
+        c.safe_areas.monitors[sai].dead_zones.len() > 0u64 || c.safe_areas.monitors[sai].mask_black
+    } else {
+        false
+    }
+    let (has_dma, tear_hint, ctype) = if fs_win != 0u32 {
+        srv.surface_scanout_hints(fs_win)
+    } else {
+        (false, false, osmund_wm_core.dmabuf.ContentType.None)
+    }
+    let scan_dec = osmund_wm_core.dmabuf.evaluate_scanout(osmund_wm_core.dmabuf.ScanoutInput {
+        mon_w: c.width, mon_h: c.height
+        win_x: 0i32, win_y: 0i32
+        win_w: if fs_win != 0u32 { c.width } else { 0i32 }
+        win_h: if fs_win != 0u32 { c.height } else { 0i32 }
+        is_fullscreen: fs_win != 0u32
+        has_overlays: has_overlays
+        has_dead_zones: has_dead_zones
+        has_dmabuf: has_dma
+        vrr_mode: vrr_mode
+        content_type: ctype
+        tearing_hint: tear_hint
+        allow_tearing_config: c.config.allow_tearing
+    })
+    c.monitors[c.focused_monitor].vrr = scan_dec.vrr_active
+    if scan_dec.direct_scanout && c.drm_handle >= 0i32 && fs_win != 0u32 {
+        if srv.surface_dmabuf_info(fs_win) is .Some(dbi) {
+            if osmund_wm.os_unix.PosixScm.drm_scanout_dmabuf(
+                c.drm_handle, dbi.dmabuf_fd, dbi.width.to_u32(), dbi.height.to_u32(), dbi.stride, dbi.format,
+            ) != 0u32 {
+                c.direct_scanout_active = true
+                c.dirty_list.clear()
+                let now_ms_ds = (std.perf.now_ns() / 1_000_000u64).to_u32()
+                srv.fire_frame_callbacks(now_ms_ds)
+                let dt_ds = std.perf.now_ns() - t0
+                c.telemetry.frames_rendered += 1u64
+                c.telemetry.frame_total_ns += dt_ds
+                if dt_ds > c.telemetry.frame_max_ns { c.telemetry.frame_max_ns = dt_ds }
+                c.damage_dirty = false
+                return
+            }
+        }
+    }
+
     if c.render_fb && c.fb.len() == (c.width.to_u64() * c.height.to_u64()) {
         // Only perform a full-screen clear+composite when background/layout/animation actually ticked,
-        // or when a dirty window is semi-transparent (to avoid double-blending on itself) or overlapped.
-        let need_full = c.bg_dirty
+        // or when a dirty window is semi-transparent/dimmed (to avoid double-blending on itself).
+        let need_full = c.bg_dirty || c.config.dim_inactive || c.config.active_opacity < 0.999 || c.config.inactive_opacity < 0.999
         if !need_full && c.anim.has_active() && c.dirty_list.len() > 0u64 {
             for di in 0..c.dirty_list.len() {
                 let (_, d_opa) = c.anim.current_rect(c.dirty_list[di].win_id, osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 })
@@ -1625,29 +2201,30 @@ pub fn Compositor.composite_and_present(
             // 1. Background & Bottom Layer-Shell surfaces (wallpaper, desktop widgets)
             let has_bg_layer = c.draw_layer_band(srv, 0u32, mut had_blur) || c.draw_layer_band(srv, 1u32, mut had_blur)
 
-            // 2. Tiled Windows (with rounded borders, groupbars, and bezier animation interpolation)
+            // 2. Tiled Windows (rounded borders, groupbar 5x7 glyph titles, opacity/dimming & animations)
             let tiled_over_bg = !has_bg_layer
             for i in 0..c.tiled.len() {
                 let r = c.tiled[i]
-                let (frame, opa) = c.anim.current_rect(r.win_id, r.frame)
+                let (frame, anim_opa) = c.anim.current_rect(r.win_id, r.frame)
                 let rnd = pal.rounding
                 let gid = 0u32
+                let is_fs = false
                 if c.find_window_meta(r.win_id) is .Some(mi) {
                     if c.windows[mi].rounding >= 0i32 { rnd = c.windows[mi].rounding }
                     gid = c.windows[mi].group_id
+                    is_fs = c.windows[mi].fullscreen
                 }
-                osmund_wm_core.render.draw_window_border(mut c.fb, c.width, c.height, frame, b, rnd, r.win_id == c.focused_win, pal)
+                let is_foc = r.win_id == c.focused_win
+                let vis = c.resolve_win_visuals(r.win_id, is_foc, is_fs)
+                let eff_opa = if anim_opa == 255u8 {
+                    vis.effective_opacity_q8.to_u8()
+                } else {
+                    ((anim_opa.to_u32() * vis.effective_opacity_q8) / 255u32).to_u8()
+                }
+                osmund_wm_core.render.draw_window_border(mut c.fb, c.width, c.height, frame, b, rnd, is_foc, pal)
                 if gid != 0u32 && c.config.groupbar_enabled && c.mods.group_tabs_enabled {
                     if c.find_group_idx(gid) is .Some(gi) {
-                        let g = c.groups[gi]
-                        osmund_wm_core.render.draw_groupbar(
-                            mut c.fb, c.width, c.height, frame,
-                            g.members.len(), g.active_idx,
-                            c.config.groupbar_height,
-                            c.config.groupbar_active_bg,
-                            c.config.groupbar_inactive_bg,
-                            c.config.group_border_active,
-                        )
+                        c.draw_groupbar_with_titles(frame, gi)
                     }
                 }
                 let cr = osmund_wm_core.layout.Rect {
@@ -1655,7 +2232,10 @@ pub fn Compositor.composite_and_present(
                     w: std.num.max(frame.w - b * 2i32, 1i32)
                     h: std.num.max(frame.h - b * 2i32, 1i32)
                 }
-                c.blit_one_surface(srv, r.win_id, cr, 0i32, 0i32, cr.w, cr.h, false, opa, tiled_over_bg)
+                c.blit_one_surface(srv, r.win_id, cr, 0i32, 0i32, cr.w, cr.h, false, eff_opa, tiled_over_bg)
+                if vis.dim_factor_q8 > 0u32 {
+                    dim_fb_rect(mut c.fb, c.width, c.height, cr, vis.dim_factor_q8)
+                }
             }
 
             // 3. Floating & Pinned Windows
@@ -1663,14 +2243,20 @@ pub fn Compositor.composite_and_present(
             for i in 0..c.windows.len() {
                 let w = c.windows[i]
                 if w.floating && (w.workspace == cur_ws || w.pinned) {
+                    let is_foc = w.win_id == c.focused_win
+                    let vis = c.resolve_win_visuals(w.win_id, is_foc, w.fullscreen)
+                    let eff_opa = vis.effective_opacity_q8.to_u8()
                     let rnd = if w.rounding >= 0i32 { w.rounding } else { pal.rounding }
-                    osmund_wm_core.render.draw_window_border(mut c.fb, c.width, c.height, w.float_rect, b, rnd, w.win_id == c.focused_win, pal)
+                    osmund_wm_core.render.draw_window_border(mut c.fb, c.width, c.height, w.float_rect, b, rnd, is_foc, pal)
                     let cr = osmund_wm_core.layout.Rect {
                         x: w.float_rect.x + b, y: w.float_rect.y + b
                         w: std.num.max(w.float_rect.w - b * 2i32, 1i32)
                         h: std.num.max(w.float_rect.h - b * 2i32, 1i32)
                     }
-                    c.blit_one_surface(srv, w.win_id, cr, 0i32, 0i32, cr.w, cr.h, false, w.opacity, false)
+                    c.blit_one_surface(srv, w.win_id, cr, 0i32, 0i32, cr.w, cr.h, false, eff_opa, false)
+                    if vis.dim_factor_q8 > 0u32 {
+                        dim_fb_rect(mut c.fb, c.width, c.height, cr, vis.dim_factor_q8)
+                    }
                 }
             }
 
@@ -1819,7 +2405,7 @@ priv fn Compositor.handle_single_ipc(
             if i > 0u64 { out.push_str(",") }
             let fl_s = if w.floating { "true" } else { "false" }
             let ps_s = if w.pseudo { "true" } else { "false" }
-            let fs_n = if w.fullscreen { 2u32 } else { 0u32 }
+            let fs_n = if w.fullscreen { if w.fullscreen_mode > 0u32 { w.fullscreen_mode } else { 2u32 } } else { 0u32 }
             let pin_s = if w.pinned { "true" } else { "false" }
             let act_s = if w.win_id == c.focused_win { "true" } else { "false" }
             let fhid = c.mods.focus_history_id(w.win_id)
@@ -1828,7 +2414,12 @@ priv fn Compositor.handle_single_ipc(
             let icls = json_esc(w.initial_class)
             let ttl = json_esc(w.title)
             let ittl = json_esc(w.initial_title)
-            out.push_str("{\"address\":\"0x${w.win_id}\",\"id\":${w.win_id},\"mapped\":true,\"hidden\":false,\"at\":[$rx,$ry],\"size\":[$rw,$rh],\"workspace\":{\"id\":${w.workspace},\"name\":\"$wname\"},\"floating\":$fl_s,\"pseudo\":$ps_s,\"monitor\":${w.monitor_id},\"class\":\"$cls\",\"title\":\"$ttl\",\"initialClass\":\"$icls\",\"initialTitle\":\"$ittl\",\"pid\":${w.pid},\"xwayland\":false,\"pinned\":$pin_s,\"fullscreen\":$fs_n,\"fullscreenClient\":$fs_n,\"grouped\":[],\"tags\":[],\"focused\":$act_s,\"focusHistoryID\":$fhid}")
+            out.push_str("{\"address\":\"0x${w.win_id}\",\"id\":${w.win_id},\"mapped\":true,\"hidden\":false,\"at\":[$rx,$ry],\"size\":[$rw,$rh],\"workspace\":{\"id\":${w.workspace},\"name\":\"$wname\"},\"floating\":$fl_s,\"pseudo\":$ps_s,\"monitor\":${w.monitor_id},\"class\":\"$cls\",\"title\":\"$ttl\",\"initialClass\":\"$icls\",\"initialTitle\":\"$ittl\",\"pid\":${w.pid},\"xwayland\":false,\"pinned\":$pin_s,\"fullscreen\":$fs_n,\"fullscreenClient\":$fs_n,\"grouped\":[],\"tags\":[")
+            for ti in 0..w.tags.len() {
+                if ti > 0u64 { out.push_str(",") }
+                out.push_str("\"${json_esc(w.tags[ti])}\"")
+            }
+            out.push_str("],\"focused\":$act_s,\"focusHistoryID\":$fhid}")
         }
         out.push_str("]")
         return out.to_str() ?? "[]"
@@ -1927,7 +2518,8 @@ priv fn Compositor.handle_single_ipc(
     }
 
     if cmd == "devices" {
-        return "{\"mice\":[{\"name\":\"osmund-pointer\",\"defaultSpeed\":0.0}],\"keyboards\":[{\"name\":\"osmund-keyboard\",\"layout\":\"${c.config.kb_layout}\",\"active_keymap\":\"English (UK)\",\"main\":true}],\"tablets\":[],\"touch\":[],\"switches\":[{\"name\":\"Lid Switch\"}]}"
+        let act_layout = json_esc(c.xkb.active_layout())
+        return "{\"mice\":[{\"name\":\"osmund-pointer\",\"defaultSpeed\":0.0}],\"keyboards\":[{\"name\":\"osmund-keyboard\",\"layout\":\"${c.config.kb_layout}\",\"active_keymap\":\"$act_layout\",\"active_layout_index\":${c.xkb.active_idx},\"main\":true}],\"tablets\":[{\"name\":\"osmund-tablet\",\"proximity\":${c.tablet.proximity_in},\"pressure\":${c.tablet.pressure}}],\"touch\":[],\"switches\":[{\"name\":\"Lid Switch\"}]}"
     }
 
     if cmd == "animations" {
@@ -1964,10 +2556,202 @@ priv fn Compositor.handle_single_ipc(
     }
 
     if cmd == "version" {
-        return "{\"name\":\"osmund-wm\",\"branch\":\"main\",\"version\":\"1.2.0\",\"tag\":\"v1.2.0\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"layout\":\"${c.config.layout_name}\",\"workspaces\":16,\"protocols\":39,\"damage_tracking\":true,\"simd\":\"avx2-u32x8\",\"backends\":[\"headless\",\"wayland\",\"drm\"]}"
+        return "{\"name\":\"osmund-wm\",\"branch\":\"main\",\"version\":\"2.0.0\",\"tag\":\"v2.0.0\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"layout\":\"${c.config.layout_name}\",\"workspaces\":16,\"protocols\":53,\"damage_tracking\":true,\"simd\":\"avx2-u32x8\",\"backends\":[\"headless\",\"wayland\",\"drm\"]}"
     }
 
     if cmd == "mods" { return c.mods.list_json() }
+
+    if cmd == "xwayland" { return c.xwayland.to_json() }
+
+    if cmd == "plugins" || cmd == "plugin list" { return c.plugins.list_json() }
+
+    if cmd.starts_with("plugin load ") {
+        let pname = cmd[12u64..cmd.len()].trim()
+        if c.plugins.load(pname) {
+            c.log_event("plugin loaded: $pname")
+            return "ok"
+        }
+        return "err: invalid plugin"
+    }
+
+    if cmd.starts_with("plugin unload ") {
+        let pname = cmd[14u64..cmd.len()].trim()
+        if c.plugins.unload(pname) {
+            c.log_event("plugin unloaded: $pname")
+            return "ok"
+        }
+        return "err: plugin not loaded"
+    }
+
+    if cmd == "systeminfo" {
+        let act_kb = c.xkb.active_layout()
+        return "osmund-wm 2.0.0 (Bloodlang, linux-wayland, 0 unsafe, 53 Wayland protocols, monitors=${c.monitors.len()}, layout=${c.config.layout_name}, xkb=$act_kb, gamma=${c.color_state.gamma_temp_k}K, plugins=${c.plugins.plugins.len()}, dpms=${c.dpms_on})"
+    }
+
+    if cmd == "cursorpos" {
+        return "{\"x\":${c.input.cursor_x},\"y\":${c.input.cursor_y}}"
+    }
+
+    if cmd == "instances" {
+        return "[{\"instance\":\"${json_esc(c.hypr_sig)}\",\"time\":0,\"pid\":0,\"wl_socket\":\"${json_esc(c.wl_socket_name)}\"}]"
+    }
+
+    if cmd == "globalshortcuts" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("[")
+        for i in 0..c.global_shortcuts.len() {
+            if i > 0u64 { out.push_str(",") }
+            out.push_str("{\"name\":\"${json_esc(c.global_shortcuts[i])}\"}")
+        }
+        out.push_str("]")
+        return out.to_str() ?? "[]"
+    }
+
+    if cmd == "decorations" || cmd.starts_with("decorations ") {
+        let out = std.bytes.Bytes.new()
+        out.push_str("[{\"name\":\"border\",\"priority\":10,\"size\":${c.config.palette.border_size},\"rounding\":${c.config.palette.rounding}}")
+        if c.config.groupbar_enabled {
+            out.push_str(",{\"name\":\"groupbar\",\"priority\":20,\"height\":${c.config.groupbar_height}}")
+        }
+        for pi in 0..c.plugins.plugins.len() {
+            if c.plugins.plugins[pi].kind == .Decoration && c.plugins.plugins[pi].enabled {
+                out.push_str(",{\"name\":\"${json_esc(c.plugins.plugins[pi].name)}\",\"priority\":30}")
+            }
+        }
+        out.push_str("]")
+        return out.to_str() ?? "[]"
+    }
+
+    if cmd == "rollinglog" {
+        let out = std.bytes.Bytes.new()
+        for i in 0..c.rolling_log.len() {
+            if i > 0u64 { out.push_str("\n") }
+            out.push_str(c.rolling_log[i])
+        }
+        return out.to_str() ?? ""
+    }
+
+    if cmd.starts_with("seterror ") {
+        let err_s = cmd[9u64..cmd.len()].trim()
+        if err_s == "disable" {
+            c.last_error = ""
+        } else {
+            c.last_error = err_s.clone()
+            c.log_event("error: $err_s")
+        }
+        return "ok"
+    }
+
+    if cmd.starts_with("notify ") {
+        let msg = cmd[7u64..cmd.len()].trim()
+        c.notifications.push(msg.clone())
+        c.log_event("notify: $msg")
+        ipc.broadcast_event("notify>>$msg")
+        return "ok"
+    }
+
+    if cmd == "dismissnotify" || cmd.starts_with("dismissnotify ") {
+        let arg = if cmd.len() > 13u64 { cmd[13u64..cmd.len()].trim() } else { "-1" }
+        let n = std.num.parse_i64(arg) ?? -1i64
+        if n <= 0i64 || n.to_u64() >= c.notifications.len() {
+            c.notifications.clear()
+        } else {
+            for _ in 0..n.to_u64() {
+                if c.notifications.len() > 0u64 {
+                    let last = c.notifications.len() - 1u64
+                    let _ = try { let _ = c.notifications.remove(last)?; true } catch { _ => false }
+                }
+            }
+        }
+        return "ok"
+    }
+
+    if cmd.starts_with("setprop ") {
+        return c.run_dispatcher(mut srv, mut ipc, "setprop", cmd[8u64..cmd.len()].trim())
+    }
+
+    if cmd.starts_with("switchxkblayout ") {
+        let rest = cmd[16u64..cmd.len()].trim()
+        let sp = rest.find(" ") ?? rest.len()
+        let dev = if sp < rest.len() { rest[0u64..sp].trim() } else { "all" }
+        let op = if sp < rest.len() { rest[sp + 1u64..rest.len()].trim() } else { "next" }
+        let act = c.xkb.switch_layout(op)
+        srv.send_xkb_layout_group(c.xkb.active_idx)
+        ipc.broadcast_event(osmund_wm_core.plugin_host.evt_active_layout(dev, act))
+        c.log_event("xkb layout switched: $dev -> $act")
+        return "ok"
+    }
+
+    if cmd.starts_with("output create ") {
+        let raw_arg = cmd[14u64..cmd.len()].trim()
+        let rule_str = if raw_arg.starts_with("headless ") {
+            raw_arg[9u64..raw_arg.len()].trim()
+        } else if raw_arg == "headless" {
+            ""
+        } else {
+            raw_arg
+        }
+        let spec = osmund_wm_core.dmabuf.parse_monitor_rule(rule_str)
+        let mid = c.next_monitor_id
+        c.next_monitor_id += 1u32
+        let mname = if spec.name.is_empty() { "HEADLESS-${mid + 1u32}" } else { spec.name.clone() }
+        let mx = spec.x
+        let my = spec.y
+        if spec.auto_pos {
+            let max_x = 0i32
+            for mi in 0..c.monitors.len() {
+                let rx = c.monitors[mi].x + c.monitors[mi].width
+                if rx > max_x { max_x = rx }
+            }
+            mx = max_x
+            my = 0i32
+        }
+        let mdesc = "osmund-wm-virtual-$mname"
+        c.monitors.push(Monitor {
+            id: mid
+            name: mname.clone()
+            desc: mdesc.clone()
+            x: mx
+            y: my
+            width: spec.width
+            height: spec.height
+            refresh_mhz: spec.refresh_mhz.to_i32()
+            scale_120: spec.scale_120
+            transform: spec.transform.to_i32()
+            active_ws: std.num.clamp(mid + 1u32, 1u32, 10u32)
+            special_ws_name: ""
+            reserved_l: 0i32
+            reserved_t: 0i32
+            reserved_r: 0i32
+            reserved_b: 0i32
+            dpms: c.dpms_on
+            vrr: spec.vrr > 0u32 || c.config.vrr > 0i32
+            focused: false
+        })
+        ipc.broadcast_event(osmund_wm_core.plugin_host.evt_monitor_added_v2(mid, mname, mdesc))
+        c.log_event("output created: $mname (${spec.width}x${spec.height})")
+        c.bg_dirty = true
+        c.damage_dirty = true
+        return "ok"
+    }
+
+    if cmd.starts_with("output remove ") {
+        let target_nm = cmd[14u64..cmd.len()].trim()
+        if c.monitors.len() <= 1u64 { return "err: cannot remove last monitor" }
+        for mi in 0..c.monitors.len() {
+            if c.monitors[mi].name == target_nm {
+                let _ = try { let _ = c.monitors.remove(mi)?; true } catch { _ => false }
+                if c.focused_monitor >= c.monitors.len() { c.focused_monitor = 0u64 }
+                c.monitors[c.focused_monitor].focused = true
+                ipc.broadcast_event(osmund_wm_core.plugin_host.evt_monitor_removed(target_nm))
+                c.log_event("output removed: $target_nm")
+                c.bg_dirty = true
+                c.damage_dirty = true
+                return "ok"
+            }
+        }
+        return "err: monitor not found"
+    }
 
     if cmd == "telemetry" {
         let avg_l = if c.telemetry.layout_runs > 0u64 { c.telemetry.layout_total_ns / c.telemetry.layout_runs } else { 0u64 }
@@ -2045,7 +2829,7 @@ priv fn Compositor.handle_single_ipc(
         c.apply_layout_to_clients(mut srv)
         c.bg_dirty = true
         c.damage_dirty = true
-        ipc.broadcast_event("configreloaded>>")
+        ipc.broadcast_event(osmund_wm_core.plugin_host.evt_config_reloaded())
         return "ok"
     }
 
@@ -2141,12 +2925,15 @@ priv fn Compositor.handle_single_ipc(
         }
         c.safe_areas = osmund_wm_core.safe_area.load_safe_areas(c.home_dir)
         c.config = move fresh
+        c.xkb = osmund_wm_core.input_stack.XkbState.from_spec(
+            c.config.kb_layout, c.config.kb_variant, c.config.kb_options,
+        )
         c.anim.enabled = c.config.animations_enabled && c.mods.animations_mod_enabled
         c.recompute_layers()
         c.apply_layout_to_clients(mut srv)
         c.bg_dirty = true
         c.damage_dirty = true
-        ipc.broadcast_event("configreloaded>>")
+        ipc.broadcast_event(osmund_wm_core.plugin_host.evt_config_reloaded())
         return "ok"
     }
 
@@ -2163,7 +2950,27 @@ priv fn Compositor.handle_single_ipc(
         if sp < rest.len() {
             let k = rest[0u64..sp].trim()
             let v = rest[sp + 1u64..rest.len()].trim()
+            if k == "monitor" {
+                let ms = osmund_wm_core.dmabuf.parse_monitor_rule(v)
+                for mi in 0..c.monitors.len() {
+                    if ms.name.is_empty() || c.monitors[mi].name == ms.name {
+                        c.monitors[mi].width = ms.width
+                        c.monitors[mi].height = ms.height
+                        c.monitors[mi].refresh_mhz = ms.refresh_mhz.to_i32()
+                        if !ms.auto_pos { c.monitors[mi].x = ms.x; c.monitors[mi].y = ms.y }
+                        c.monitors[mi].scale_120 = ms.scale_120
+                        c.monitors[mi].transform = ms.transform.to_i32()
+                        c.monitors[mi].vrr = ms.vrr > 0u32
+                        if mi == 0u64 { c.width = ms.width; c.height = ms.height }
+                    }
+                }
+            }
             if osmund_wm_core.hypr_config.apply_keyword(mut c.config, k, v) {
+                if k == "input:kb_layout" || k == "input:kb_variant" || k == "input:kb_options" {
+                    c.xkb = osmund_wm_core.input_stack.XkbState.from_spec(
+                        c.config.kb_layout, c.config.kb_variant, c.config.kb_options,
+                    )
+                }
                 c.anim.enabled = c.config.animations_enabled && c.mods.animations_mod_enabled
                 c.apply_layout_to_clients(mut srv)
                 return "ok"
@@ -2215,8 +3022,9 @@ pub fn Compositor.switch_workspace(
         c.ws_focused[wi] = c.focused_win
         c.apply_layout_to_clients(mut srv)
     }
-    ipc.broadcast_event("workspace>>$ws")
-    ipc.broadcast_event("workspacev2>>$ws,$ws")
+    let wname = c.ws_name(ws)
+    ipc.broadcast_event("workspace>>$wname")
+    ipc.broadcast_event(osmund_wm_core.plugin_host.evt_workspace_v2(ws, wname))
 }
 
 pub fn Compositor.move_focused_to_workspace(
@@ -2246,7 +3054,7 @@ pub fn Compositor.move_focused_to_workspace(
 
     let wname = c.ws_name(dst.to_u32())
     ipc.broadcast_event("movewindow>>$wid,$wname")
-    ipc.broadcast_event("movewindowv2>>$wid,$dst,$wname")
+    ipc.broadcast_event(osmund_wm_core.plugin_host.evt_move_window_v2("0x$wid", dst.to_u32(), wname))
 
     if follow {
         if dst == 0u64 || dst >= 11u64 {
@@ -2317,8 +3125,7 @@ pub fn Compositor.run_dispatcher(
                 c.windows[mi].floating = now_float
                 if now_float { c.remove_from_ws(wi, c.focused_win) } else { c.insert_into_ws(wi, c.focused_win) }
                 c.apply_layout_to_clients(mut srv)
-                let fl_n = if now_float { 1u32 } else { 0u32 }
-                ipc.broadcast_event("changefloatingmode>>${c.focused_win},$fl_n")
+                ipc.broadcast_event(osmund_wm_core.plugin_host.evt_change_floating("0x${c.focused_win}", now_float))
             }
         }
         return "ok"
@@ -2327,9 +3134,10 @@ pub fn Compositor.run_dispatcher(
         if c.focused_win != 0u32 {
             if c.find_window_meta(c.focused_win) is .Some(mi) {
                 c.windows[mi].fullscreen = !c.windows[mi].fullscreen
+                c.windows[mi].fullscreen_mode = if c.windows[mi].fullscreen { 2u32 } else { 0u32 }
                 c.apply_layout_to_clients(mut srv)
                 let fs_n = if c.windows[mi].fullscreen { 1u32 } else { 0u32 }
-                ipc.broadcast_event("fullscreen>>$fs_n")
+                ipc.broadcast_event(osmund_wm_core.plugin_host.evt_fullscreen(fs_n))
             }
         }
         return "ok"
@@ -2340,8 +3148,7 @@ pub fn Compositor.run_dispatcher(
                 if c.windows[mi].floating { c.windows[mi].pinned = !c.windows[mi].pinned }
                 c.bg_dirty = true
                 c.damage_dirty = true
-                let pn = if c.windows[mi].pinned { 1u32 } else { 0u32 }
-                ipc.broadcast_event("pin>>${c.focused_win},$pn")
+                ipc.broadcast_event(osmund_wm_core.plugin_host.evt_pin("0x${c.focused_win}", c.windows[mi].pinned))
             }
         }
         return "ok"
@@ -2524,7 +3331,7 @@ pub fn Compositor.run_dispatcher(
         c.apply_layout_to_clients(mut srv)
         c.bg_dirty = true
         c.damage_dirty = true
-        ipc.broadcast_event("configreloaded>>")
+        ipc.broadcast_event(osmund_wm_core.plugin_host.evt_config_reloaded())
         return "ok"
     }
     if disp == "aerosnap" {
@@ -2555,7 +3362,7 @@ pub fn Compositor.run_dispatcher(
                     c.next_group_id += 1u32
                     c.groups.push(osmund_wm_core.layout.WindowGroup.new(ngid, c.focused_win))
                     c.windows[mi].group_id = ngid
-                    ipc.broadcast_event("togglegroup>>1,${c.focused_win}")
+                    ipc.broadcast_event(osmund_wm_core.plugin_host.evt_toggle_group(true, "0x${c.focused_win}"))
                 } else {
                     if c.find_group_idx(gid) is .Some(gi) {
                         for k in 0..c.groups[gi].members.len() {
@@ -2564,7 +3371,7 @@ pub fn Compositor.run_dispatcher(
                         }
                         let _ = try { let _ = c.groups.remove(gi)?; true } catch { _ => false }
                     }
-                    ipc.broadcast_event("togglegroup>>0,${c.focused_win}")
+                    ipc.broadcast_event(osmund_wm_core.plugin_host.evt_toggle_group(false, "0x${c.focused_win}"))
                 }
                 c.bg_dirty = true
                 c.damage_dirty = true
@@ -2592,7 +3399,7 @@ pub fn Compositor.run_dispatcher(
                     let tgid = c.windows[ti].group_id
                     if tgid != 0u32 {
                         if c.find_group_idx(tgid) is .Some(gi) {
-                            if !c.groups[gi].locked {
+                            if !c.groups[gi].locked || c.ignore_group_lock {
                                 c.groups[gi].add_member(c.focused_win)
                                 if c.find_window_meta(c.focused_win) is .Some(fi) { c.windows[fi].group_id = tgid }
                                 c.bg_dirty = true
@@ -2761,6 +3568,419 @@ pub fn Compositor.run_dispatcher(
             return "ok"
         }
         return "err: unknown mod"
+    }
+    // =========================================================================
+    // Milestones 13, 14, 16 & 18 Complete Hyprland Dispatcher Parity
+    // =========================================================================
+    if disp == "gamma" {
+        let k = (std.num.parse_u64(arg.trim()) ?? 6500u64).to_u32()
+        let _ = c.apply_gamma_kelvin(k)
+        c.log_event("gamma set: ${c.color_state.gamma_temp_k}K")
+        return "ok"
+    }
+    if disp == "xwayland_start" {
+        if !c.xwayland.config.enabled { return "err: xwayland disabled" }
+        let _ = c.xwayland.on_x11_socket_readable()
+        if c.xwayland.state == .Starting {
+            let wl_b: [u8] = c.wl_socket_name
+            let pid = osmund_wm.os_unix.PosixScm.xwayland_spawn(wl_b, c.xwayland.display_num)
+            if pid > 0i32 {
+                c.xwayland.mark_running(c.xwayland.display_num, pid)
+                c.log_event("xwayland spawned on :${c.xwayland.display_num} pid=$pid")
+            }
+        }
+        return "ok"
+    }
+    if disp == "vt" {
+        let vt_num = (std.num.parse_i64(arg.trim()) ?? 0i64).to_i32()
+        if vt_num < 1i32 || vt_num > 12i32 { return "err: invalid vt" }
+        let _ = osmund_wm.os_unix.PosixScm.vt_switch(c.drm_handle, vt_num)
+        return "ok"
+    }
+    if disp == "switchxkblayout" {
+        let parts = arg.trim().split(" ")
+        let dev = if parts.len() >= 1u64 { parts[0u64].trim() } else { "all" }
+        let op = if parts.len() >= 2u64 { parts[1u64].trim() } else { "next" }
+        let act = c.xkb.switch_layout(op)
+        srv.send_xkb_layout_group(c.xkb.active_idx)
+        ipc.broadcast_event(osmund_wm_core.plugin_host.evt_active_layout(dev, act))
+        return "ok"
+    }
+    if disp == "movecursor" {
+        let parts = arg.trim().split(" ")
+        if parts.len() >= 2u64 {
+            let mx = std.num.clamp((std.num.parse_i64(parts[0u64].trim()) ?? 0i64).to_i32(), 0i32, c.width - 1i32)
+            let my = std.num.clamp((std.num.parse_i64(parts[1u64].trim()) ?? 0i64).to_i32(), 0i32, c.height - 1i32)
+            let now_ms = (std.perf.now_ns() / 1_000_000u64).to_u32()
+            c.handle_pointer_move(mut srv, mut ipc, mx, my, now_ms)
+        }
+        return "ok"
+    }
+    if disp == "movecursortocorner" {
+        let corner = (std.num.parse_i64(arg.trim()) ?? 0i64).to_i32()
+        let r = osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: c.width, h: c.height }
+        if c.focused_win != 0u32 {
+            if c.find_window_meta(c.focused_win) is .Some(mi) {
+                if c.windows[mi].floating {
+                    r = c.windows[mi].float_rect
+                } else {
+                    for ti in 0..c.tiled.len() {
+                        if c.tiled[ti].win_id == c.focused_win { r = c.tiled[ti].frame; break }
+                    }
+                }
+            }
+        }
+        let cx = if corner == 1i32 || corner == 2i32 { r.x + r.w - 1i32 } else { r.x }
+        let cy = if corner == 0i32 || corner == 1i32 { r.y + r.h - 1i32 } else { r.y }
+        let now_ms = (std.perf.now_ns() / 1_000_000u64).to_u32()
+        c.handle_pointer_move(mut srv, mut ipc, std.num.clamp(cx, 0i32, c.width - 1i32), std.num.clamp(cy, 0i32, c.height - 1i32), now_ms)
+        return "ok"
+    }
+    if disp == "focusurgentorlast" {
+        if c.urgent_win != 0u32 && c.find_window_meta(c.urgent_win) is .Some(_) {
+            let uw = c.urgent_win
+            c.urgent_win = 0u32
+            c.focus_window_id(mut srv, mut ipc, uw)
+            return "ok"
+        }
+        let prev = osmund_wm_core.layout.cycle_focus(c.tiled, c.focused_win, -1i32)
+        if prev != 0u32 { c.focus_window_id(mut srv, mut ipc, prev) }
+        return "ok"
+    }
+    if disp == "alterzorder" {
+        let parts = arg.split(",")
+        let pos = if parts.len() >= 1u64 { parts[0u64].trim() } else { "top" }
+        let wid = c.focused_win
+        if parts.len() >= 2u64 && parts[1u64].trim().starts_with("address:0x") {
+            let s = parts[1u64].trim()
+            wid = (std.num.parse_u64(s[10u64..s.len()]) ?? wid.to_u64()).to_u32()
+        }
+        if wid != 0u32 && c.windows.len() > 1u64 {
+            if c.find_window_meta(wid) is .Some(mi) {
+                let moved_opt: Option<WindowMeta> = try { .Some(c.windows.remove(mi)?) } catch { _ => .None }
+                if move moved_opt is .Some(wm) {
+                    if pos == "bottom" {
+                        let rebuilt: Vec<WindowMeta> = Vec.with_capacity(c.windows.len() + 1u64)
+                        rebuilt.push(move wm)
+                        let old = std.mem.replace(mut c.windows, move rebuilt)
+                        for oi in 0..old.len() { c.windows.push(old[oi].clone()) }
+                    } else {
+                        c.windows.push(move wm)
+                    }
+                    c.bg_dirty = true
+                    c.damage_dirty = true
+                }
+            }
+        }
+        return "ok"
+    }
+    if disp == "tagwindow" {
+        let parts = arg.trim().split(" ")
+        let raw_tag = if parts.len() >= 1u64 { parts[0u64].trim() } else { "" }
+        let wid = c.focused_win
+        if parts.len() >= 2u64 && parts[1u64].trim().starts_with("address:0x") {
+            let s = parts[1u64].trim()
+            wid = (std.num.parse_u64(s[10u64..s.len()]) ?? wid.to_u64()).to_u32()
+        }
+        if !raw_tag.is_empty() && wid != 0u32 {
+            if c.find_window_meta(wid) is .Some(mi) {
+                let is_add = raw_tag.starts_with("+")
+                let is_rem = raw_tag.starts_with("-")
+                let tag = if is_add || is_rem { raw_tag[1u64..raw_tag.len()].trim() } else { raw_tag }
+                if !tag.is_empty() {
+                    let existing_idx: Option<u64> = loop (ti: u64 = 0u64) {
+                        if ti >= c.windows[mi].tags.len() { break .None }
+                        if c.windows[mi].tags[ti] == tag { break .Some(ti) }
+                        continue(ti + 1u64)
+                    }
+                    if existing_idx is .Some(ti) {
+                        if !is_add {
+                            let _ = try { let _ = c.windows[mi].tags.remove(ti)?; true } catch { _ => false }
+                        }
+                    } else if !is_rem {
+                        c.windows[mi].tags.push(tag)
+                    }
+                }
+            }
+        }
+        return "ok"
+    }
+    if disp == "setprop" {
+        // Supports: `setprop <target> <prop> <val>` OR `setprop <prop> <val>`
+        let parts = arg.trim().split(" ")
+        let wid = c.focused_win
+        let prop = ""
+        let val = ""
+        if parts.len() >= 3u64 {
+            let tgt = parts[0u64].trim()
+            if tgt.starts_with("address:0x") {
+                wid = (std.num.parse_u64(tgt[10u64..tgt.len()]) ?? wid.to_u64()).to_u32()
+            } else if tgt.starts_with("class:") {
+                let pat = tgt[6u64..tgt.len()].trim()
+                for i in 0..c.windows.len() {
+                    if osmund_wm_core.regex.regex_match(pat, c.windows[i].app_id) { wid = c.windows[i].win_id; break }
+                }
+            }
+            prop = parts[1u64].trim()
+            val = parts[2u64].trim()
+        } else if parts.len() == 2u64 {
+            prop = parts[0u64].trim()
+            val = parts[1u64].trim()
+        }
+        if wid != 0u32 && !prop.is_empty() {
+            if c.find_window_meta(wid) is .Some(mi) {
+                let truthy = val == "1" || val == "true" || val == "yes" || val == "on"
+                if prop == "opacity" || prop == "alpha" {
+                    let f = std.num.parse_f64(val) ?? 1.0
+                    let q8 = std.num.clamp((f * 255.0 + 0.5).to_i64(), 1i64, 255i64).to_u32()
+                    c.windows[mi].opacity = q8.to_u8()
+                    c.windows[mi].rule_opacity_q8 = q8
+                } else if prop == "rounding" {
+                    c.windows[mi].rounding = (std.num.parse_i64(val) ?? 0i64).to_i32()
+                } else if prop == "forcergbx" || prop == "opaque" {
+                    c.windows[mi].force_rgbx = truthy
+                } else if prop == "noanim" {
+                    c.windows[mi].no_anim = truthy
+                } else if prop == "nofocus" {
+                    c.windows[mi].no_focus = truthy
+                } else if prop == "stayfocused" {
+                    c.windows[mi].stay_focused = truthy
+                } else if prop == "pin" {
+                    c.windows[mi].pinned = truthy
+                } else if prop == "fullscreen" {
+                    c.windows[mi].fullscreen = truthy
+                    c.windows[mi].fullscreen_mode = if truthy { 2u32 } else { 0u32 }
+                    c.apply_layout_to_clients(mut srv)
+                }
+                c.bg_dirty = true
+                c.damage_dirty = true
+            }
+        }
+        return "ok"
+    }
+    if disp == "setfloating" || disp == "settiled" {
+        let wid = c.focused_win
+        let a = arg.trim()
+        if a.starts_with("address:0x") {
+            wid = (std.num.parse_u64(a[10u64..a.len()]) ?? wid.to_u64()).to_u32()
+        }
+        if wid != 0u32 {
+            if c.find_window_meta(wid) is .Some(mi) {
+                let want_fl = disp == "setfloating"
+                if c.windows[mi].floating != want_fl {
+                    c.windows[mi].floating = want_fl
+                    let wws = std.num.clamp(c.windows[mi].workspace.to_u64(), 0u64, WS_COUNT - 1u64)
+                    if want_fl { c.remove_from_ws(wws, wid) } else { c.insert_into_ws(wws, wid) }
+                    c.apply_layout_to_clients(mut srv)
+                    ipc.broadcast_event(osmund_wm_core.plugin_host.evt_change_floating("0x$wid", want_fl))
+                }
+            }
+        }
+        return "ok"
+    }
+    if disp == "fullscreenstate" {
+        if c.focused_win != 0u32 {
+            let parts = arg.trim().split(" ")
+            let internal_st = if parts.len() >= 1u64 { (std.num.parse_i64(parts[0u64].trim()) ?? 0i64).to_i32() } else { 0i32 }
+            if c.find_window_meta(c.focused_win) is .Some(mi) {
+                let mode = if internal_st < 0i32 { c.windows[mi].fullscreen_mode } else { std.num.clamp(internal_st, 0i32, 3i32).to_u32() }
+                c.windows[mi].fullscreen_mode = mode
+                c.windows[mi].fullscreen = mode > 0u32
+                c.apply_layout_to_clients(mut srv)
+                ipc.broadcast_event(osmund_wm_core.plugin_host.evt_fullscreen(if c.windows[mi].fullscreen { 1u32 } else { 0u32 }))
+            }
+        }
+        return "ok"
+    }
+    if disp == "forcergbx" {
+        if c.focused_win != 0u32 {
+            if c.find_window_meta(c.focused_win) is .Some(mi) {
+                c.windows[mi].force_rgbx = !c.windows[mi].force_rgbx
+                c.bg_dirty = true
+                c.damage_dirty = true
+            }
+        }
+        return "ok"
+    }
+    if disp == "pass" {
+        let wid = c.focused_win
+        let a = arg.trim()
+        if a.starts_with("class:") {
+            let pat = a[6u64..a.len()].trim()
+            for i in 0..c.windows.len() {
+                if osmund_wm_core.regex.regex_match(pat, c.windows[i].app_id) { wid = c.windows[i].win_id; break }
+            }
+        }
+        if wid != 0u32 {
+            srv.send_keyboard_modifiers(wid, c.input.xkb_depressed(), 0u32, c.input.xkb_locked())
+        }
+        return "ok"
+    }
+    if disp == "global" {
+        let sc_name = arg.trim()
+        if !sc_name.is_empty() {
+            let exists = for i in 0..c.global_shortcuts.len() {
+                if c.global_shortcuts[i] == sc_name { break true }
+            } else { false }
+            if !exists { c.global_shortcuts.push(sc_name.clone()) }
+            ipc.broadcast_event("globalshortcut>>$sc_name")
+        }
+        return "ok"
+    }
+    if disp == "dpms" {
+        let parts = arg.trim().split(" ")
+        let op = if parts.len() >= 1u64 { parts[0u64].trim() } else { "toggle" }
+        let mon_filter = if parts.len() >= 2u64 { parts[1u64].trim() } else { "" }
+        let want_on = if op == "on" { true } else if op == "off" { false } else { !c.dpms_on }
+        c.dpms_on = want_on
+        for mi in 0..c.monitors.len() {
+            if mon_filter.is_empty() || c.monitors[mi].name == mon_filter {
+                c.monitors[mi].dpms = want_on
+            }
+        }
+        c.bg_dirty = true
+        c.damage_dirty = true
+        return "ok"
+    }
+    if disp == "renameworkspace" {
+        let rest = arg.trim()
+        let sp = rest.find(" ") ?? rest.len()
+        if sp < rest.len() {
+            let wsid = (std.num.parse_u64(rest[0u64..sp].trim()) ?? 0u64).to_u32()
+            let new_nm = rest[sp + 1u64..rest.len()].trim()
+            if wsid > 0u32 && !new_nm.is_empty() {
+                c.ws_names.insert(wsid, new_nm.clone())
+                ipc.broadcast_event(osmund_wm_core.plugin_host.evt_rename_workspace(wsid, new_nm))
+            }
+        }
+        return "ok"
+    }
+    if disp == "moveworkspacetomonitor" {
+        let parts = arg.trim().split(" ")
+        if parts.len() >= 2u64 {
+            let wsid = std.num.clamp((std.num.parse_u64(parts[0u64].trim()) ?? c.active_workspace.to_u64()).to_u32(), 1u32, 10u32)
+            let mon_spec = parts[1u64].trim()
+            for mi in 0..c.monitors.len() {
+                if c.monitors[mi].name == mon_spec || "${c.monitors[mi].id}" == mon_spec {
+                    c.monitors[mi].active_ws = wsid
+                    let mid = c.monitors[mi].id
+                    let mname = c.monitors[mi].name.clone()
+                    for w_i in 0..c.windows.len() {
+                        if c.windows[w_i].workspace == wsid { c.windows[w_i].monitor_id = mid }
+                    }
+                    ipc.broadcast_event(osmund_wm_core.plugin_host.evt_move_workspace_v2(wsid, c.ws_name(wsid), mname))
+                    break
+                }
+            }
+        }
+        return "ok"
+    }
+    if disp == "movecurrentworkspacetomonitor" {
+        let mon_spec = arg.trim()
+        let wsid = c.active_workspace
+        for mi in 0..c.monitors.len() {
+            if c.monitors[mi].name == mon_spec || "${c.monitors[mi].id}" == mon_spec {
+                c.monitors[mi].active_ws = wsid
+                let mid = c.monitors[mi].id
+                let mname = c.monitors[mi].name.clone()
+                for w_i in 0..c.windows.len() {
+                    if c.windows[w_i].workspace == wsid { c.windows[w_i].monitor_id = mid }
+                }
+                ipc.broadcast_event(osmund_wm_core.plugin_host.evt_move_workspace_v2(wsid, c.ws_name(wsid), mname))
+                break
+            }
+        }
+        return "ok"
+    }
+    if disp == "swapactiveworkspaces" {
+        let parts = arg.trim().split(" ")
+        if parts.len() >= 2u64 {
+            let m1_s = parts[0u64].trim()
+            let m2_s = parts[1u64].trim()
+            let idx1: Option<u64> = loop (i: u64 = 0u64) {
+                if i >= c.monitors.len() { break .None }
+                if c.monitors[i].name == m1_s || "${c.monitors[i].id}" == m1_s { break .Some(i) }
+                continue(i + 1u64)
+            }
+            let idx2: Option<u64> = loop (i: u64 = 0u64) {
+                if i >= c.monitors.len() { break .None }
+                if c.monitors[i].name == m2_s || "${c.monitors[i].id}" == m2_s { break .Some(i) }
+                continue(i + 1u64)
+            }
+            if idx1 is .Some(i1) {
+                if idx2 is .Some(i2) {
+                    let tmp = c.monitors[i1].active_ws
+                    c.monitors[i1].active_ws = c.monitors[i2].active_ws
+                    c.monitors[i2].active_ws = tmp
+                    c.bg_dirty = true
+                    c.damage_dirty = true
+                }
+            }
+        }
+        return "ok"
+    }
+    if disp == "focusworkspaceoncurrentmonitor" {
+        let wsid = std.num.clamp((std.num.parse_u64(arg.trim()) ?? c.active_workspace.to_u64()).to_u32(), 1u32, 10u32)
+        c.switch_workspace(mut srv, mut ipc, wsid)
+        return "ok"
+    }
+    if disp == "movewindoworgroup" {
+        if c.focused_win != 0u32 && parse_dir(arg) is .Some(dir) {
+            let neighbor = osmund_wm_core.layout.find_directional_neighbor(c.tiled, c.focused_win, dir)
+            let moved_into_grp = false
+            if neighbor != 0u32 {
+                if c.find_window_meta(neighbor) is .Some(ti) {
+                    let tgid = c.windows[ti].group_id
+                    if tgid != 0u32 {
+                        if c.find_group_idx(tgid) is .Some(gi) {
+                            if !c.groups[gi].locked || c.ignore_group_lock {
+                                c.groups[gi].add_member(c.focused_win)
+                                if c.find_window_meta(c.focused_win) is .Some(fi) { c.windows[fi].group_id = tgid }
+                                moved_into_grp = true
+                                c.bg_dirty = true
+                                c.damage_dirty = true
+                                ipc.broadcast_event("moveintogroup>>${c.focused_win}")
+                            }
+                        }
+                    }
+                }
+            }
+            if !moved_into_grp {
+                let _ = c.run_dispatcher(mut srv, mut ipc, "movewindow", arg)
+            }
+        }
+        return "ok"
+    }
+    if disp == "setignoregrouplock" {
+        let a = arg.trim()
+        c.ignore_group_lock = if a == "on" || a == "1" || a == "true" { true }
+            else if a == "off" || a == "0" || a == "false" { false }
+            else { !c.ignore_group_lock }
+        return "ok"
+    }
+    if disp == "denygrouplock" {
+        let a = arg.trim()
+        if c.focused_win != 0u32 {
+            if c.find_window_meta(c.focused_win) is .Some(mi) {
+                if c.find_group_idx(c.windows[mi].group_id) is .Some(gi) {
+                    c.groups[gi].locked = if a == "on" || a == "1" { true }
+                        else if a == "off" || a == "0" { false }
+                        else { !c.groups[gi].locked }
+                }
+            }
+        }
+        return "ok"
+    }
+    if disp == "overview" {
+        let a = arg.trim()
+        c.plugins.overview_active = if a == "on" || a == "1" || a == "true" { true }
+            else if a == "off" || a == "0" || a == "false" { false }
+            else { !c.plugins.overview_active }
+        let ov_n = if c.plugins.overview_active { 1u32 } else { 0u32 }
+        ipc.broadcast_event("overview>>$ov_n")
+        c.bg_dirty = true
+        c.damage_dirty = true
+        return "ok"
     }
     if disp == "exit" {
         c.running = false
@@ -3439,4 +4659,151 @@ test "Compositor handles layer exclusive zones, Master+Dwindle layouts, and name
     assert comp.top_grabbed_popup_idx() == .Some(0u64)
     let (nested_px, nested_py) = comp.resolve_popup_parent_origin(1u32, 21u32, 0u32)
     assert nested_px == solved.x && nested_py == solved.y
+}
+
+test "Milestones 13-18 wiring: plugins, switchxkblayout, renameworkspace, floating/tiled, cursor, outputs, dpms, xwayland, fail-closed lock & groupbar 5x7 glyphs" {
+    provide { std.os.Libc } {
+        provide { osmund_wm.os_unix.PosixScm } {
+            provide { std.sys.SystemEnv } {
+                provide { std.sys.MemFs } {
+                    let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+                    cfg.kb_layout = "us,gb,de"
+                    let comp = Compositor.new(
+                        CompositorInit {
+                            width: 640i32, height: 480i32, mon_name: "HEADLESS-1", mon_desc: "test"
+                            refresh_mhz: 60000i32, scale_120: 120u32, config_path: "", home_dir: ""
+                            wl_socket_name: "wayland-test", hypr_sig: "sig_m18", render_fb: true, draw_cursor_enabled: false
+                        },
+                        move cfg,
+                    )
+                    let srv = osmund_wm.wl_server.WlServer.dummy_for_test(640i32, 480i32)
+                    let ipc = osmund_wm.hypr_ipc.IpcServer.disabled()
+
+                    // Add two test windows on workspace 1
+                    comp.handle_wl_action(mut srv, mut ipc, .ToplevelNew { win_id: 1u32, title: "OSMUND", app_id: "foot", pid: 1001i32 })
+                    comp.handle_wl_action(mut srv, mut ipc, .ToplevelNew { win_id: 2u32, title: "CODE", app_id: "nvim", pid: 1002i32 })
+                    assert comp.windows.len() == 2u64 && comp.focused_win == 2u32
+
+                    // 1. Plugin host load/unload/list (`hy3`, `hyprbars`, `hyprexpo`) + overview toggle
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "plugin load hy3") == "ok"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "plugin load hyprbars") == "ok"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "plugin load hyprexpo") == "ok"
+                    let plist = comp.handle_ipc_command(mut srv, mut ipc, "j/plugins")
+                    assert plist.contains("\"name\":\"hy3\"") && plist.contains("\"name\":\"hyprbars\"") && plist.contains("\"name\":\"hyprexpo\"")
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/decorations").contains("\"name\":\"hyprbars\"")
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch overview on") == "ok"
+                    assert comp.plugins.overview_active
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "plugin unload hyprexpo") == "ok"
+                    assert !comp.plugins.overview_active
+                    assert !comp.handle_ipc_command(mut srv, mut ipc, "plugin list").contains("hyprexpo")
+
+                    // 2. XKB multi-layout switching (`us -> gb -> de`)
+                    assert comp.xkb.active_layout() == "us"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "switchxkblayout all next") == "ok"
+                    assert comp.xkb.active_layout() == "gb"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "switchxkblayout all next") == "ok"
+                    assert comp.xkb.active_layout() == "de"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/devices").contains("\"active_keymap\":\"de\"")
+
+                    // 3. renameworkspace + workspace naming in j/activeworkspace
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch renameworkspace 1 code") == "ok"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/activeworkspace").contains("\"name\":\"code\"")
+
+                    // 4. setfloating / settiled + tagwindow + setprop + fullscreenstate + forcergbx
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch setfloating") == "ok"
+                    assert comp.windows[1u64].floating
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch settiled") == "ok"
+                    assert !comp.windows[1u64].floating
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch tagwindow +work") == "ok"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/clients").contains("\"work\"")
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "setprop opacity 0.8") == "ok"
+                    assert comp.windows[1u64].rule_opacity_q8 > 190u32 && comp.windows[1u64].rule_opacity_q8 < 220u32
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch fullscreenstate 2 2") == "ok"
+                    assert comp.windows[1u64].fullscreen && comp.windows[1u64].fullscreen_mode == 2u32
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch fullscreenstate 0 0") == "ok"
+                    assert !comp.windows[1u64].fullscreen
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch forcergbx") == "ok"
+                    assert comp.windows[1u64].force_rgbx
+
+                    // 5. movecursor & cursorpos + movecursortocorner
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch movecursor 321 123") == "ok"
+                    let cpos = comp.handle_ipc_command(mut srv, mut ipc, "j/cursorpos")
+                    assert cpos == "{\"x\":321,\"y\":123}"
+
+                    // 6. systeminfo, instances, notify/dismissnotify, seterror, rollinglog, globalshortcuts
+                    let sinfo = comp.handle_ipc_command(mut srv, mut ipc, "systeminfo")
+                    assert sinfo.contains("osmund-wm 2.0.0") && sinfo.contains("53 Wayland protocols")
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/instances").contains("sig_m18")
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "notify 1 3000 rgb(c8102e) hello") == "ok"
+                    assert comp.notifications.len() == 1u64
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dismissnotify") == "ok"
+                    assert comp.notifications.len() == 0u64
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "seterror rgba(ff0000ff) warn") == "ok"
+                    assert comp.last_error.contains("warn")
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "seterror disable") == "ok"
+                    assert comp.last_error == ""
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "rollinglog").contains("osmund-wm 2.0.0 ready")
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch global app:mute") == "ok"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/globalshortcuts").contains("app:mute")
+
+                    // 7. output create/remove + moveworkspacetomonitor + swapactiveworkspaces + gamma + dpms
+                    assert comp.monitors.len() == 1u64
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "output create DP-2, 2560x1440@144, auto, 1.5") == "ok"
+                    assert comp.monitors.len() == 2u64 && comp.monitors[1u64].name == "DP-2" && comp.monitors[1u64].width == 2560i32
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch moveworkspacetomonitor 3 DP-2") == "ok"
+                    assert comp.monitors[1u64].active_ws == 3u32
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch swapactiveworkspaces HEADLESS-1 DP-2") == "ok"
+                    assert comp.monitors[0u64].active_ws == 3u32
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "output remove DP-2") == "ok"
+                    assert comp.monitors.len() == 1u64
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch gamma 3500") == "ok"
+                    assert comp.color_state.gamma_temp_k == 3500u32
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch dpms off") == "ok"
+                    assert !comp.dpms_on && !comp.monitors[0u64].dpms
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch dpms on") == "ok"
+                    assert comp.dpms_on && comp.monitors[0u64].dpms
+
+                    // 8. Lazy XWayland starts Dormant (0 RAM)
+                    let xwj = comp.handle_ipc_command(mut srv, mut ipc, "j/xwayland")
+                    assert xwj.contains("\"state\":\"dormant\"") && xwj.contains("\"lazy\":true")
+
+                    // 9. Gesture swipe switches workspace cleanly
+                    comp.handle_backend_event(mut srv, mut ipc, .PointerGestureSwipeBegin { fingers: 3u32 })
+                    comp.handle_backend_event(mut srv, mut ipc, .PointerGestureSwipeUpdate { dx: -150i32, dy: 0i32 })
+                    comp.handle_backend_event(mut srv, mut ipc, .PointerGestureSwipeEnd { cancelled: false })
+                    assert comp.active_workspace == 2u32
+                    comp.switch_workspace(mut srv, mut ipc, 1u32)
+
+                    // 10. Groupbar 5x7 glyph rendering lights `groupbar_text_color` pixels in `comp.fb`!
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch togglegroup") == "ok"
+                    assert comp.groups.len() == 1u64
+                    comp.ensure_fb()
+                    osmund_wm_core.render.simd_fill_u32(mut comp.fb, 0xFF00_0000u32)
+                    comp.draw_groupbar_with_titles(osmund_wm_core.layout.Rect { x: 20i32, y: 40i32, w: 300i32, h: 200i32 }, 0u64)
+                    let text_col = comp.config.groupbar_text_color
+                    let lit_glyph_px = 0u32
+                    for px_i in 0..comp.fb.len() {
+                        if comp.fb[px_i] == text_col { lit_glyph_px += 1u32 }
+                    }
+                    assert lit_glyph_px >= 20u32
+
+                    // 11. Fail-closed `session_lock`: lock -> client dies -> LockedClientDead -> solid black & synced takeover!
+                    comp.handle_wl_action(mut srv, mut ipc, .SessionLockAcquire { client_id: 9u32, lock_obj_id: 100u32 })
+                    assert comp.session_lock.is_locked() && comp.session_locked && comp.takeover.session_locked
+                    comp.handle_wl_action(mut srv, mut ipc, .ClientDisconnected { client_id: 9u32 })
+                    assert comp.session_lock.state == .LockedClientDead && comp.session_lock.is_locked() && comp.takeover.session_locked
+                    comp.bg_dirty = true
+                    comp.composite_and_present(mut srv)
+                    assert comp.fb[0u64] == 0xFF00_0000u32 && comp.fb[320u64 * 640u64 + 320u64] == 0xFF00_0000u32
+                    // Recovery lock client acquires and cleanly unlocks
+                    comp.handle_wl_action(mut srv, mut ipc, .SessionLockAcquire { client_id: 10u32, lock_obj_id: 101u32 })
+                    comp.handle_wl_action(mut srv, mut ipc, .SessionLockUnlock { client_id: 10u32 })
+                    assert !comp.session_lock.is_locked() && !comp.session_locked && !comp.takeover.session_locked
+
+                    ipc.destroy()
+                    srv.destroy()
+                }
+            }
+        }
+    }
 }

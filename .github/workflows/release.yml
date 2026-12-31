@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-linux:
@@ -30,10 +32,19 @@ jobs:
           mkdir -p dist
           tar -czf dist/osmund-wm-linux-x86_64.tar.gz -C build osmund-wm osmund-wm-optz osmund-wm-mcp
           cp osmund-wm.desktop dist/
+      - name: Attest Linux release provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/osmund-wm-linux-x86_64.tar.gz
+            build/osmund-wm
+            build/osmund-wm-optz
+            build/osmund-wm-mcp
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux
           path: dist/*
+          if-no-files-found: error
 
   build-windows:
     runs-on: windows-latest
@@ -62,10 +73,19 @@ jobs:
           blood build osmund_wm_win.main --release --opt z -o build/osmund-wm-win-optz.exe
           blood build osmund_wm_mcp.main --release --opt 3 -o build/osmund-wm-mcp.exe
           Compress-Archive -Force -Path build/osmund-wm-win.exe, build/osmund-wm-win-optz.exe, build/osmund-wm-mcp.exe -DestinationPath dist/osmund-wm-windows-x86_64.zip
+      - name: Attest Windows release provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/osmund-wm-windows-x86_64.zip
+            build/osmund-wm-win.exe
+            build/osmund-wm-win-optz.exe
+            build/osmund-wm-mcp.exe
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows
           path: dist/*
+          if-no-files-found: error
 
   publish:
     needs: [build-linux, build-windows]

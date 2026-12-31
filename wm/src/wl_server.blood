@@ -62,6 +62,20 @@ priv const GLOBAL_XDG_DIALOG: u32 = 36u32
 priv const GLOBAL_HYPR_FOCUS_GRAB: u32 = 37u32
 priv const GLOBAL_HYPR_SHORTCUTS: u32 = 38u32
 priv const GLOBAL_HYPR_EXPORT: u32 = 39u32
+priv const GLOBAL_LINUX_DMABUF: u32 = 40u32
+priv const GLOBAL_DRM_SYNCOBJ: u32 = 41u32
+priv const GLOBAL_TEARING_CTRL: u32 = 42u32
+priv const GLOBAL_COLOR_MGMT: u32 = 43u32
+priv const GLOBAL_COLOR_REPR: u32 = 44u32
+priv const GLOBAL_CONTENT_TYPE: u32 = 45u32
+priv const GLOBAL_PRESENTATION: u32 = 46u32
+priv const GLOBAL_FIFO: u32 = 47u32
+priv const GLOBAL_COMMIT_TIMING: u32 = 48u32
+priv const GLOBAL_SECURITY_CTX: u32 = 49u32
+priv const GLOBAL_IMAGE_COPY_CAPTURE: u32 = 50u32
+priv const GLOBAL_POINTER_GESTURES: u32 = 51u32
+priv const GLOBAL_TABLET_MGR: u32 = 52u32
+priv const GLOBAL_INPUT_METHOD: u32 = 53u32
 
 // Full evdev XKB v1 keymap (GB/US base with navigation, F-keys, punctuation, modifiers)
 priv const XKB_KEYMAP_GB: str = """
@@ -161,7 +175,19 @@ pub enum WlAction {
     LayerSurfaceCommit { win_id: u32 }
     LayerSurfaceDestroy { win_id: u32 }
     ScreencopyRequest { client_id: u32, frame_obj_id: u32, buf_id: u32, x: i32, y: i32, w: i32, h: i32 }
-    SessionLockChanged { locked: bool }
+    ImageCopyRequest { client_id: u32, frame_obj_id: u32, buf_id: u32 }
+    SessionLockAcquire { client_id: u32, lock_obj_id: u32 }
+    SessionLockSurface { client_id: u32, surface_id: u32 }
+    SessionLockUnlock { client_id: u32 }
+    ClientDisconnected { client_id: u32 }
+    IdleTimerAdd { client_id: u32, obj_id: u32, timeout_ms: u64, respect_inhibit: bool }
+    IdleTimerRemove { client_id: u32, obj_id: u32 }
+    IdleInhibitAdd { client_id: u32, surface_id: u32 }
+    IdleInhibitRemove { client_id: u32, surface_id: u32 }
+    PointerConstraintSet { locked: bool, client_id: u32, surface_id: u32 }
+    PointerConstraintClear { client_id: u32, surface_id: u32 }
+    ImeUpdate { client_id: u32, active: bool, surrounding: str, purpose: u32 }
+    GammaLutApplied
     VirtualKey { keycode: u32, pressed: bool }
     VirtualPointerMotion { dx: i32, dy: i32, abs: bool, x: i32, y: i32 }
     VirtualPointerButton { button: u32, pressed: bool }
@@ -246,6 +272,49 @@ priv enum ObjKind {
     VirtualPointer
     VirtualKeyboardMgr
     VirtualKeyboard
+    DmabufMgr { ver: u32 }
+    DmabufParams
+    DmabufBuffer
+    DmabufFeedback
+    SyncobjMgr
+    SyncobjTimeline
+    SyncobjSurface { surface_id: u32 }
+    TearingCtrlMgr
+    TearingCtrl { surface_id: u32 }
+    ColorMgmtMgr
+    ColorCreatorIcc
+    ColorCreatorParams
+    ColorImageDesc
+    ColorReprMgr
+    ContentTypeMgr
+    ContentTypeObj { surface_id: u32 }
+    PresentationMgr
+    PresentationFeedbackObj
+    FifoMgr
+    FifoObj { surface_id: u32 }
+    CommitTimingMgr
+    CommitTimerObj { surface_id: u32 }
+    SecurityCtxMgr
+    SecurityCtxObj
+    ImageCopyCaptureMgr
+    ImageCopySession
+    ImageCopyFrame { buf_id: u32 }
+    PointerGesturesMgr
+    PointerGestureObj
+    TabletMgr
+    InputMethodMgr
+    InputMethodObj
+    GammaControlMgr
+    GammaControlObj
+    IdleNotificationObj
+    IdleInhibitorObj { surface_id: u32 }
+    PointerConstraintsMgr
+    LockedPointerObj { surface_id: u32 }
+    ConfinedPointerObj { surface_id: u32 }
+    RelativePointerMgr
+    RelativePointerObj
+    TextInputMgr
+    TextInputObj
     GenericObj
 }
 
@@ -319,8 +388,39 @@ pub struct SurfaceState {
     pub last_sent_scale_120: u32
     pub attach_dx: i32
     pub attach_dy: i32
+    pub tearing_hint: bool
+    pub content_type: osmund_wm_core.dmabuf.ContentType
+    pub acquire_point: u64
+    pub release_point: u64
+    pub has_explicit_sync: bool
+    pub pending_pres_cbs: Vec<u32>
+    pub active_pres_cbs: Vec<u32>
     pub title: str
     pub app_id: str
+}
+
+pub struct DmabufParamsPending {
+    pub obj_id: u32
+    pub planes: Vec<osmund_wm_core.dmabuf.DmabufPlane>
+    pub fds: Vec<i32>
+}
+
+pub struct DmabufBufferRecord {
+    pub obj_id: u32
+    pub buf: osmund_wm_core.dmabuf.DmabufBuffer
+    pub plane0_fd: i32
+    pub extra_fds: Vec<i32>
+}
+
+@derive(Copy)
+pub struct DmabufScanoutInfo {
+    pub dmabuf_fd: i32
+    pub width: i32
+    pub height: i32
+    pub stride: u32
+    pub format: u32
+    pub tearing_hint: bool
+    pub content_type: osmund_wm_core.dmabuf.ContentType
 }
 
 @derive(Copy)
@@ -355,6 +455,14 @@ pub struct WlClient {
     pub data_devices: Vec<u32>
     pub ctrl_devices: Vec<u32>
     pub data_sources: Vec<DataSourceRecord>
+    pub dmabuf_params: Vec<DmabufParamsPending>
+    pub dmabuf_buffers: Vec<DmabufBufferRecord>
+    pub sync_timelines: Vec<osmund_wm_core.dmabuf.SyncTimeline>
+    pub relative_pointers: Vec<u32>
+    pub security_ctx: osmund_wm_core.protocols_live.SecurityContext
+    pub text_input_enabled: bool
+    pub text_input_surrounding: str
+    pub text_input_purpose: u32
     pub next_server_id: u32
 }
 
@@ -380,8 +488,37 @@ pub fn WlClient.new(id: u32, raw_fd: i32, pid: i32) -> WlClient {
         data_devices: Vec.new()
         ctrl_devices: Vec.new()
         data_sources: Vec.new()
+        dmabuf_params: Vec.new()
+        dmabuf_buffers: Vec.new()
+        sync_timelines: Vec.new()
+        relative_pointers: Vec.new()
+        security_ctx: osmund_wm_core.protocols_live.SecurityContext {
+            client_id: id, sandbox_engine: "", app_id: "", instance_id: ""
+        }
+        text_input_enabled: false
+        text_input_surrounding: ""
+        text_input_purpose: 0u32
         next_server_id: 0xFF00_0000u32
     }
+}
+
+priv fn close_client_extra_fds(mut c: WlClient) needs { std.os.Libc } {
+    for pi in 0..c.dmabuf_params.len() {
+        for fi in 0..c.dmabuf_params[pi].fds.len() {
+            osmund_wm.os_unix.close_raw_fd(c.dmabuf_params[pi].fds[fi])
+        }
+    }
+    c.dmabuf_params.clear()
+    for bi in 0..c.dmabuf_buffers.len() {
+        if c.dmabuf_buffers[bi].plane0_fd >= 0i32 {
+            osmund_wm.os_unix.close_raw_fd(c.dmabuf_buffers[bi].plane0_fd)
+            c.dmabuf_buffers[bi].plane0_fd = -1i32
+        }
+        for fi in 0..c.dmabuf_buffers[bi].extra_fds.len() {
+            osmund_wm.os_unix.close_raw_fd(c.dmabuf_buffers[bi].extra_fds[fi])
+        }
+    }
+    c.dmabuf_buffers.clear()
 }
 
 priv fn WlClient.alloc_server_id(mut c: WlClient) -> u32 {
@@ -443,6 +580,7 @@ priv enum PoolOp {
     DragFinish { offer_obj_id: u32 }
     DragReceive { offer_obj_id: u32, mime: str, target_fd: i32 }
     DragOfferDestroy { offer_obj_id: u32 }
+    SetGamma { raw_fd: i32 }
 }
 
 pub struct ClipboardState {
@@ -473,6 +611,10 @@ pub struct WlServer {
     pub pointer_client_id: u32
     pub pointer_surface_id: u32
     pub session_locked: bool
+    pub pres_seq: u64
+    pub gamma_r: [u16; 256]
+    pub gamma_g: [u16; 256]
+    pub gamma_b: [u16; 256]
     pub clipboard: ClipboardState
     pub drag: osmund_wm_core.surface_tree.DragSession
     pub clients: Vec<WlClient>
@@ -555,6 +697,10 @@ pub fn WlServer.create(
         pointer_client_id: 0u32
         pointer_surface_id: 0u32
         session_locked: false
+        pres_seq: 0u64
+        gamma_r: [0u16; 256]
+        gamma_g: [0u16; 256]
+        gamma_b: [0u16; 256]
         clipboard: ClipboardState { owner_client_id: 0u32, source_obj_id: 0u32, is_ctrl: false, mimes: Vec.new() }
         drag: osmund_wm_core.surface_tree.DragSession.inactive()
         clients: Vec.with_capacity(16u64)
@@ -566,11 +712,49 @@ pub fn WlServer.create(
     })
 }
 
+pub fn WlServer.dummy_for_test(width: i32, height: i32) -> WlServer {
+    WlServer {
+        listen_raw_fd: -1i32
+        socket_name: "wayland-test"
+        socket_path: ""
+        width: width
+        height: height
+        scale_120: 120u32
+        monitor_name: "HEADLESS-1"
+        monitor_desc: "test"
+        repeat_rate: 40i32
+        repeat_delay: 250i32
+        next_client_id: 1u32
+        next_win_id: 1u32
+        next_serial: 1u32
+        focused_win: 0u32
+        focused_client_id: 0u32
+        focused_surface_id: 0u32
+        pointer_win: 0u32
+        pointer_client_id: 0u32
+        pointer_surface_id: 0u32
+        session_locked: false
+        pres_seq: 0u64
+        gamma_r: [0u16; 256]
+        gamma_g: [0u16; 256]
+        gamma_b: [0u16; 256]
+        clipboard: ClipboardState { owner_client_id: 0u32, source_obj_id: 0u32, is_ctrl: false, mimes: Vec.new() }
+        drag: osmund_wm_core.surface_tree.DragSession.inactive()
+        clients: Vec.new()
+        shm_pools: Vec.new_linear()
+        actions: Vec.new()
+        win_to_client: Map.new()
+        rx_scratch: [0u8; 8192]
+        fd_scratch: [0i32; 16]
+    }
+}
+
 pub fn WlServer.destroy(move s: WlServer) needs { std.os.Libc } {
     let WlServer { listen_raw_fd, socket_path, clients, shm_pools, .. } = move s
     Vec.drain_with(move shm_pools) { move pool => pool.close() }
     for i in 0..clients.len() {
         let c = clients[i]
+        close_client_extra_fds(mut c)
         if c.raw_fd >= 0i32 { osmund_wm.os_unix.close_raw_fd(c.raw_fd) }
         for fd_i in 0..c.in_fds.len() {
             if c.in_fds.get(fd_i) is .Some(raw) {
@@ -770,6 +954,20 @@ priv fn dispatch_display(mut c: WlClient, mut sc: ServerCounters, opcode: u16, p
             send_global(mut c, reg_id, GLOBAL_HYPR_FOCUS_GRAB, "hyprland_focus_grab_manager_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_HYPR_SHORTCUTS, "hyprland_global_shortcuts_manager_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_HYPR_EXPORT, "hyprland_toplevel_export_manager_v1", 2u32)
+            send_global(mut c, reg_id, GLOBAL_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 4u32)
+            send_global(mut c, reg_id, GLOBAL_DRM_SYNCOBJ, "wp_linux_drm_syncobj_manager_v1", 1u32)
+            send_global(mut c, reg_id, GLOBAL_TEARING_CTRL, "wp_tearing_control_manager_v1", 1u32)
+            send_global(mut c, reg_id, GLOBAL_COLOR_MGMT, "wp_color_manager_v1", 1u32)
+            send_global(mut c, reg_id, GLOBAL_COLOR_REPR, "wp_color_representation_manager_v1", 1u32)
+            send_global(mut c, reg_id, GLOBAL_CONTENT_TYPE, "wp_content_type_manager_v1", 1u32)
+            send_global(mut c, reg_id, GLOBAL_PRESENTATION, "wp_presentation", 1u32)
+            send_global(mut c, reg_id, GLOBAL_FIFO, "wp_fifo_manager_v1", 1u32)
+            send_global(mut c, reg_id, GLOBAL_COMMIT_TIMING, "wp_commit_timing_manager_v1", 1u32)
+            send_global(mut c, reg_id, GLOBAL_SECURITY_CTX, "wp_security_context_manager_v1", 1u32)
+            send_global(mut c, reg_id, GLOBAL_IMAGE_COPY_CAPTURE, "ext_image_copy_capture_manager_v1", 1u32)
+            send_global(mut c, reg_id, GLOBAL_POINTER_GESTURES, "zwp_pointer_gestures_v1", 3u32)
+            send_global(mut c, reg_id, GLOBAL_TABLET_MGR, "zwp_tablet_manager_v2", 1u32)
+            send_global(mut c, reg_id, GLOBAL_INPUT_METHOD, "zwp_input_method_manager_v2", 1u32)
         }
     }
 }
@@ -884,6 +1082,88 @@ priv fn dispatch_registry(
     }
     else if name == GLOBAL_VIRTUAL_POINTER { c.objects.insert(new_id, .VirtualPointerMgr) }
     else if name == GLOBAL_VIRTUAL_KEYBOARD { c.objects.insert(new_id, .VirtualKeyboardMgr) }
+    else if name == GLOBAL_POINTER_CONSTRAINTS { c.objects.insert(new_id, .PointerConstraintsMgr) }
+    else if name == GLOBAL_RELATIVE_POINTER { c.objects.insert(new_id, .RelativePointerMgr) }
+    else if name == GLOBAL_TEXT_INPUT_V3 { c.objects.insert(new_id, .TextInputMgr) }
+    else if name == GLOBAL_GAMMA_CONTROL { c.objects.insert(new_id, .GammaControlMgr) }
+    else if name == GLOBAL_LINUX_DMABUF {
+        c.objects.insert(new_id, .DmabufMgr { ver: ver })
+        // Per zwp_linux_dmabuf_v1 spec: v1-v3 send format/modifier on bind; v4 uses feedback table
+        if ver < 4u32 {
+            let fmts: [u32; 5] = [
+                osmund_wm_core.dmabuf.DRM_FORMAT_XRGB8888,
+                osmund_wm_core.dmabuf.DRM_FORMAT_ARGB8888,
+                osmund_wm_core.dmabuf.DRM_FORMAT_XRGB2101010,
+                osmund_wm_core.dmabuf.DRM_FORMAT_ABGR16161616F,
+                osmund_wm_core.dmabuf.DRM_FORMAT_NV12,
+            ]
+            for fi in 0..fmts.len() {
+                let hf = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 0u16)
+                c.out_buf.push_u32_le(fmts[fi])
+                osmund_wm.wl_wire.finish_msg(mut c.out_buf, hf, 0u16)
+                if ver >= 3u32 {
+                    let hm = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 1u16)
+                    c.out_buf.push_u32_le(fmts[fi])
+                    c.out_buf.push_u32_le(0u32)
+                    c.out_buf.push_u32_le(0u32)
+                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hm, 1u16)
+                }
+            }
+        }
+    }
+    else if name == GLOBAL_DRM_SYNCOBJ { c.objects.insert(new_id, .SyncobjMgr) }
+    else if name == GLOBAL_TEARING_CTRL { c.objects.insert(new_id, .TearingCtrlMgr) }
+    else if name == GLOBAL_COLOR_MGMT {
+        c.objects.insert(new_id, .ColorMgmtMgr)
+        // supported_intent(0=perceptual), supported_feature(5=parametric), tf(1=gamma22,9=pq), primaries(1=srgb,3=bt2020), done
+        let hi = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 0u16)
+        c.out_buf.push_u32_le(0u32)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hi, 0u16)
+        let hft = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 1u16)
+        c.out_buf.push_u32_le(5u32)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hft, 1u16)
+        let htf1 = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 2u16)
+        c.out_buf.push_u32_le(1u32)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, htf1, 2u16)
+        let htf2 = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 2u16)
+        c.out_buf.push_u32_le(9u32)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, htf2, 2u16)
+        let hp1 = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 3u16)
+        c.out_buf.push_u32_le(1u32)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hp1, 3u16)
+        let hp2 = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 3u16)
+        c.out_buf.push_u32_le(3u32)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hp2, 3u16)
+        let hd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 4u16)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hd, 4u16)
+    }
+    else if name == GLOBAL_COLOR_REPR {
+        c.objects.insert(new_id, .ColorReprMgr)
+        let ha = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 0u16)
+        c.out_buf.push_u32_le(0u32)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, ha, 0u16)
+        let hc = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 1u16)
+        c.out_buf.push_u32_le(1u32)
+        c.out_buf.push_u32_le(1u32)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hc, 1u16)
+        let hd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 2u16)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hd, 2u16)
+    }
+    else if name == GLOBAL_CONTENT_TYPE { c.objects.insert(new_id, .ContentTypeMgr) }
+    else if name == GLOBAL_PRESENTATION {
+        c.objects.insert(new_id, .PresentationMgr)
+        // clock_id(CLOCK_MONOTONIC = 1)
+        let hc = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 0u16)
+        c.out_buf.push_u32_le(1u32)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hc, 0u16)
+    }
+    else if name == GLOBAL_FIFO { c.objects.insert(new_id, .FifoMgr) }
+    else if name == GLOBAL_COMMIT_TIMING { c.objects.insert(new_id, .CommitTimingMgr) }
+    else if name == GLOBAL_SECURITY_CTX { c.objects.insert(new_id, .SecurityCtxMgr) }
+    else if name == GLOBAL_IMAGE_COPY_CAPTURE { c.objects.insert(new_id, .ImageCopyCaptureMgr) }
+    else if name == GLOBAL_POINTER_GESTURES { c.objects.insert(new_id, .PointerGesturesMgr) }
+    else if name == GLOBAL_TABLET_MGR { c.objects.insert(new_id, .TabletMgr) }
+    else if name == GLOBAL_INPUT_METHOD { c.objects.insert(new_id, .InputMethodMgr) }
     else { c.objects.insert(new_id, .GenericObj) }
 }
 
@@ -946,6 +1226,13 @@ priv fn dispatch_compositor(mut c: WlClient, opcode: u16, payload: [u8]) {
                 last_sent_scale_120: 0u32
                 attach_dx: 0i32
                 attach_dy: 0i32
+                tearing_hint: false
+                content_type: .None
+                acquire_point: 0u64
+                release_point: 0u64
+                has_explicit_sync: false
+                pending_pres_cbs: Vec.new()
+                active_pres_cbs: Vec.new()
                 title: ""
                 app_id: ""
             })
@@ -1035,6 +1322,12 @@ priv fn apply_surface_commit_recursive(mut c: WlClient, si: u64, from_cache: boo
             c.surfaces[si].active_frame_cbs.push(cb)
         }
         c.surfaces[si].pending_frame_cbs.clear()
+        let prlen = c.surfaces[si].pending_pres_cbs.len()
+        for ci in 0..prlen {
+            let pcb = c.surfaces[si].pending_pres_cbs[ci]
+            c.surfaces[si].active_pres_cbs.push(pcb)
+        }
+        c.surfaces[si].pending_pres_cbs.clear()
         c.surfaces[si].current_transform = c.surfaces[si].pending_transform
     }
 
@@ -1993,7 +2286,7 @@ priv fn dispatch_xdg_and_ext(
                 c.objects.insert(bid, .SinglePixelBuffer { argb: argb })
             }
         }
-        .AlphaModMgr | .CursorShapeMgr | .IdleInhibitMgr | .WlrOutputPowerMgr => {
+        .AlphaModMgr | .CursorShapeMgr | .WlrOutputPowerMgr => {
             if opcode == 0u16 {
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
@@ -2033,29 +2326,37 @@ priv fn dispatch_xdg_and_ext(
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
             } else if opcode == 1u16 {
-                // lock(new_id id) -> send locked (opcode 0)
+                // lock(new_id id) -> send locked (opcode 0) & register client ownership
                 if r.u32(payload) is .Some(lid) {
                     c.objects.insert(lid, .SessionLock)
                     let hl = osmund_wm.wl_wire.begin_msg(mut c.out_buf, lid, 0u16)
                     osmund_wm.wl_wire.finish_msg(mut c.out_buf, hl, 0u16)
-                    actions.push(.SessionLockChanged { locked: true })
+                    actions.push(.SessionLockAcquire { client_id: c.id, lock_obj_id: lid })
                 }
             }
         }
         .SessionLock => {
-            if opcode == 0u16 || opcode == 2u16 {
+            if opcode == 0u16 {
+                // destroy() without unlock -> fail-closed (do NOT unlock!)
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
-                actions.push(.SessionLockChanged { locked: false })
+            } else if opcode == 2u16 {
+                // unlock_and_destroy()
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+                actions.push(.SessionLockUnlock { client_id: c.id })
             } else if opcode == 1u16 {
                 // get_lock_surface(new_id id, object surface, object output) -> configure
-                if r.u32(payload) is .Some(lsid) {
-                    c.objects.insert(lsid, .SessionLockSurface)
-                    let hc = osmund_wm.wl_wire.begin_msg(mut c.out_buf, lsid, 0u16)
-                    c.out_buf.push_u32_le(sc.bump_serial())
-                    c.out_buf.push_u32_le(sc.width.to_u32())
-                    c.out_buf.push_u32_le(sc.height.to_u32())
-                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hc, 0u16)
+                let .Some(lsid) = r.u32(payload) else { return }
+                let surf_id = r.u32(payload) ?? 0u32
+                c.objects.insert(lsid, .SessionLockSurface)
+                let hc = osmund_wm.wl_wire.begin_msg(mut c.out_buf, lsid, 0u16)
+                c.out_buf.push_u32_le(sc.bump_serial())
+                c.out_buf.push_u32_le(sc.width.to_u32())
+                c.out_buf.push_u32_le(sc.height.to_u32())
+                osmund_wm.wl_wire.finish_msg(mut c.out_buf, hc, 0u16)
+                if surf_id != 0u32 {
+                    actions.push(.SessionLockSurface { client_id: c.id, surface_id: surf_id })
                 }
             }
         }
@@ -2115,7 +2416,16 @@ priv fn dispatch_xdg_and_ext(
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
             } else if opcode == 1u16 || opcode == 2u16 {
-                if r.u32(payload) is .Some(nid) { c.objects.insert(nid, .GenericObj) }
+                // get_idle_notification(new_id id, uint timeout, object seat) / get_input_idle_notification
+                let .Some(nid) = r.u32(payload) else { return }
+                let timeout_ms = (r.u32(payload) ?? 60000u32).to_u64()
+                c.objects.insert(nid, .IdleNotificationObj)
+                actions.push(.IdleTimerAdd {
+                    client_id: c.id
+                    obj_id: nid
+                    timeout_ms: timeout_ms
+                    respect_inhibit: opcode == 1u16
+                })
             }
         }
         .XdgOutput | .SessionLockSurface | .GenericObj | .PrimarySelMgr | .WlrOutputMgr | .ForeignToplevelMgr | .ExtWorkspaceMgr => {
@@ -2125,6 +2435,690 @@ priv fn dispatch_xdg_and_ext(
             }
         }
         _ => {}
+    }
+}
+
+priv fn find_dmabuf_params_idx(c: WlClient, params_id: u32) -> Option<u64> {
+    for i in 0..c.dmabuf_params.len() {
+        if c.dmabuf_params[i].obj_id == params_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_dmabuf_buf_idx(c: WlClient, buf_id: u32) -> Option<u64> {
+    for i in 0..c.dmabuf_buffers.len() {
+        if c.dmabuf_buffers[i].obj_id == buf_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn send_dmabuf_feedback(mut c: WlClient, fb_id: u32) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    // 5 formats x 16 bytes {u32 format, u32 pad, u64 modifier=0} = 80-byte format table
+    let fmts: [u32; 5] = [
+        osmund_wm_core.dmabuf.DRM_FORMAT_XRGB8888,
+        osmund_wm_core.dmabuf.DRM_FORMAT_ARGB8888,
+        osmund_wm_core.dmabuf.DRM_FORMAT_XRGB2101010,
+        osmund_wm_core.dmabuf.DRM_FORMAT_ABGR16161616F,
+        osmund_wm_core.dmabuf.DRM_FORMAT_NV12,
+    ]
+    let tbl = std.bytes.Bytes.with_capacity(80u64)
+    for fi in 0..fmts.len() {
+        tbl.push_u32_le(fmts[fi])
+        tbl.push_u32_le(0u32)
+        tbl.push_u32_le(0u32)
+        tbl.push_u32_le(0u32)
+    }
+    if c.raw_fd >= 0i32 {
+        flush_client_out(mut c)
+        let mfd = osmund_wm.os_unix.PosixScm.create_memfd_with(tbl.view_of())
+        if mfd >= 0i32 {
+            let msg = std.bytes.Bytes.with_capacity(16u64)
+            let hft = osmund_wm.wl_wire.begin_msg(mut msg, fb_id, 1u16) // format_table(fd, size)
+            msg.push_u32_le(80u32)
+            osmund_wm.wl_wire.finish_msg(mut msg, hft, 1u16)
+            let fds: [i32; 1] = [mfd]
+            let _ = osmund_wm.os_unix.PosixScm.send_with_fds(c.raw_fd, msg.view_of(), fds)
+            osmund_wm.os_unix.close_raw_fd(mfd)
+        }
+    }
+    // tranche_formats (u16 indices 0..4 packed into 10 bytes + 2 pad), tranche_flags(0), tranche_done, done
+    let htf = osmund_wm.wl_wire.begin_msg(mut c.out_buf, fb_id, 5u16)
+    c.out_buf.push_u32_le(10u32)
+    c.out_buf.push_u32_le(0x0001_0000u32)
+    c.out_buf.push_u32_le(0x0003_0002u32)
+    c.out_buf.push_u32_le(0x0000_0004u32)
+    osmund_wm.wl_wire.finish_msg(mut c.out_buf, htf, 5u16)
+    let hfl = osmund_wm.wl_wire.begin_msg(mut c.out_buf, fb_id, 6u16)
+    c.out_buf.push_u32_le(0u32)
+    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hfl, 6u16)
+    let htd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, fb_id, 3u16)
+    osmund_wm.wl_wire.finish_msg(mut c.out_buf, htd, 3u16)
+    let hd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, fb_id, 0u16)
+    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hd, 0u16)
+}
+
+priv fn finalize_dmabuf_params(
+    mut c: WlClient,
+    params_id: u32,
+    immed: bool,
+    client_buf_id: u32,
+    w: i32,
+    h: i32,
+    fmt: u32,
+    flags: u32,
+) needs { std.os.Libc } {
+    let .Some(pi) = find_dmabuf_params_idx(c, params_id) else {
+        let hf = osmund_wm.wl_wire.begin_msg(mut c.out_buf, params_id, 1u16)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hf, 1u16)
+        return
+    }
+    let buf_id = if immed { client_buf_id } else { c.alloc_server_id() }
+    let db = osmund_wm_core.dmabuf.DmabufBuffer.new(buf_id, w, h, fmt, flags)
+    for k in 0..c.dmabuf_params[pi].planes.len() {
+        let pl = c.dmabuf_params[pi].planes[k]
+        let _ = db.add_plane(pl.plane_idx, pl.offset, pl.stride, pl.modifier)
+    }
+    let p0_fd = -1i32
+    let extra: Vec<i32> = Vec.new()
+    for fi in 0..c.dmabuf_params[pi].fds.len() {
+        let fd = c.dmabuf_params[pi].fds[fi]
+        if fi == 0u64 { p0_fd = fd } else { extra.push(fd) }
+    }
+    c.dmabuf_params[pi].fds.clear()
+    c.dmabuf_params[pi].planes.clear()
+
+    if db.is_valid() {
+        c.objects.insert(buf_id, .DmabufBuffer)
+        c.dmabuf_buffers.push(DmabufBufferRecord {
+            obj_id: buf_id
+            buf: move db
+            plane0_fd: p0_fd
+            extra_fds: move extra
+        })
+        if !immed {
+            let hc = osmund_wm.wl_wire.begin_msg(mut c.out_buf, params_id, 0u16) // created(new_id buffer)
+            c.out_buf.push_u32_le(buf_id)
+            osmund_wm.wl_wire.finish_msg(mut c.out_buf, hc, 0u16)
+        }
+    } else {
+        if p0_fd >= 0i32 { osmund_wm.os_unix.close_raw_fd(p0_fd) }
+        for ei in 0..extra.len() { osmund_wm.os_unix.close_raw_fd(extra[ei]) }
+        let hf = osmund_wm.wl_wire.begin_msg(mut c.out_buf, params_id, 1u16) // failed()
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hf, 1u16)
+    }
+}
+
+priv fn dispatch_m13_to_m16(
+    mut c: WlClient,
+    sc: ServerCounters,
+    mut actions: Vec<WlAction>,
+    kind: ObjKind,
+    obj_id: u32,
+    opcode: u16,
+    payload: [u8],
+) -> PoolOp needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    let r = osmund_wm.wl_wire.Reader.new()
+    match kind {
+        .DmabufMgr { .. } => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                // create_params(new_id params_id)
+                if r.u32(payload) is .Some(pid) {
+                    c.objects.insert(pid, .DmabufParams)
+                    c.dmabuf_params.push(DmabufParamsPending { obj_id: pid, planes: Vec.new(), fds: Vec.new() })
+                }
+            } else if opcode == 2u16 || opcode == 3u16 {
+                // get_default_feedback(new_id) / get_surface_feedback(new_id, surface)
+                if r.u32(payload) is .Some(fb_id) {
+                    c.objects.insert(fb_id, .DmabufFeedback)
+                    send_dmabuf_feedback(mut c, fb_id)
+                }
+            }
+            .None
+        }
+        .DmabufParams => {
+            if opcode == 0u16 {
+                if find_dmabuf_params_idx(c, obj_id) is .Some(pi) {
+                    for fi in 0..c.dmabuf_params[pi].fds.len() {
+                        osmund_wm.os_unix.close_raw_fd(c.dmabuf_params[pi].fds[fi])
+                    }
+                    let _ = try { let _ = c.dmabuf_params.remove(pi)?; true } catch { _ => false }
+                }
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                // add(fd, uint plane_idx, uint offset, uint stride, uint mod_hi, uint mod_lo)
+                let plane_idx = r.u32(payload) ?? 0u32
+                let offset = r.u32(payload) ?? 0u32
+                let stride = r.u32(payload) ?? 0u32
+                let mod_hi = r.u32(payload) ?? 0u32
+                let mod_lo = r.u32(payload) ?? 0u32
+                let modifier = (mod_hi.to_u64() << 32u64) | mod_lo.to_u64()
+                let fd_opt = c.in_fds.pop_front()
+                let raw_fd = fd_opt ?? -1i32
+                if find_dmabuf_params_idx(c, obj_id) is .Some(pi) {
+                    c.dmabuf_params[pi].planes.push(osmund_wm_core.dmabuf.DmabufPlane {
+                        plane_idx: plane_idx, offset: offset, stride: stride, modifier: modifier
+                    })
+                    if raw_fd >= 0i32 { c.dmabuf_params[pi].fds.push(raw_fd) }
+                } else if raw_fd >= 0i32 {
+                    osmund_wm.os_unix.close_raw_fd(raw_fd)
+                }
+            } else if opcode == 2u16 {
+                // create(int w, int h, uint format, uint flags)
+                let w = r.i32(payload) ?? 0i32
+                let h = r.i32(payload) ?? 0i32
+                let fmt = r.u32(payload) ?? 0u32
+                let flags = r.u32(payload) ?? 0u32
+                finalize_dmabuf_params(mut c, obj_id, false, 0u32, w, h, fmt, flags)
+            } else if opcode == 3u16 {
+                // create_immed(new_id buffer_id, int w, int h, uint format, uint flags)
+                let bid = r.u32(payload) ?? 0u32
+                let w = r.i32(payload) ?? 0i32
+                let h = r.i32(payload) ?? 0i32
+                let fmt = r.u32(payload) ?? 0u32
+                let flags = r.u32(payload) ?? 0u32
+                if bid != 0u32 {
+                    finalize_dmabuf_params(mut c, obj_id, true, bid, w, h, fmt, flags)
+                }
+            }
+            .None
+        }
+        .DmabufBuffer => {
+            if opcode == 0u16 {
+                if find_dmabuf_buf_idx(c, obj_id) is .Some(bi) {
+                    if c.dmabuf_buffers[bi].plane0_fd >= 0i32 {
+                        osmund_wm.os_unix.close_raw_fd(c.dmabuf_buffers[bi].plane0_fd)
+                    }
+                    for fi in 0..c.dmabuf_buffers[bi].extra_fds.len() {
+                        osmund_wm.os_unix.close_raw_fd(c.dmabuf_buffers[bi].extra_fds[fi])
+                    }
+                    let _ = try { let _ = c.dmabuf_buffers.remove(bi)?; true } catch { _ => false }
+                }
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .SyncobjMgr => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                // get_surface(new_id id, object surface)
+                let nid = r.u32(payload) ?? 0u32
+                let sid = r.u32(payload) ?? 0u32
+                if nid != 0u32 { c.objects.insert(nid, .SyncobjSurface { surface_id: sid }) }
+            } else if opcode == 2u16 {
+                // import_timeline(new_id id, fd fd)
+                let tid = r.u32(payload) ?? 0u32
+                if c.in_fds.pop_front() is .Some(rfd) {
+                    osmund_wm.os_unix.close_raw_fd(rfd)
+                }
+                if tid != 0u32 {
+                    c.objects.insert(tid, .SyncobjTimeline)
+                    c.sync_timelines.push(osmund_wm_core.dmabuf.SyncTimeline.new(tid))
+                }
+            }
+            .None
+        }
+        .SyncobjTimeline => {
+            if opcode == 0u16 {
+                for i in 0..c.sync_timelines.len() {
+                    if c.sync_timelines[i].id == obj_id {
+                        let _ = try { let _ = c.sync_timelines.remove(i)?; true } catch { _ => false }
+                        break
+                    }
+                }
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .SyncobjSurface { surface_id } => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 || opcode == 2u16 {
+                // set_acquire_point(timeline, point_hi, point_lo) / set_release_point
+                let tid = r.u32(payload) ?? 0u32
+                let hi = r.u32(payload) ?? 0u32
+                let lo = r.u32(payload) ?? 0u32
+                let pt = (hi.to_u64() << 32u64) | lo.to_u64()
+                for i in 0..c.sync_timelines.len() {
+                    if c.sync_timelines[i].id == tid {
+                        if opcode == 1u16 { c.sync_timelines[i].acquire_point = pt }
+                        else { c.sync_timelines[i].release_point = pt }
+                        break
+                    }
+                }
+                if find_surface_idx(c, surface_id) is .Some(si) {
+                    c.surfaces[si].has_explicit_sync = true
+                    if opcode == 1u16 { c.surfaces[si].acquire_point = pt }
+                    else { c.surfaces[si].release_point = pt }
+                }
+            }
+            .None
+        }
+        .TearingCtrlMgr => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                let nid = r.u32(payload) ?? 0u32
+                let sid = r.u32(payload) ?? 0u32
+                if nid != 0u32 { c.objects.insert(nid, .TearingCtrl { surface_id: sid }) }
+            }
+            .None
+        }
+        .TearingCtrl { surface_id } => {
+            if opcode == 0u16 {
+                let hint = r.u32(payload) ?? 0u32
+                if find_surface_idx(c, surface_id) is .Some(si) {
+                    c.surfaces[si].tearing_hint = hint == 1u32
+                }
+            } else if opcode == 1u16 {
+                if find_surface_idx(c, surface_id) is .Some(si) {
+                    c.surfaces[si].tearing_hint = false
+                }
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .ColorMgmtMgr => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 4u16 {
+                if r.u32(payload) is .Some(nid) { c.objects.insert(nid, .ColorCreatorIcc) }
+            } else if opcode == 5u16 {
+                if r.u32(payload) is .Some(nid) { c.objects.insert(nid, .ColorCreatorParams) }
+            } else if opcode == 6u16 || opcode == 7u16 {
+                if r.u32(payload) is .Some(nid) {
+                    c.objects.insert(nid, .ColorImageDesc)
+                    let hr = osmund_wm.wl_wire.begin_msg(mut c.out_buf, nid, 1u16) // ready(identity=1)
+                    c.out_buf.push_u32_le(1u32)
+                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hr, 1u16)
+                }
+            } else if opcode >= 1u16 && opcode <= 3u16 {
+                if r.u32(payload) is .Some(nid) { c.objects.insert(nid, .GenericObj) }
+            }
+            .None
+        }
+        .ColorCreatorIcc => {
+            if opcode == 0u16 {
+                if r.u32(payload) is .Some(did) {
+                    c.objects.insert(did, .ColorImageDesc)
+                    let hr = osmund_wm.wl_wire.begin_msg(mut c.out_buf, did, 1u16)
+                    c.out_buf.push_u32_le(1u32)
+                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hr, 1u16)
+                }
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                if c.in_fds.pop_front() is .Some(rfd) { osmund_wm.os_unix.close_raw_fd(rfd) }
+            }
+            .None
+        }
+        .ColorCreatorParams => {
+            if opcode == 0u16 {
+                if r.u32(payload) is .Some(did) {
+                    c.objects.insert(did, .ColorImageDesc)
+                    let hr = osmund_wm.wl_wire.begin_msg(mut c.out_buf, did, 1u16)
+                    c.out_buf.push_u32_le(1u32)
+                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hr, 1u16)
+                }
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .ColorImageDesc => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                if r.u32(payload) is .Some(info_id) {
+                    let hd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, info_id, 0u16) // done()
+                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hd, 0u16)
+                    send_delete_id(mut c, info_id)
+                }
+            }
+            .None
+        }
+        .ColorReprMgr => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                if r.u32(payload) is .Some(nid) { c.objects.insert(nid, .GenericObj) }
+            }
+            .None
+        }
+        .ContentTypeMgr => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                let nid = r.u32(payload) ?? 0u32
+                let sid = r.u32(payload) ?? 0u32
+                if nid != 0u32 { c.objects.insert(nid, .ContentTypeObj { surface_id: sid }) }
+            }
+            .None
+        }
+        .ContentTypeObj { surface_id } => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                let ct = r.u32(payload) ?? 0u32
+                if find_surface_idx(c, surface_id) is .Some(si) {
+                    c.surfaces[si].content_type = if ct == 1u32 { .Photo }
+                        else if ct == 2u32 { .Video }
+                        else if ct == 3u32 { .Game }
+                        else { .None }
+                }
+            }
+            .None
+        }
+        .PresentationMgr => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                // feedback(object surface, new_id callback)
+                let sid = r.u32(payload) ?? 0u32
+                let cb_id = r.u32(payload) ?? 0u32
+                if cb_id != 0u32 {
+                    c.objects.insert(cb_id, .PresentationFeedbackObj)
+                    if find_surface_idx(c, sid) is .Some(si) {
+                        c.surfaces[si].pending_pres_cbs.push(cb_id)
+                    }
+                }
+            }
+            .None
+        }
+        .FifoMgr => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                let nid = r.u32(payload) ?? 0u32
+                let sid = r.u32(payload) ?? 0u32
+                if nid != 0u32 { c.objects.insert(nid, .FifoObj { surface_id: sid }) }
+            }
+            .None
+        }
+        .FifoObj { .. } => {
+            if opcode == 2u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .CommitTimingMgr => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                let nid = r.u32(payload) ?? 0u32
+                let sid = r.u32(payload) ?? 0u32
+                if nid != 0u32 { c.objects.insert(nid, .CommitTimerObj { surface_id: sid }) }
+            }
+            .None
+        }
+        .CommitTimerObj { .. } => {
+            if opcode == 1u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .SecurityCtxMgr => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                let nid = r.u32(payload) ?? 0u32
+                if c.in_fds.pop_front() is .Some(fd1) { osmund_wm.os_unix.close_raw_fd(fd1) }
+                if c.in_fds.pop_front() is .Some(fd2) { osmund_wm.os_unix.close_raw_fd(fd2) }
+                if nid != 0u32 { c.objects.insert(nid, .SecurityCtxObj) }
+            }
+            .None
+        }
+        .SecurityCtxObj => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                if r.str_owned(payload) is .Some(eng) { c.security_ctx.sandbox_engine = eng }
+            } else if opcode == 2u16 {
+                if r.str_owned(payload) is .Some(aid) { c.security_ctx.app_id = aid }
+            } else if opcode == 3u16 {
+                if r.str_owned(payload) is .Some(iid) { c.security_ctx.instance_id = iid }
+            }
+            .None
+        }
+        .ImageCopyCaptureMgr => {
+            if opcode == 0u16 {
+                if r.u32(payload) is .Some(sid) {
+                    c.objects.insert(sid, .ImageCopySession)
+                    // buffer_size(w, h) = ev[0], shm_format(XRGB8888=1) = ev[1], done() = ev[4]
+                    let hbs = osmund_wm.wl_wire.begin_msg(mut c.out_buf, sid, 0u16)
+                    c.out_buf.push_u32_le(sc.width.to_u32())
+                    c.out_buf.push_u32_le(sc.height.to_u32())
+                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hbs, 0u16)
+                    let hsf = osmund_wm.wl_wire.begin_msg(mut c.out_buf, sid, 1u16)
+                    c.out_buf.push_u32_le(1u32)
+                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hsf, 1u16)
+                    let hd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, sid, 4u16)
+                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hd, 4u16)
+                }
+            } else if opcode == 1u16 {
+                if r.u32(payload) is .Some(sid) { c.objects.insert(sid, .GenericObj) }
+            } else if opcode == 2u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .ImageCopySession => {
+            if opcode == 0u16 {
+                if r.u32(payload) is .Some(fid) { c.objects.insert(fid, .ImageCopyFrame { buf_id: 0u32 }) }
+            } else if opcode == 1u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .ImageCopyFrame { buf_id } => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                if r.u32(payload) is .Some(bid) { c.objects.insert(obj_id, .ImageCopyFrame { buf_id: bid }) }
+            } else if opcode == 3u16 {
+                actions.push(.ImageCopyRequest { client_id: c.id, frame_obj_id: obj_id, buf_id: buf_id })
+            }
+            .None
+        }
+        .PointerGesturesMgr => {
+            if opcode == 2u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 0u16 || opcode == 1u16 || opcode == 3u16 {
+                if r.u32(payload) is .Some(gid) { c.objects.insert(gid, .PointerGestureObj) }
+            }
+            .None
+        }
+        .TabletMgr => {
+            if opcode == 0u16 {
+                if r.u32(payload) is .Some(tsid) { c.objects.insert(tsid, .GenericObj) }
+            } else if opcode == 1u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .InputMethodMgr => {
+            if opcode == 0u16 {
+                let _ = r.u32(payload) // seat
+                if r.u32(payload) is .Some(imid) { c.objects.insert(imid, .InputMethodObj) }
+            } else if opcode == 1u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .GammaControlMgr => {
+            if opcode == 0u16 {
+                if r.u32(payload) is .Some(gcid) {
+                    c.objects.insert(gcid, .GammaControlObj)
+                    let hgs = osmund_wm.wl_wire.begin_msg(mut c.out_buf, gcid, 0u16) // gamma_size(256)
+                    c.out_buf.push_u32_le(256u32)
+                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hgs, 0u16)
+                }
+            } else if opcode == 1u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .GammaControlObj => {
+            if opcode == 0u16 {
+                if c.in_fds.pop_front() is .Some(rfd) {
+                    return .SetGamma { raw_fd: rfd }
+                }
+            } else if opcode == 1u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .IdleNotificationObj => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+                actions.push(.IdleTimerRemove { client_id: c.id, obj_id: obj_id })
+            }
+            .None
+        }
+        .IdleInhibitMgr => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                let nid = r.u32(payload) ?? 0u32
+                let sid = r.u32(payload) ?? 0u32
+                if nid != 0u32 {
+                    c.objects.insert(nid, .IdleInhibitorObj { surface_id: sid })
+                    actions.push(.IdleInhibitAdd { client_id: c.id, surface_id: sid })
+                }
+            }
+            .None
+        }
+        .IdleInhibitorObj { surface_id } => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+                actions.push(.IdleInhibitRemove { client_id: c.id, surface_id: surface_id })
+            }
+            .None
+        }
+        .PointerConstraintsMgr => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 || opcode == 2u16 {
+                // lock_pointer(1) / confine_pointer(2): new_id, surface, pointer, region, lifetime
+                let nid = r.u32(payload) ?? 0u32
+                let sid = r.u32(payload) ?? 0u32
+                if nid != 0u32 {
+                    let is_lock = opcode == 1u16
+                    c.objects.insert(nid, if is_lock { .LockedPointerObj { surface_id: sid } } else { .ConfinedPointerObj { surface_id: sid } })
+                    let hl = osmund_wm.wl_wire.begin_msg(mut c.out_buf, nid, 0u16) // locked() / confined()
+                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hl, 0u16)
+                    actions.push(.PointerConstraintSet { locked: is_lock, client_id: c.id, surface_id: sid })
+                }
+            }
+            .None
+        }
+        .LockedPointerObj { surface_id } | .ConfinedPointerObj { surface_id } => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+                actions.push(.PointerConstraintClear { client_id: c.id, surface_id: surface_id })
+            }
+            .None
+        }
+        .RelativePointerMgr => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                if r.u32(payload) is .Some(rpid) {
+                    c.objects.insert(rpid, .RelativePointerObj)
+                    c.relative_pointers.push(rpid)
+                }
+            }
+            .None
+        }
+        .RelativePointerObj => {
+            if opcode == 0u16 {
+                for i in 0..c.relative_pointers.len() {
+                    if c.relative_pointers[i] == obj_id {
+                        let _ = try { let _ = c.relative_pointers.remove(i)?; true } catch { _ => false }
+                        break
+                    }
+                }
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .TextInputMgr => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                if r.u32(payload) is .Some(tiid) { c.objects.insert(tiid, .TextInputObj) }
+            }
+            .None
+        }
+        .TextInputObj => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                c.text_input_enabled = true
+            } else if opcode == 2u16 {
+                c.text_input_enabled = false
+            } else if opcode == 3u16 {
+                if r.str_owned(payload) is .Some(txt) { c.text_input_surrounding = txt }
+            } else if opcode == 5u16 {
+                let _ = r.u32(payload)
+                c.text_input_purpose = r.u32(payload) ?? 0u32
+            } else if opcode == 7u16 {
+                actions.push(.ImeUpdate {
+                    client_id: c.id
+                    active: c.text_input_enabled
+                    surrounding: c.text_input_surrounding.clone()
+                    purpose: c.text_input_purpose
+                })
+            }
+            .None
+        }
+        .DmabufFeedback | .PointerGestureObj | .InputMethodObj | .PresentationFeedbackObj => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        _ => .None
     }
 }
 
@@ -2253,6 +3247,25 @@ priv fn dispatch_one_on_client(
                 send_delete_id(mut c, obj_id)
             }
             .None
+        }
+        .DmabufMgr { .. } | .DmabufParams | .DmabufBuffer | .DmabufFeedback
+        | .SyncobjMgr | .SyncobjTimeline | .SyncobjSurface { .. }
+        | .TearingCtrlMgr | .TearingCtrl { .. }
+        | .ColorMgmtMgr | .ColorCreatorIcc | .ColorCreatorParams | .ColorImageDesc | .ColorReprMgr
+        | .ContentTypeMgr | .ContentTypeObj { .. }
+        | .PresentationMgr | .PresentationFeedbackObj
+        | .FifoMgr | .FifoObj { .. }
+        | .CommitTimingMgr | .CommitTimerObj { .. }
+        | .SecurityCtxMgr | .SecurityCtxObj
+        | .ImageCopyCaptureMgr | .ImageCopySession | .ImageCopyFrame { .. }
+        | .PointerGesturesMgr | .PointerGestureObj
+        | .TabletMgr | .InputMethodMgr | .InputMethodObj
+        | .GammaControlMgr | .GammaControlObj
+        | .IdleNotificationObj | .IdleInhibitMgr | .IdleInhibitorObj { .. }
+        | .PointerConstraintsMgr | .LockedPointerObj { .. } | .ConfinedPointerObj { .. }
+        | .RelativePointerMgr | .RelativePointerObj
+        | .TextInputMgr | .TextInputObj => {
+            dispatch_m13_to_m16(mut c, sc, mut actions, kind, obj_id, opcode, payload)
         }
         .Callback => .None
         _ => {
@@ -2866,6 +3879,7 @@ pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool nee
             .DragFinish { offer_obj_id } => { s.handle_drag_finish(cid, offer_obj_id) }
             .DragReceive { offer_obj_id, mime, target_fd } => { s.handle_drag_receive(offer_obj_id, mime, target_fd) }
             .DragOfferDestroy { offer_obj_id } => { s.handle_drag_offer_destroy(cid, offer_obj_id) }
+            .SetGamma { raw_fd: gamma_fd } => { s.handle_gamma_lut_fd(gamma_fd) }
         }
         continue()
     }
@@ -2921,6 +3935,8 @@ pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool nee
                 })
             }
         }
+        s.actions.push(.ClientDisconnected { client_id: cid })
+        close_client_extra_fds(mut s.clients[c_idx])
         s.drop_client_pools(cid)
         osmund_wm.os_unix.close_raw_fd(s.clients[c_idx].raw_fd)
         s.clients[c_idx].raw_fd = -1i32
@@ -3364,6 +4380,11 @@ pub fn WlServer.send_pointer_axis(mut s: WlServer, win_id: u32, time_ms: u32, ax
 }
 
 pub fn WlServer.fire_frame_callbacks(mut s: WlServer, time_ms: u32) needs { osmund_wm.os_unix.PosixScm } {
+    let now_ns = std.perf.now_ns()
+    let sec = now_ns / 1_000_000_000u64
+    let nsec = (now_ns % 1_000_000_000u64).to_u32()
+    s.pres_seq += 1u64
+    let seq = s.pres_seq
     for ci in 0..s.clients.len() {
         let sent_any = false
         for si in 0..s.clients[ci].surfaces.len() {
@@ -3377,9 +4398,174 @@ pub fn WlServer.fire_frame_callbacks(mut s: WlServer, time_ms: u32) needs { osmu
                 s.clients[ci].surfaces[si].active_frame_cbs.clear()
                 sent_any = true
             }
+            let pn = s.clients[ci].surfaces[si].active_pres_cbs.len()
+            if pn > 0u64 {
+                for pi in 0..pn {
+                    let pcb = s.clients[ci].surfaces[si].active_pres_cbs[pi]
+                    if s.clients[ci].outputs.len() > 0u64 {
+                        let hs = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, pcb, 0u16) // sync_output
+                        s.clients[ci].out_buf.push_u32_le(s.clients[ci].outputs[0u64])
+                        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hs, 0u16)
+                    }
+                    let hp = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, pcb, 1u16) // presented
+                    s.clients[ci].out_buf.push_u32_le((sec >> 32u64).to_u32())
+                    s.clients[ci].out_buf.push_u32_le((sec & 0xFFFF_FFFFu64).to_u32())
+                    s.clients[ci].out_buf.push_u32_le(nsec)
+                    s.clients[ci].out_buf.push_u32_le(16_666_666u32)
+                    s.clients[ci].out_buf.push_u32_le((seq >> 32u64).to_u32())
+                    s.clients[ci].out_buf.push_u32_le((seq & 0xFFFF_FFFFu64).to_u32())
+                    s.clients[ci].out_buf.push_u32_le(1u32) // VSYNC
+                    osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hp, 1u16)
+                    send_delete_id(mut s.clients[ci], pcb)
+                    let _ = s.clients[ci].objects.remove(pcb)
+                }
+                s.clients[ci].surfaces[si].active_pres_cbs.clear()
+                sent_any = true
+            }
         }
         if sent_any { flush_client_out(mut s.clients[ci]) }
     }
+}
+
+priv fn WlServer.handle_gamma_lut_fd(mut s: WlServer, raw_fd: i32) needs { std.os.Libc } {
+    if raw_fd < 0i32 { return }
+    let fd = std.os.from_raw(raw_fd)
+    let map_opt: Option<std.ReadMap> = try { .Some(fd.borrow().mmap_ro_fd(1536u64)?) } catch { _ => .None }
+    let applied = false
+    if move map_opt is .Some(rmap) {
+        let view = rmap.view_of()
+        if view.len() >= 1536u64 {
+            for i in 0..256u64 {
+                let ro = i * 2u64
+                let go = 512u64 + i * 2u64
+                let bo = 1024u64 + i * 2u64
+                s.gamma_r[i] = view[ro].to_u16() | (view[ro + 1u64].to_u16() << 8u16)
+                s.gamma_g[i] = view[go].to_u16() | (view[go + 1u64].to_u16() << 8u16)
+                s.gamma_b[i] = view[bo].to_u16() | (view[bo + 1u64].to_u16() << 8u16)
+            }
+            applied = true
+        }
+        try { rmap.close()? } catch { _ => {} }
+    }
+    try { std.os.close(move fd)? } catch { _ => {} }
+    if applied { s.actions.push(.GammaLutApplied) }
+}
+
+pub fn WlServer.send_idle_notification(mut s: WlServer, client_id: u32, obj_id: u32, idled: bool) needs { osmund_wm.os_unix.PosixScm } {
+    let .Some(ci) = s.find_client_idx_by_id(client_id) else { return }
+    let op = if idled { 0u16 } else { 1u16 }
+    let h = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, obj_id, op)
+    osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h, op)
+    flush_client_out(mut s.clients[ci])
+}
+
+pub fn WlServer.send_relative_pointer_motion(mut s: WlServer, client_id: u32, utime_us: u64, dx: i32, dy: i32) needs { osmund_wm.os_unix.PosixScm } {
+    if client_id == 0u32 { return }
+    let .Some(ci) = s.find_client_idx_by_id(client_id) else { return }
+    if s.clients[ci].relative_pointers.len() == 0u64 { return }
+    let fx = (dx << 8i32).to_u32()
+    let fy = (dy << 8i32).to_u32()
+    for ri in 0..s.clients[ci].relative_pointers.len() {
+        let rpid = s.clients[ci].relative_pointers[ri]
+        let h = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, rpid, 0u16)
+        s.clients[ci].out_buf.push_u32_le((utime_us >> 32u64).to_u32())
+        s.clients[ci].out_buf.push_u32_le((utime_us & 0xFFFF_FFFFu64).to_u32())
+        s.clients[ci].out_buf.push_u32_le(fx)
+        s.clients[ci].out_buf.push_u32_le(fy)
+        s.clients[ci].out_buf.push_u32_le(fx)
+        s.clients[ci].out_buf.push_u32_le(fy)
+        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h, 0u16)
+    }
+    flush_client_out(mut s.clients[ci])
+}
+
+pub fn WlServer.send_xkb_layout_group(mut s: WlServer, group_idx: u32) needs { osmund_wm.os_unix.PosixScm } {
+    if s.focused_client_id == 0u32 { return }
+    let .Some(ci) = s.find_client_idx_by_id(s.focused_client_id) else { return }
+    let ser = s.next_serial
+    s.next_serial += 1u32
+    for ki in 0..s.clients[ci].keyboards.len() {
+        let kid = s.clients[ci].keyboards[ki]
+        let h = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, kid, 4u16)
+        s.clients[ci].out_buf.push_u32_le(ser)
+        s.clients[ci].out_buf.push_u32_le(0u32)
+        s.clients[ci].out_buf.push_u32_le(0u32)
+        s.clients[ci].out_buf.push_u32_le(0u32)
+        s.clients[ci].out_buf.push_u32_le(group_idx)
+        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h, 4u16)
+    }
+    flush_client_out(mut s.clients[ci])
+}
+
+pub fn WlServer.complete_image_copy(
+    mut s: WlServer,
+    client_id: u32,
+    frame_obj_id: u32,
+    buf_id: u32,
+    pixels: [u32],
+    fb_w: u32,
+    fb_h: u32,
+    now_ns: u64,
+) needs { osmund_wm.os_unix.PosixScm } {
+    let .Some(ci) = s.find_client_idx_by_id(client_id) else { return }
+    let ok = false
+    if s.clients[ci].objects.lookup(buf_id) is .Some(.Buffer { pool_id, offset, width, height, stride, .. }) {
+        if s.find_pool_index(client_id, pool_id) is .Some(pi) {
+            let wrote = osmund_wm.os_unix.PosixScm.write_shm_fd(
+                s.shm_pools[pi].raw_fd, offset, pixels, fb_w, fb_h, 0u32, 0u32,
+                std.num.min(fb_w, width.to_u32()), std.num.min(fb_h, height.to_u32()), stride.to_u32(),
+            )
+            ok = wrote != 0u32
+        }
+    }
+    if ok {
+        let sec = now_ns / 1_000_000_000u64
+        let nsec = (now_ns % 1_000_000_000u64).to_u32()
+        let hp = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, frame_obj_id, 2u16) // presentation_time
+        s.clients[ci].out_buf.push_u32_le((sec >> 32u64).to_u32())
+        s.clients[ci].out_buf.push_u32_le((sec & 0xFFFF_FFFFu64).to_u32())
+        s.clients[ci].out_buf.push_u32_le(nsec)
+        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hp, 2u16)
+        let hr = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, frame_obj_id, 3u16) // ready
+        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hr, 3u16)
+    } else {
+        let hf = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, frame_obj_id, 4u16) // failed(unknown=0)
+        s.clients[ci].out_buf.push_u32_le(0u32)
+        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hf, 4u16)
+    }
+    flush_client_out(mut s.clients[ci])
+}
+
+/// Returns DMABUF direct-scanout info for `win_id` when its current buffer is a valid `DmabufBuffer`.
+pub fn WlServer.surface_dmabuf_info(s: WlServer, win_id: u32) -> Option<DmabufScanoutInfo> {
+    let .Some((cid, sid)) = s.find_win_surface(win_id) else { return .None }
+    let .Some((ci, si)) = s.find_surface_idx_on_client(cid, sid) else { return .None }
+    let buf_id = s.clients[ci].surfaces[si].current_buf_id
+    if buf_id == 0u32 { return .None }
+    if find_dmabuf_buf_idx(s.clients[ci], buf_id) is .Some(bi) {
+        let rec = s.clients[ci].dmabuf_buffers[bi]
+        if rec.buf.planes.len() > 0u64 {
+            return .Some(DmabufScanoutInfo {
+                dmabuf_fd: rec.plane0_fd
+                width: rec.buf.width
+                height: rec.buf.height
+                stride: rec.buf.planes[0u64].stride
+                format: rec.buf.format
+                tearing_hint: s.clients[ci].surfaces[si].tearing_hint
+                content_type: s.clients[ci].surfaces[si].content_type
+            })
+        }
+    }
+    .None
+}
+
+/// Returns `(has_dmabuf, tearing_hint, content_type)` for `win_id` (zero-alloc query for `evaluate_scanout`).
+pub fn WlServer.surface_scanout_hints(s: WlServer, win_id: u32) -> (bool, bool, osmund_wm_core.dmabuf.ContentType) {
+    let .Some((cid, sid)) = s.find_win_surface(win_id) else { return (false, false, .None) }
+    let .Some((ci, si)) = s.find_surface_idx_on_client(cid, sid) else { return (false, false, .None) }
+    let buf_id = s.clients[ci].surfaces[si].current_buf_id
+    let has_dma = buf_id != 0u32 && find_dmabuf_buf_idx(s.clients[ci], buf_id) is .Some(_)
+    (has_dma, s.clients[ci].surfaces[si].tearing_hint, s.clients[ci].surfaces[si].content_type)
 }
 
 /// Returns `BlitInfo` (buffer + `SurfaceTransform` + attach offset) for ANY surface `(client_id, surface_obj_id)`.
@@ -3646,6 +4832,98 @@ test "xdg_positioner, xdg_popup, and wl_data_device start_drag wire protocol sta
             assert op_act is .DragSetActions { offer_obj_id: 0xFF00_0001u32, dnd_actions: 3u32, preferred_action: 2u32 }
             let op_fin = dispatch_one_on_client(mut c2, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 0xFF00_0001u32, 3u16, b.view_of()[0u64..0u64])
             assert op_fin is .DragFinish { offer_obj_id: 0xFF00_0001u32 }
+        }
+    }
+}
+
+test "Milestones 13-16 protocols: 53 globals, zwp_linux_dmabuf_v1, syncobj, tearing, content_type, session_lock & idle" {
+    let c = WlClient.new(5u32, -1i32, 2025i32)
+    let sc = ServerCounters {
+        next_win_id: 1u32, next_serial: 1u32, width: 1920i32, height: 1080i32
+        scale_120: 120u32, repeat_rate: 40i32, repeat_delay: 250i32
+    }
+    let actions: Vec<WlAction> = Vec.new()
+    let empty_mimes: [str; 0] = []
+    let new_win = 0u32
+
+    provide { std.os.Libc } {
+        provide { osmund_wm.os_unix.PosixScm } {
+            // 1. wl_display.get_registry(2) advertises all 53 globals!
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le(2u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 1u32, 1u16, b.view_of())
+            let reg_out = c.out_buf.view_of()
+            let global_count = 0u32
+            let pos = 0u64
+            while pos + 8u64 <= reg_out.len() {
+                if osmund_wm.wl_wire.peek_header(reg_out, pos) is .Some(hdr) {
+                    if hdr.object_id == 2u32 && hdr.opcode == 0u16 { global_count += 1u32 }
+                    pos += hdr.size.to_u64()
+                } else { break }
+            }
+            assert global_count == 53u32
+
+            // 2. Bind compositor(10), dmabuf(40->11), syncobj(41->12), tearing(42->13), content_type(45->14), session_lock(21->15), idle_notifier(22->16)
+            c.objects.insert(10u32, .Compositor)
+            c.objects.insert(11u32, .DmabufMgr { ver: 4u32 })
+            c.objects.insert(12u32, .SyncobjMgr)
+            c.objects.insert(13u32, .TearingCtrlMgr)
+            c.objects.insert(14u32, .ContentTypeMgr)
+            c.objects.insert(15u32, .SessionLockMgr)
+            c.objects.insert(16u32, .IdleNotifier)
+
+            // Create surface 20
+            b.clear(); b.push_u32_le(20u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 10u32, 0u16, b.view_of())
+
+            // DMABUF: create_params(30) -> add(plane=0, off=0, stride=7680, mod=0) -> create_immed(buf=31, 1920x1080, XRGB2101010)
+            b.clear(); b.push_u32_le(30u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 11u32, 1u16, b.view_of())
+            b.clear(); b.push_u32_le(0u32); b.push_u32_le(0u32); b.push_u32_le(7680u32); b.push_u32_le(0u32); b.push_u32_le(0u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 30u32, 1u16, b.view_of())
+            b.clear(); b.push_u32_le(31u32); b.push_u32_le(1920u32); b.push_u32_le(1080u32); b.push_u32_le(osmund_wm_core.dmabuf.DRM_FORMAT_XRGB2101010); b.push_u32_le(0u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 30u32, 3u16, b.view_of())
+            assert c.dmabuf_buffers.len() == 1u64
+            assert c.dmabuf_buffers[0u64].obj_id == 31u32 && c.dmabuf_buffers[0u64].buf.width == 1920i32
+            assert osmund_wm_core.dmabuf.is_hdr_format(c.dmabuf_buffers[0u64].buf.format)
+
+            // Syncobj: import_timeline(40) + get_surface(41, surf=20) -> set_acquire_point(40, 0, 9) & set_release_point(40, 0, 10)
+            b.clear(); b.push_u32_le(40u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 12u32, 2u16, b.view_of())
+            b.clear(); b.push_u32_le(41u32); b.push_u32_le(20u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 12u32, 1u16, b.view_of())
+            b.clear(); b.push_u32_le(40u32); b.push_u32_le(0u32); b.push_u32_le(9u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 41u32, 1u16, b.view_of())
+            b.clear(); b.push_u32_le(40u32); b.push_u32_le(0u32); b.push_u32_le(10u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 41u32, 2u16, b.view_of())
+            assert c.sync_timelines.len() == 1u64 && c.sync_timelines[0u64].acquire_point == 9u64 && c.sync_timelines[0u64].release_point == 10u64
+            let .Some(s20) = find_surface_idx(c, 20u32) else { assert false; return }
+            assert c.surfaces[s20].has_explicit_sync && c.surfaces[s20].acquire_point == 9u64
+
+            // Tearing control + Content type (Game = 3)
+            b.clear(); b.push_u32_le(50u32); b.push_u32_le(20u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 13u32, 1u16, b.view_of())
+            b.clear(); b.push_u32_le(1u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 50u32, 0u16, b.view_of())
+            b.clear(); b.push_u32_le(51u32); b.push_u32_le(20u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 14u32, 1u16, b.view_of())
+            b.clear(); b.push_u32_le(3u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 51u32, 1u16, b.view_of())
+            assert c.surfaces[s20].tearing_hint && c.surfaces[s20].content_type == .Game
+
+            // Session lock + idle notifier actions
+            b.clear(); b.push_u32_le(60u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 15u32, 1u16, b.view_of())
+            b.clear(); b.push_u32_le(61u32); b.push_u32_le(20u32); b.push_u32_le(7u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 60u32, 1u16, b.view_of())
+            b.clear(); b.push_u32_le(62u32); b.push_u32_le(5000u32); b.push_u32_le(6u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "d", empty_mimes, mut actions, mut new_win, 16u32, 1u16, b.view_of())
+            assert actions.len() == 3u64
+            assert actions[0u64] is .SessionLockAcquire { client_id: 5u32, lock_obj_id: 60u32 }
+            assert actions[1u64] is .SessionLockSurface { client_id: 5u32, surface_id: 20u32 }
+            assert actions[2u64] is .IdleTimerAdd { client_id: 5u32, obj_id: 62u32, timeout_ms: 5000u64, respect_inhibit: true }
+
+            close_client_extra_fds(mut c)
         }
     }
 }

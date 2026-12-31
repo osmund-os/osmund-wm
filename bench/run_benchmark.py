@@ -560,8 +560,14 @@ def bench_real_hyprland_ecosystem() -> dict:
                     env=cenv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 )
                 nready = nested.stdout.readline().strip()
-                time.sleep(0.35)
-                parent_clients = json.loads(ipc_send(ipc_sock_eco, "j/clients")) if ipc_sock_eco else []
+                parent_clients = []
+                deadline = time.perf_counter() + 1.5
+                while time.perf_counter() < deadline:
+                    time.sleep(0.05)
+                    if ipc_sock_eco:
+                        parent_clients = json.loads(ipc_send(ipc_sock_eco, "j/clients"))
+                        if any(c.get("class") == "osmund-wm" for c in parent_clients):
+                            break
                 nested.terminate()
                 try:
                     nested.wait(timeout=2)
@@ -712,17 +718,82 @@ def bench_real_hyprland_ecosystem() -> dict:
                     "safe_area_ipc_us": round(sa_rtt_us, 1),
                 }
 
+            # 6c. Milestones 13-18 live E2E: plugins, XKB switch, outputs, renameworkspace, dpms, gamma, xwayland, cursorpos, v2 socket2 events
+            if ipc_sock_eco:
+                ver_m18 = json.loads(ipc_send(ipc_sock_eco, "j/version"))
+                xw_m18 = json.loads(ipc_send(ipc_sock_eco, "j/xwayland"))
+                r_pl1 = ipc_send(ipc_sock_eco, "plugin load hy3")
+                r_pl2 = ipc_send(ipc_sock_eco, "plugin load hyprbars")
+                r_pl3 = ipc_send(ipc_sock_eco, "plugin load hyprexpo")
+                plugins_loaded = json.loads(ipc_send(ipc_sock_eco, "j/plugins"))
+                decos_m18 = json.loads(ipc_send(ipc_sock_eco, "j/decorations"))
+                r_ov = ipc_send(ipc_sock_eco, "dispatch overview on")
+                r_plu = ipc_send(ipc_sock_eco, "plugin unload hyprexpo")
+                plugins_after = json.loads(ipc_send(ipc_sock_eco, "j/plugins"))
+                r_kb_cfg = ipc_send(ipc_sock_eco, "keyword input:kb_layout us,gb,de")
+                r_kb_sw1 = ipc_send(ipc_sock_eco, "switchxkblayout all next")
+                dev_m18 = json.loads(ipc_send(ipc_sock_eco, "j/devices"))
+                r_ren = ipc_send(ipc_sock_eco, "dispatch renameworkspace 1 code")
+                aws_ren = json.loads(ipc_send(ipc_sock_eco, "j/activeworkspace"))
+                r_mc = ipc_send(ipc_sock_eco, "dispatch movecursor 420 210")
+                cpos_m18 = json.loads(ipc_send(ipc_sock_eco, "j/cursorpos"))
+                r_oc = ipc_send(ipc_sock_eco, "output create DP-9, 2560x1440@144, auto, 1.5")
+                mons_added = json.loads(ipc_send(ipc_sock_eco, "j/monitors"))
+                r_or = ipc_send(ipc_sock_eco, "output remove DP-9")
+                mons_removed = json.loads(ipc_send(ipc_sock_eco, "j/monitors"))
+                r_gm = ipc_send(ipc_sock_eco, "dispatch gamma 3800")
+                r_dp1 = ipc_send(ipc_sock_eco, "dispatch dpms off")
+                r_dp2 = ipc_send(ipc_sock_eco, "dispatch dpms on")
+                sysinfo_m18 = ipc_send(ipc_sock_eco, "systeminfo")
+                inst_m18 = json.loads(ipc_send(ipc_sock_eco, "j/instances"))
+                r_nt = ipc_send(ipc_sock_eco, "notify 1 2000 rgb(c8102e) test")
+                r_dn = ipc_send(ipc_sock_eco, "dismissnotify")
+                r_se = ipc_send(ipc_sock_eco, "seterror disable")
+                rlog_m18 = ipc_send(ipc_sock_eco, "rollinglog")
+                out["milestones_13_to_18_live"] = {
+                    "ok": (
+                        ver_m18.get("protocols", 0) >= 53
+                        and xw_m18.get("state") == "dormant"
+                        and r_pl1 == "ok" and r_pl2 == "ok" and r_pl3 == "ok" and r_ov == "ok" and r_plu == "ok"
+                        and len(plugins_loaded) == 3 and len(plugins_after) == 2
+                        and any(d.get("name") == "hyprbars" for d in decos_m18)
+                        and r_kb_cfg == "ok" and r_kb_sw1 == "ok"
+                        and dev_m18.get("keyboards", [{}])[0].get("active_keymap") == "gb"
+                        and r_ren == "ok" and aws_ren.get("name") == "code"
+                        and r_mc == "ok" and cpos_m18 == {"x": 420, "y": 210}
+                        and r_oc == "ok" and len(mons_added) == 2 and mons_added[1].get("name") == "DP-9"
+                        and r_or == "ok" and len(mons_removed) == 1
+                        and r_gm == "ok" and r_dp1 == "ok" and r_dp2 == "ok"
+                        and "osmund-wm 2.0.0" in sysinfo_m18 and "3800K" in sysinfo_m18
+                        and len(inst_m18) == 1 and inst_m18[0].get("wl_socket") == sock
+                        and r_nt == "ok" and r_dn == "ok" and r_se == "ok"
+                        and "osmund-wm 2.0.0 ready" in rlog_m18
+                    ),
+                    "protocols": ver_m18.get("protocols"),
+                    "xwayland_state": xw_m18.get("state"),
+                    "plugins_loaded": len(plugins_loaded),
+                    "active_keymap": dev_m18.get("keyboards", [{}])[0].get("active_keymap"),
+                    "cursorpos": cpos_m18,
+                }
+
             # 6. Socket2 event stream check
             ev_lines = []
             try:
-                ev_lines = s2.recv(8192).decode("utf-8", "replace").strip().splitlines()
+                ev_lines = s2.recv(16384).decode("utf-8", "replace").strip().splitlines()
             except BlockingIOError:
                 pass
             s2.close()
             out["socket2_events"] = {
-                "ok": len(ev_lines) >= 2 and any("activespecial>>" in e for e in ev_lines),
+                "ok": (
+                    len(ev_lines) >= 2
+                    and any("activespecial>>" in e for e in ev_lines)
+                    and any("activelayout>>" in e for e in ev_lines)
+                    and any("renameworkspace>>" in e for e in ev_lines)
+                    and any("monitoraddedv2>>" in e for e in ev_lines)
+                    and any("monitorremoved>>" in e for e in ev_lines)
+                ),
                 "count": len(ev_lines),
-                "sample": ev_lines[:6],
+                "sample": ev_lines[:10],
             }
         finally:
             comp.send_signal(signal.SIGTERM)

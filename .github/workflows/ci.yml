@@ -9,6 +9,8 @@ permissions:
   contents: write
   pull-requests: write
   issues: write
+  id-token: write
+  attestations: write
 
 jobs:
   linux:
@@ -95,11 +97,31 @@ jobs:
           print("ALL LINUX CI E2E & PERF GATES PASSED:", list(eco.keys()))
           '
 
+      - name: Attest Linux build provenance
+        if: github.event_name == 'push'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            build/osmund-wm
+            build/osmund-wm-optz
+            build/osmund-wm-mcp
+
       - name: Upload Linux benchmark JSON
         uses: actions/upload-artifact@v4
         with:
           name: bench-linux
           path: build/benchmark-results.json
+          if-no-files-found: error
+
+      - name: Upload Linux release binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: osmund-wm-linux-x86_64
+          path: |
+            build/osmund-wm
+            build/osmund-wm-optz
+            build/osmund-wm-mcp
+          if-no-files-found: error
 
   windows:
     name: Windows (Win32 / DWM / MCP)
@@ -146,11 +168,31 @@ jobs:
           python bench/run_windows_benchmark.py
           python -c "import json; d = json.load(open('build/windows-benchmark-results.json')); assert d['idle_cpu']['idle_cpu_pct'] < 2.0, d['idle_cpu']; assert d['live_dry_run_and_mcp']['batch_all_ok']; assert d['live_dry_run_and_mcp']['monitors_count'] >= 1; m = d['live_dry_run_and_mcp']['mcp']; assert m['rc'] == 0 and m['default_off_ok'] and m['tool_count'] == 37 and m['resource_count'] == 11 and m['monitors_ok'] and m['batch_ok'] and m['ai_diagnostics_ok'], m; print('ALL WINDOWS CI E2E & PERF GATES PASSED')"
 
+      - name: Attest Windows build provenance
+        if: github.event_name == 'push'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            build/osmund-wm-win.exe
+            build/osmund-wm-win-optz.exe
+            build/osmund-wm-mcp.exe
+
       - name: Upload Windows benchmark JSON
         uses: actions/upload-artifact@v4
         with:
           name: bench-windows
           path: build/windows-benchmark-results.json
+          if-no-files-found: error
+
+      - name: Upload Windows release binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: osmund-wm-windows-x86_64
+          path: |
+            build/osmund-wm-win.exe
+            build/osmund-wm-win-optz.exe
+            build/osmund-wm-mcp.exe
+          if-no-files-found: error
 
   benchmark-comment:
     name: Benchmark Summary & PR/Commit Comment
