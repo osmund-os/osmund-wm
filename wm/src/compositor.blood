@@ -61,6 +61,10 @@ pub struct Monitor {
     pub scale_120: u32
     pub transform: i32
     pub active_ws: u32
+    /// Kept while another monitor is the focused one, whose copies are in `Compositor`.
+    prev_ws: u32
+    special_visible: bool
+    special_active: str
     pub special_ws_name: str
     pub reserved_l: i32
     pub reserved_t: i32
@@ -130,6 +134,8 @@ pub struct LayerMeta {
     pub kb_interactivity: u32
     pub no_anim: bool
     pub blur: bool
+    /// The monitor it is on. `rect` is relative to that monitor.
+    pub monitor_id: u32
     pub rect: osmund_wm_core.layout.Rect
 }
 
@@ -179,6 +185,8 @@ pub struct Compositor {
     pub ws_trees: Vec<osmund_wm_core.layout.DwindleTree>
     pub ws_masters: Vec<osmund_wm_core.layout.MasterLayout>
     pub ws_focused: [u32; 16]
+    /// The monitor each workspace belongs to, as its id + 1 (0 = none yet).
+    ws_monitor: [u32; 16]
     pub groups: Vec<osmund_wm_core.layout.WindowGroup>
     pub next_group_id: u32
     pub tiled: Vec<osmund_wm_core.layout.TiledRect>
@@ -299,6 +307,9 @@ pub fn Compositor.new(
         scale_120: init.scale_120
         transform: 0i32
         active_ws: 1u32
+        prev_ws: 1u32
+        special_visible: false
+        special_active: "scratchpad"
         special_ws_name: ""
         reserved_l: 0i32
         reserved_t: 0i32
@@ -334,6 +345,7 @@ pub fn Compositor.new(
         ws_trees: trees
         ws_masters: masters
         ws_focused: [0u32; 16]
+        ws_monitor: [0u32; 16]
         groups: Vec.with_capacity(8u64)
         next_group_id: 1u32
         tiled: Vec.with_capacity(64u64)
@@ -416,6 +428,9 @@ pub fn Compositor.add_virtual_outputs(mut c: Compositor, total_count: u32) {
             scale_120: 120u32
             transform: 0i32
             active_ws: std.num.min(num, 10u32)
+            prev_ws: 1u32
+            special_visible: false
+            special_active: "scratchpad"
             special_ws_name: ""
             reserved_l: 0i32
             reserved_t: 0i32
@@ -425,6 +440,7 @@ pub fn Compositor.add_virtual_outputs(mut c: Compositor, total_count: u32) {
             vrr: c.config.vrr > 0i32
             focused: false
         })
+        c.ws_monitor[std.num.min(num, 10u32).to_u64()] = idx + 1u32
         cur_x += c.width
         if num >= c.next_monitor_id { c.next_monitor_id = num }
     }
@@ -509,6 +525,7 @@ pub fn Compositor.set_screen(
     height: i32,
     refresh_mhz: i32,
 ) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    c.enter_monitor(0u64)
     let old = c.monitors[0u64].name.clone()
     let (lw, lh) = (c.logical_width(), c.logical_height())
     let scale = scale_for(c.config.monitors, name, c.default_scale_120)
@@ -1053,15 +1070,20 @@ priv fn Compositor.ensure_fb(mut c: Compositor) {
 /// Panels that reserve space go first, from the overlay level down, each one inside what the ones before it left. The
 /// others then fit into the rest, except those with zone -1, which take the whole screen.
 pub fn Compositor.recompute_layers(mut c: Compositor) {
-    let mon = c.monitors[c.focused_monitor]
-    let screen = osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: c.logical_width(), h: c.logical_height() }
+    for m in 0..c.monitors.len() { c.place_layers_on(m) }
+}
+
+priv fn Compositor.place_layers_on(mut c: Compositor, m: u64) {
+    let mon = c.monitors[m]
+    let (pw, ph) = if m == c.focused_monitor { (c.width, c.height) } else { (mon.width, mon.height) }
+    let screen = osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: unscale_px(pw, mon.scale_120), h: unscale_px(ph, mon.scale_120) }
     let safe = osmund_wm_core.safe_area.safe_rect_for(screen.w, screen.h, c.safe_areas.insets_for(mon.name))
     let free = safe
     for pass in 0..2u32 {
         for k in 0..4u32 {
             let level = 3u32 - k
             for i in 0..c.layers.len() {
-                if c.layers[i].layer != level { continue }
+                if c.layers[i].layer != level || c.layers[i].monitor_id != c.monitors[m].id { continue }
                 let edge = reserving_edge(c.layers[i])
                 if (edge != 0u32) != (pass == 0u32) { continue }
                 let rect = place_layer(c.layers[i], if c.layers[i].exclusive_zone < 0i32 { screen } else { free })
@@ -1084,10 +1106,10 @@ pub fn Compositor.recompute_layers(mut c: Compositor) {
             }
         }
     }
-    c.monitors[c.focused_monitor].reserved_l = free.x - safe.x
-    c.monitors[c.focused_monitor].reserved_t = free.y - safe.y
-    c.monitors[c.focused_monitor].reserved_r = safe.x + safe.w - free.x - free.w
-    c.monitors[c.focused_monitor].reserved_b = safe.y + safe.h - free.y - free.h
+    c.monitors[m].reserved_l = free.x - safe.x
+    c.monitors[m].reserved_t = free.y - safe.y
+    c.monitors[m].reserved_r = safe.x + safe.w - free.x - free.w
+    c.monitors[m].reserved_b = safe.y + safe.h - free.y - free.h
 }
 
 /// The edge a panel reserves space at (1 top, 2 bottom, 4 left, 8 right), or 0. Only panels on one edge, or spanning it,
@@ -1469,7 +1491,7 @@ priv fn Compositor.hit_test_layers(c: Compositor, srv: osmund_wm.wl_server.WlSer
     while i > 0u64 {
         i -= 1u64
         let l = c.layers[i]
-        if l.layer != band { continue }
+        if l.layer != band || l.monitor_id != c.monitors[c.focused_monitor].id { continue }
         if srv.find_win_surface(l.win_id) is .Some((cid, sid)) {
             if hit_test_surface_tree(srv, cid, sid, l.win_id, l.rect.x, l.rect.y, l.rect.w, l.rect.h, px, py, false, 0u32) is .Some(h) {
                 return .Some(h)
@@ -2388,6 +2410,7 @@ pub fn Compositor.handle_wl_action(
                 width: w, height: h, anchor: anchor, exclusive_zone: exclusive_zone
                 m_top: m_top, m_right: m_right, m_bottom: m_bottom, m_left: m_left
                 kb_interactivity: kb_interactivity, no_anim: lrule.no_anim, blur: lrule.blur
+                monitor_id: c.monitors[c.focused_monitor].id
                 rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: w.to_i32(), h: h.to_i32() }
             })
             c.recompute_layers()
@@ -3091,7 +3114,7 @@ priv fn Compositor.draw_layer_band(mut c: Compositor, srv: osmund_wm.wl_server.W
     let drew = false
     let blur_rad = (c.config.blur_size * std.num.max(c.config.blur_passes, 1i32)).to_f64()
     for i in 0..c.layers.len() {
-        if c.layers[i].layer == band {
+        if c.layers[i].layer == band && c.layers[i].monitor_id == c.monitors[c.focused_monitor].id {
             let lr = c.rect_to_phys(c.layers[i].rect)
             if c.layers[i].blur && c.config.blur_enabled && osmund_wm_core.backdrop_blur.supports_radius(blur_rad) {
                 had_blur = true
@@ -3193,7 +3216,7 @@ pub fn Compositor.composite_and_present(
         else { .Off }
     let has_overlays = c.popups.len() > 0u64 || srv.drag.active
     for li in 0..c.layers.len() {
-        if c.layers[li].layer >= 2u32 { has_overlays = true; break }
+        if c.layers[li].layer >= 2u32 && c.layers[li].monitor_id == c.monitors[c.focused_monitor].id { has_overlays = true; break }
     }
     let mon_nm_sc = c.monitors[c.focused_monitor].name
     let has_dead_zones = if c.safe_areas.find_idx(mon_nm_sc) is .Some(sai) {
@@ -3485,6 +3508,8 @@ priv fn Compositor.format_window_json(c: Compositor, srv: osmund_wm.wl_server.Wl
             }
         }
     }
+    // `rect`s are relative to the monitor
+    for i in 0..c.monitors.len() { if c.monitors[i].id == w.monitor_id { rx += c.monitors[i].x; ry += c.monitors[i].y } }
     let fl_s = if w.floating { "true" } else { "false" }
     let hid_s = if w.minimized { "true" } else { "false" }
     let ps_s = if w.pseudo { "true" } else { "false" }
@@ -3575,11 +3600,13 @@ priv fn Compositor.handle_single_ipc(
         let out = std.bytes.Bytes.new()
         out.push_str("[")
         let emitted = 0u32
-        let mname = c.monitors[c.focused_monitor].name
-        let mid = c.monitors[c.focused_monitor].id
         for ws in 0..WS_COUNT {
             let cnt = c.ws_window_count(ws)
-            if cnt > 0u32 || ws == c.ws_idx() {
+            let home: Option<u64> = if ws >= 1u64 && ws <= 10u64 { c.workspace_home(ws.to_u32()) } else { .None }
+            let shown = ws == c.ws_idx() || (ws >= 1u64 && ws <= 10u64 && c.shown_on(ws.to_u32()) is .Some(_))
+            if cnt > 0u32 || shown {
+                let mname = c.monitors[home ?? c.focused_monitor].name
+                let mid = c.monitors[home ?? c.focused_monitor].id
                 if emitted > 0u32 { out.push_str(",") }
                 let wname = c.ws_name(ws.to_u32())
                 let hfs = if c.ws_has_fullscreen(ws) { "true" } else { "false" }
@@ -3605,8 +3632,8 @@ priv fn Compositor.handle_single_ipc(
             let foc = if m.focused { "true" } else { "false" }
             let dpms = if m.dpms { "true" } else { "false" }
             let vrr = if m.vrr { "true" } else { "false" }
-            let cur_ws = c.ws_idx()
-            let wname = c.ws_name(cur_ws.to_u32())
+            let cur_ws = if i == c.focused_monitor { c.active_workspace } else { m.active_ws }
+            let wname = c.ws_name(cur_ws)
             let rl = std.num.max(m.reserved_l, c.config.layout_bar_left)
             let rt = std.num.max(m.reserved_t, c.config.layout_bar_top)
             let rr = std.num.max(m.reserved_r, c.config.layout_bar_right)
@@ -3645,15 +3672,13 @@ priv fn Compositor.handle_single_ipc(
             for lvl in 0..4u32 {
                 if lvl > 0u32 { out.push_str(",") }
                 out.push_str("\"$lvl\":[")
-                if mi == 0u64 {
-                    let emitted = 0u32
-                    for i in 0..c.layers.len() {
-                        let l = c.layers[i]
-                        if l.layer == lvl {
-                            if emitted > 0u32 { out.push_str(",") }
-                            out.push_str("{\"address\":\"0x${l.win_id}\",\"x\":${l.rect.x},\"y\":${l.rect.y},\"w\":${l.rect.w},\"h\":${l.rect.h},\"namespace\":\"${json_esc(l.namespace_name)}\",\"pid\":${l.pid}}")
-                            emitted += 1u32
-                        }
+                let emitted = 0u32
+                for i in 0..c.layers.len() {
+                    let l = c.layers[i]
+                    if l.layer == lvl && l.monitor_id == c.monitors[mi].id {
+                        if emitted > 0u32 { out.push_str(",") }
+                        out.push_str("{\"address\":\"0x${l.win_id}\",\"x\":${l.rect.x},\"y\":${l.rect.y},\"w\":${l.rect.w},\"h\":${l.rect.h},\"namespace\":\"${json_esc(l.namespace_name)}\",\"pid\":${l.pid}}")
+                        emitted += 1u32
                     }
                 }
                 out.push_str("]")
@@ -3896,7 +3921,10 @@ priv fn Compositor.handle_single_ipc(
             refresh_mhz: spec.refresh_mhz.to_i32()
             scale_120: spec.scale_120
             transform: spec.transform.to_i32()
-            active_ws: std.num.clamp(mid + 1u32, 1u32, 10u32)
+            active_ws: c.spare_workspace(c.focused_monitor, 0u32)
+            prev_ws: 1u32
+            special_visible: false
+            special_active: "scratchpad"
             special_ws_name: ""
             reserved_l: 0i32
             reserved_t: 0i32
@@ -3906,6 +3934,7 @@ priv fn Compositor.handle_single_ipc(
             vrr: spec.vrr > 0u32 || c.config.vrr > 0i32
             focused: false
         })
+        c.ws_monitor[c.monitors[c.monitors.len() - 1u64].active_ws.to_u64()] = mid + 1u32
         ipc.broadcast_event(osmund_wm_core.plugin_host.evt_monitor_added_v2(mid, mname, mdesc))
         c.log_event("output created: $mname (${spec.width}x${spec.height})")
         c.bg_dirty = true
@@ -3918,9 +3947,16 @@ priv fn Compositor.handle_single_ipc(
         if c.monitors.len() <= 1u64 { return "err: cannot remove last monitor" }
         for mi in 0..c.monitors.len() {
             if c.monitors[mi].name == target_nm {
+                // Its workspaces and panels move to one that stays
+                let gone = c.monitors[mi].id
+                if c.focused_monitor == mi { c.focus_monitor(mut srv, mut ipc, if mi == 0u64 { 1u64 } else { 0u64 }) }
+                let stay = c.monitors[c.focused_monitor].id
                 let _ = try { let _ = c.monitors.remove(mi)?; true } catch { _ => false }
-                if c.focused_monitor >= c.monitors.len() { c.focused_monitor = 0u64 }
-                c.monitors[c.focused_monitor].focused = true
+                if c.focused_monitor > mi { c.focused_monitor -= 1u64 }
+                for w in 0..16u64 { if c.ws_monitor[w] == gone + 1u32 { c.ws_monitor[w] = stay + 1u32 } }
+                for li in 0..c.layers.len() { if c.layers[li].monitor_id == gone { c.layers[li].monitor_id = stay } }
+                c.recompute_layers()
+                c.after_workspaces_moved(mut srv)
                 ipc.broadcast_event(osmund_wm_core.plugin_host.evt_monitor_removed(target_nm))
                 c.log_event("output removed: $target_nm")
                 c.bg_dirty = true
@@ -4178,7 +4214,7 @@ priv fn Compositor.handle_single_ipc(
                         c.monitors[mi].scale_120 = ms.scale_120
                         c.monitors[mi].transform = ms.transform.to_i32()
                         c.monitors[mi].vrr = ms.vrr > 0u32
-                        if mi == 0u64 { c.width = ms.width; c.height = ms.height }
+                        if mi == c.focused_monitor { c.width = ms.width; c.height = ms.height }
                     }
                 }
                 srv.set_output(c.width, c.height, c.output_scale_120())
@@ -4218,6 +4254,171 @@ priv fn parse_dir(arg: str) -> Option<osmund_wm_core.layout.Direction> {
     .None
 }
 
+/// Makes monitor `idx` the current one. `width`, `active_workspace` and the rest of the working state always describe the
+/// current monitor; each other monitor keeps its own in `monitors`.
+priv fn Compositor.enter_monitor(mut c: Compositor, idx: u64) {
+    let old = c.focused_monitor
+    if idx >= c.monitors.len() { return }
+    if old < c.monitors.len() {
+        c.monitors[old].active_ws = c.active_workspace
+        c.monitors[old].prev_ws = c.prev_workspace
+        c.monitors[old].special_visible = c.special_visible
+        c.monitors[old].special_active = c.active_special_name.clone()
+        c.monitors[old].focused = false
+    }
+    c.focused_monitor = idx
+    c.monitors[idx].focused = true
+    c.active_workspace = c.monitors[idx].active_ws
+    c.prev_workspace = c.monitors[idx].prev_ws
+    c.special_visible = c.monitors[idx].special_visible
+    c.active_special_name = c.monitors[idx].special_active.clone()
+    c.width = c.monitors[idx].width
+    c.height = c.monitors[idx].height
+    c.focused_win = c.ws_focused[c.ws_idx()]
+    c.ws_monitor[c.active_workspace.to_u64()] = c.monitors[idx].id + 1u32
+    c.layout_dirty = true
+    c.bg_dirty = true
+    c.damage_dirty = true
+}
+
+/// Gives the focus to monitor `idx`, with the workspace it shows.
+pub fn Compositor.focus_monitor(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, mut ipc: osmund_wm.hypr_ipc.IpcServer, idx: u64) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    if idx >= c.monitors.len() || idx == c.focused_monitor { return }
+    c.enter_monitor(idx)
+    c.apply_layout_to_clients(mut srv)
+    ipc.broadcast_event("focusedmon>>${c.monitors[idx].name},${c.ws_name(c.active_workspace)}")
+    ipc.broadcast_event("focusedmonv2>>${c.monitors[idx].name},${c.active_workspace}")
+}
+
+/// A monitor by name, id, `desc:` text, direction (l, r, u, d) from the current one, or +1 and -1.
+priv fn Compositor.find_monitor(c: Compositor, spec: str) -> Option<u64> {
+    let t = spec.trim()
+    let n = c.monitors.len()
+    if t == "current" { return .Some(c.focused_monitor) }
+    if t == "+1" { return .Some((c.focused_monitor + 1u64) % n) }
+    if t == "-1" { return .Some((c.focused_monitor + n - 1u64) % n) }
+    for i in 0..n {
+        if c.monitors[i].name == t || "${c.monitors[i].id}" == t { return .Some(i) }
+        if t.starts_with("desc:") && c.monitors[i].desc.starts_with(t[5u64..t.len()].trim()) { return .Some(i) }
+    }
+    let .Some(dir) = parse_dir(t) else { return .None }
+    // The nearest one whose middle lies that way
+    let (cx, cy) = monitor_middle(c.monitors[c.focused_monitor])
+    let best: Option<u64> = .None
+    let best_d = std.i64.MAX
+    for i in 0..n {
+        if i == c.focused_monitor { continue }
+        let (x, y) = monitor_middle(c.monitors[i])
+        let (dx, dy) = ((x - cx).to_i64(), (y - cy).to_i64())
+        let ahead = match dir { .Left => -dx, .Right => dx, .Up => -dy, .Down => dy }
+        if ahead <= 0i64 { continue }
+        let side = match dir { .Left | .Right => dy, .Up | .Down => dx }
+        let d = ahead + (if side < 0i64 { -side } else { side }) * 2i64
+        if d < best_d { best_d = d; best = .Some(i) }
+    }
+    best
+}
+
+priv fn monitor_middle(m: Monitor) -> (i32, i32) {
+    (m.x + unscale_px(m.width, m.scale_120) / 2i32, m.y + unscale_px(m.height, m.scale_120) / 2i32)
+}
+
+priv fn Compositor.ws_occupied(c: Compositor, ws: u32) -> bool {
+    for i in 0..c.windows.len() { if c.windows[i].workspace == ws { return true } }
+    false
+}
+
+/// The monitor workspace `ws` is on: where it is shown, else where its windows were last, else where a workspace rule
+/// wants it. `.None` for an empty one nobody has claimed: it opens on the current monitor.
+priv fn Compositor.workspace_home(c: Compositor, ws: u32) -> Option<u64> {
+    if ws == c.active_workspace { return .Some(c.focused_monitor) }
+    for i in 0..c.monitors.len() {
+        if i != c.focused_monitor && c.monitors[i].active_ws == ws { return .Some(i) }
+    }
+    if c.ws_occupied(ws) {
+        for i in 0..c.monitors.len() { if c.monitors[i].id + 1u32 == c.ws_monitor[ws.to_u64()] { return .Some(i) } }
+    }
+    for i in 0..c.config.workspace_rules.len() {
+        if c.config.workspace_rules[i].selector == "$ws" && !c.config.workspace_rules[i].monitor.is_empty() {
+            return c.find_monitor(c.config.workspace_rules[i].monitor)
+        }
+    }
+    .None
+}
+
+priv fn Compositor.shown_on(c: Compositor, ws: u32) -> Option<u64> {
+    if ws == c.active_workspace { return .Some(c.focused_monitor) }
+    for i in 0..c.monitors.len() { if i != c.focused_monitor && c.monitors[i].active_ws == ws { return .Some(i) } }
+    .None
+}
+
+/// Shows `ws` on monitor `idx`. The caller has made sure no other monitor shows it.
+priv fn Compositor.show_workspace(mut c: Compositor, idx: u64, ws: u32) {
+    if idx == c.focused_monitor {
+        if c.active_workspace != ws { c.prev_workspace = c.active_workspace }
+        c.active_workspace = ws
+        c.special_visible = false
+    } else {
+        if c.monitors[idx].active_ws != ws { c.monitors[idx].prev_ws = c.monitors[idx].active_ws }
+        c.monitors[idx].special_visible = false
+    }
+    c.monitors[idx].active_ws = ws
+    c.monitors[idx].special_ws_name = ""
+    c.ws_monitor[ws.to_u64()] = c.monitors[idx].id + 1u32
+}
+
+/// What monitor `idx` shows when its workspace is taken away: another of its own with windows, else the first unused one.
+priv fn Compositor.spare_workspace(c: Compositor, idx: u64, taken: u32) -> u32 {
+    for ws in 1..11u32 {
+        if ws != taken && c.shown_on(ws) is .None && c.ws_occupied(ws) && c.ws_monitor[ws.to_u64()] == c.monitors[idx].id + 1u32 { return ws }
+    }
+    for ws in 1..11u32 { if ws != taken && c.shown_on(ws) is .None && !c.ws_occupied(ws) { return ws } }
+    for ws in 1..11u32 { if ws != taken && c.shown_on(ws) is .None { return ws } }
+    taken
+}
+
+/// Moves a workspace, with its windows, to monitor `dst`. If it was on show it stays so, and the focus goes with it.
+pub fn Compositor.move_workspace(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, mut ipc: osmund_wm.hypr_ipc.IpcServer, ws: u32, dst: u64) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    let from = c.shown_on(ws)
+    if from is .Some(f) && f == dst { return }
+    if from is .Some(f) {
+        let follow = f == c.focused_monitor
+        c.show_workspace(f, c.spare_workspace(f, ws))
+        c.show_workspace(dst, ws)
+        if follow { c.focus_monitor(mut srv, mut ipc, dst) }
+    } else {
+        c.ws_monitor[ws.to_u64()] = c.monitors[dst].id + 1u32
+    }
+    c.after_workspaces_moved(mut srv)
+    let name = c.monitors[dst].name.clone()
+    ipc.broadcast_event("moveworkspace>>${c.ws_name(ws)},$name")
+    ipc.broadcast_event(osmund_wm_core.plugin_host.evt_move_workspace_v2(ws, c.ws_name(ws), name))
+}
+
+/// Two monitors trade the workspaces they show.
+pub fn Compositor.swap_workspaces(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, a: u64, b: u64) needs { osmund_wm.os_unix.PosixScm } {
+    if a == b { return }
+    let wa = if a == c.focused_monitor { c.active_workspace } else { c.monitors[a].active_ws }
+    let wb = if b == c.focused_monitor { c.active_workspace } else { c.monitors[b].active_ws }
+    c.show_workspace(a, wb)
+    c.show_workspace(b, wa)
+    c.after_workspaces_moved(mut srv)
+}
+
+/// Windows learn which monitor they are on now, and its scale; the current monitor is laid out again.
+priv fn Compositor.after_workspaces_moved(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer) needs { osmund_wm.os_unix.PosixScm } {
+    for i in 0..c.windows.len() {
+        let ws = c.windows[i].workspace
+        if ws < 1u32 || ws > 10u32 { continue }
+        let .Some(h) = c.workspace_home(ws) else { continue }
+        if c.windows[i].monitor_id == c.monitors[h].id { continue }
+        c.windows[i].monitor_id = c.monitors[h].id
+        srv.notify_win_output_scale(c.windows[i].win_id, c.monitors[h].scale_120)
+    }
+    c.focused_win = c.ws_focused[c.ws_idx()]
+    c.apply_layout_to_clients(mut srv)
+}
+
 pub fn Compositor.switch_workspace(
     mut c: Compositor,
     mut srv: osmund_wm.wl_server.WlServer,
@@ -4225,6 +4426,8 @@ pub fn Compositor.switch_workspace(
     target: u32,
 ) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     let ws = std.num.clamp(target, 1u32, 10u32)
+    // One that is already on another monitor is shown there
+    if c.workspace_home(ws) is .Some(h) { c.focus_monitor(mut srv, mut ipc, h) }
     let dir_sign = if ws > c.active_workspace { 1i32 } else { -1i32 }
     c.special_visible = false
     c.monitors[c.focused_monitor].special_ws_name = ""
@@ -4232,6 +4435,7 @@ pub fn Compositor.switch_workspace(
         c.prev_workspace = c.active_workspace
         c.active_workspace = ws
         c.monitors[c.focused_monitor].active_ws = ws
+        c.ws_monitor[ws.to_u64()] = c.monitors[c.focused_monitor].id + 1u32
         c.anim.start_workspace_slide(dir_sign, c.width, 160u64, osmund_wm_core.anim.Curve.osmund_ease(), std.perf.now_ns())
     }
     let wi = c.ws_idx()
@@ -4261,9 +4465,18 @@ pub fn Compositor.move_focused_to_workspace(
     if dst == src { return }
 
     let is_float = false
+    let to_mon = c.focused_monitor
+    if dst >= 1u64 && dst <= 10u64 {
+        if c.workspace_home(dst.to_u32()) is .Some(h) { to_mon = h }
+        c.ws_monitor[dst] = c.monitors[to_mon].id + 1u32
+    }
     if c.find_window_meta(wid) is .Some(mi) {
         is_float = c.windows[mi].floating
         c.windows[mi].workspace = dst.to_u32()
+        if to_mon != c.focused_monitor {
+            c.windows[mi].monitor_id = c.monitors[to_mon].id
+            srv.notify_win_output_scale(wid, c.monitors[to_mon].scale_120)
+        }
         c.morphglass.unregister_window(wid)
     }
     if !is_float {
@@ -4426,7 +4639,7 @@ pub fn Compositor.run_dispatcher(
         if next != 0u32 { c.focus_window_id(mut srv, mut ipc, next) }
         return "ok"
     }
-    if disp == "swapwindow" || disp == "swapnext" || disp == "movewindow" {
+    if (disp == "swapwindow" || disp == "swapnext" || disp == "movewindow") && !arg.trim().starts_with("mon:") {
         let neighbor = if parse_dir(arg) is .Some(dir) {
             osmund_wm_core.layout.find_directional_neighbor(c.tiled, c.focused_win, dir)
         } else {
@@ -4841,19 +5054,8 @@ pub fn Compositor.run_dispatcher(
         return "ok"
     }
     if disp == "focusmonitor" {
-        let idx = std.num.parse_u64(arg.trim()) ?? 9999u64
-        if idx < c.monitors.len() && idx != c.focused_monitor {
-            c.monitors[c.focused_monitor].focused = false
-            c.focused_monitor = idx
-            c.monitors[idx].focused = true
-            let new_scale = c.monitors[idx].scale_120
-            for wi in 0..c.windows.len() {
-                if c.windows[wi].workspace == c.ws_idx().to_u32() {
-                    c.windows[wi].monitor_id = c.monitors[idx].id
-                    srv.notify_win_output_scale(c.windows[wi].win_id, new_scale)
-                }
-            }
-        }
+        let .Some(idx) = c.find_monitor(arg) else { return "no such monitor" }
+        c.focus_monitor(mut srv, mut ipc, idx)
         c.bg_dirty = true
         c.damage_dirty = true
         return "ok"
@@ -5170,73 +5372,35 @@ pub fn Compositor.run_dispatcher(
         }
         return "ok"
     }
-    if disp == "moveworkspacetomonitor" {
-        let parts = arg.trim().split(" ")
-        if parts.len() >= 2u64 {
-            let wsid = std.num.clamp((std.num.parse_u64(parts[0u64].trim()) ?? c.active_workspace.to_u64()).to_u32(), 1u32, 10u32)
-            let mon_spec = parts[1u64].trim()
-            for mi in 0..c.monitors.len() {
-                if c.monitors[mi].name == mon_spec || "${c.monitors[mi].id}" == mon_spec {
-                    c.monitors[mi].active_ws = wsid
-                    let mid = c.monitors[mi].id
-                    let mname = c.monitors[mi].name.clone()
-                    for w_i in 0..c.windows.len() {
-                        if c.windows[w_i].workspace == wsid { c.windows[w_i].monitor_id = mid }
-                    }
-                    ipc.broadcast_event(osmund_wm_core.plugin_host.evt_move_workspace_v2(wsid, c.ws_name(wsid), mname))
-                    break
-                }
-            }
-        }
-        return "ok"
-    }
-    if disp == "movecurrentworkspacetomonitor" {
-        let mon_spec = arg.trim()
-        let wsid = c.active_workspace
-        for mi in 0..c.monitors.len() {
-            if c.monitors[mi].name == mon_spec || "${c.monitors[mi].id}" == mon_spec {
-                c.monitors[mi].active_ws = wsid
-                let mid = c.monitors[mi].id
-                let mname = c.monitors[mi].name.clone()
-                for w_i in 0..c.windows.len() {
-                    if c.windows[w_i].workspace == wsid { c.windows[w_i].monitor_id = mid }
-                }
-                ipc.broadcast_event(osmund_wm_core.plugin_host.evt_move_workspace_v2(wsid, c.ws_name(wsid), mname))
-                break
-            }
-        }
+    if disp == "moveworkspacetomonitor" || disp == "movecurrentworkspacetomonitor" {
+        let sp = if disp == "moveworkspacetomonitor" { arg.trim().find(" ") ?? 0u64 } else { 0u64 }
+        let ws = if disp == "moveworkspacetomonitor" { (std.num.parse_u64(arg.trim()[0u64..sp]) ?? 0u64).to_u32() } else { c.active_workspace }
+        if ws < 1u32 || ws > 10u32 { return "no such workspace" }
+        let .Some(dst) = c.find_monitor(arg.trim()[sp..arg.trim().len()]) else { return "no such monitor" }
+        c.move_workspace(mut srv, mut ipc, ws, dst)
         return "ok"
     }
     if disp == "swapactiveworkspaces" {
-        let parts = arg.trim().split(" ")
-        if parts.len() >= 2u64 {
-            let m1_s = parts[0u64].trim()
-            let m2_s = parts[1u64].trim()
-            let idx1: Option<u64> = loop (i: u64 = 0u64) {
-                if i >= c.monitors.len() { break .None }
-                if c.monitors[i].name == m1_s || "${c.monitors[i].id}" == m1_s { break .Some(i) }
-                continue(i + 1u64)
-            }
-            let idx2: Option<u64> = loop (i: u64 = 0u64) {
-                if i >= c.monitors.len() { break .None }
-                if c.monitors[i].name == m2_s || "${c.monitors[i].id}" == m2_s { break .Some(i) }
-                continue(i + 1u64)
-            }
-            if idx1 is .Some(i1) {
-                if idx2 is .Some(i2) {
-                    let tmp = c.monitors[i1].active_ws
-                    c.monitors[i1].active_ws = c.monitors[i2].active_ws
-                    c.monitors[i2].active_ws = tmp
-                    c.bg_dirty = true
-                    c.damage_dirty = true
-                }
-            }
-        }
+        let sp = arg.trim().find(" ") ?? 0u64
+        let .Some(a) = c.find_monitor(arg.trim()[0u64..sp]) else { return "no such monitor" }
+        let .Some(b) = c.find_monitor(arg.trim()[sp..arg.trim().len()]) else { return "no such monitor" }
+        c.swap_workspaces(mut srv, a, b)
+        return "ok"
+    }
+    if disp == "movewindow" && arg.trim().starts_with("mon:") {
+        let .Some(m) = c.find_monitor(arg.trim()[4u64..arg.trim().len()]) else { return "no such monitor" }
+        if m != c.focused_monitor { c.move_focused_to_workspace(mut srv, mut ipc, c.monitors[m].active_ws, true) }
         return "ok"
     }
     if disp == "focusworkspaceoncurrentmonitor" {
         let wsid = std.num.clamp((std.num.parse_u64(arg.trim()) ?? c.active_workspace.to_u64()).to_u32(), 1u32, 10u32)
-        c.switch_workspace(mut srv, mut ipc, wsid)
+        if c.shown_on(wsid) is .Some(m) {
+            c.swap_workspaces(mut srv, m, c.focused_monitor)
+        } else {
+            c.ws_monitor[wsid.to_u64()] = c.monitors[c.focused_monitor].id + 1u32
+            c.after_workspaces_moved(mut srv)
+            c.switch_workspace(mut srv, mut ipc, wsid)
+        }
         return "ok"
     }
     if disp == "movewindoworgroup" {
@@ -5914,14 +6078,14 @@ test "Compositor handles layer exclusive zones, Master+Dwindle layouts, and name
         win_id: 100u32, pid: 1000i32, layer: 2u32, namespace_name: "osmund-bar"
         width: 1920u32, height: 24u32, anchor: 13u32, exclusive_zone: 24i32
         m_top: 0i32, m_right: 0i32, m_bottom: 0i32, m_left: 0i32
-        kb_interactivity: 0u32, no_anim: false, blur: true
+        kb_interactivity: 0u32, no_anim: false, blur: true, monitor_id: 0u32
         rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 24i32 }
     })
     comp.layers.push(LayerMeta {
         win_id: 101u32, pid: 1000i32, layer: 2u32, namespace_name: "osmund-dock"
         width: 800u32, height: 48u32, anchor: 2u32, exclusive_zone: 48i32
         m_top: 0i32, m_right: 0i32, m_bottom: 0i32, m_left: 0i32
-        kb_interactivity: 0u32, no_anim: false, blur: true
+        kb_interactivity: 0u32, no_anim: false, blur: true, monitor_id: 0u32
         rect: osmund_wm_core.layout.Rect { x: 560i32, y: 1152i32, w: 800i32, h: 48i32 }
     })
     comp.recompute_layers()
@@ -6105,12 +6269,18 @@ test "Milestones 13-18 wiring: plugins, switchxkblayout, renameworkspace, floati
                     assert comp.monitors.len() == 1u64
                     assert comp.handle_ipc_command(mut srv, mut ipc, "output create DP-2, 2560x1440@144, auto, 1.5") == "ok"
                     assert comp.monitors.len() == 2u64 && comp.monitors[1u64].name == "DP-2" && comp.monitors[1u64].width == 2560i32
-                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch moveworkspacetomonitor 3 DP-2") == "ok"
-                    assert comp.monitors[1u64].active_ws == 3u32
+                    let (w0, w1) = (comp.active_workspace, comp.monitors[1u64].active_ws)
+                    assert w0 != w1
                     assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch swapactiveworkspaces HEADLESS-1 DP-2") == "ok"
-                    assert comp.monitors[0u64].active_ws == 3u32
+                    assert comp.active_workspace == w1 && comp.monitors[1u64].active_ws == w0 && comp.focused_monitor == 0u64
+                    // Taking the one on show moves the focus along, and leaves the first monitor something else
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch movecurrentworkspacetomonitor DP-2") == "ok"
+                    assert comp.focused_monitor == 1u64 && comp.active_workspace == w1 && comp.width == 2560i32 && comp.monitors[0u64].active_ws != w1
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch moveworkspacetomonitor 3 NOPE-1") != "ok"
                     assert comp.handle_ipc_command(mut srv, mut ipc, "output remove DP-2") == "ok"
                     assert comp.monitors.len() == 1u64
+                    assert comp.focused_monitor == 0u64 && comp.monitors[0u64].focused && comp.width == comp.monitors[0u64].width
+                    comp.switch_workspace(mut srv, mut ipc, 1u32)
                     assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch gamma 3500") == "ok"
                     assert comp.color_state.gamma_temp_k == 3500u32
                     assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch dpms off") == "ok"
