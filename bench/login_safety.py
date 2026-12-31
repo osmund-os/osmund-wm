@@ -191,6 +191,21 @@ def main() -> int:
         check("with the console keyboard off", vm.run(KBMODE % 1) == K_OFF)
         shot(vm, "3-back")
 
+        # Many times over: keys, focus and logind's messages can arrive in any order around a switch
+        stuck = []
+        for i in range(15):
+            vm.keys("ctrl", "alt", "f2")
+            eventually(lambda: active() == "tty2")
+            vm.keys("ctrl", "alt", "f1")
+            eventually(lambda: active() == "tty1")
+            time.sleep(0.4)
+            word = "abcdefghijklmno"[i] * 3
+            vm.type(word + "\n")
+            if not eventually(lambda: read("typed").endswith(word + "\n"), 5):
+                stuck.append(i)
+                break
+        check("and every time after that", not stuck, (stuck, read("typed")[-20:], vm.run("dmesg | grep segfault")))
+
         # The kernel's own view of the screen, not what osmund-wm says about it
         lit = lambda: vm.run("grep -h . /sys/class/drm/card*-*/enabled")  # noqa: E731
         check("dpms off is accepted", hyprctl(vm, "dispatch dpms off") == "ok")

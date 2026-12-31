@@ -5503,7 +5503,8 @@ pub fn WlServer.set_keyboard_focus(mut s: WlServer, win_id: u32) needs { osmund_
 }
 
 pub fn WlServer.send_keyboard_key_client(mut s: WlServer, client_id: u32, time_ms: u32, keycode: u32, pressed: bool) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
-    if client_id == 0u32 { return }
+    // Between `leave` and the next `enter` a keyboard is silent. Apps rely on it: foot crashes on a key it has no focus for
+    if client_id == 0u32 || s.focused_client_id != client_id { return }
     let .Some(ci) = s.find_client_idx_by_id(client_id) else { return }
     s.sync_keymap(ci)
     let ser = s.next_serial
@@ -5569,7 +5570,7 @@ pub fn WlServer.send_keyboard_key(mut s: WlServer, win_id: u32, time_ms: u32, ke
 }
 
 pub fn WlServer.send_keyboard_modifiers_client(mut s: WlServer, client_id: u32, depressed: u32, latched: u32, locked: u32) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
-    if client_id == 0u32 { return }
+    if client_id == 0u32 || s.focused_client_id != client_id { return }
     let .Some(ci) = s.find_client_idx_by_id(client_id) else { return }
     s.sync_keymap(ci)
     let ser = s.next_serial

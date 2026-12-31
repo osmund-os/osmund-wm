@@ -777,10 +777,11 @@ void osw_sys_drain(int32_t fd) {
 }
 
 /* 1 = `fd` is an input device with keys, motion or switches. */
+/* 1 = sends something we handle, 2 = never will, 0 = can't tell (a device taken while another console is shown). */
 uint32_t osw_sys_evdev_usable(int32_t fd) {
     unsigned long ev[2] = {0, 0};
     if (fd < 0 || ioctl(fd, EVIOCGBIT(0, sizeof(ev)), ev) < 0) return 0u;
-    return (ev[0] & ((1UL << EV_KEY) | (1UL << EV_REL) | (1UL << EV_ABS) | (1UL << EV_SW))) ? 1u : 0u;
+    return (ev[0] & ((1UL << EV_KEY) | (1UL << EV_REL) | (1UL << EV_ABS) | (1UL << EV_SW))) ? 1u : 2u;
 }
 
 int32_t osw_sys_evdev_read(int32_t fd, uint16_t *type_out, uint16_t *code_out, int32_t *val_out) {
