@@ -50,6 +50,8 @@ ETC = {
     "nsswitch.conf": "passwd: files\ngroup: files\n",
     "hostname": "osmvm\n",
     "fonts/fonts.conf": '<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "fonts.dtd"><fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fc</cachedir></fontconfig>\n',
+    # /usr is the host's, and some hosts (GitHub's machines among them) forbid sleep there. The last name wins.
+    "systemd/sleep.conf.d/zz-osm.conf": "[Sleep]\nAllowSuspend=yes\n",
     "machine-id": "0123456789abcdef0123456789abcdef\n",
     "pam.d/osm": "auth required pam_permit.so\naccount required pam_permit.so\nsession required pam_systemd.so type=wayland class=user\n",
     "pam.d/systemd-user": "account required pam_permit.so\nsession required pam_permit.so\nsession optional pam_systemd.so\n",

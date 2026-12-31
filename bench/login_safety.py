@@ -114,7 +114,7 @@ def sleeps_and_wakes() -> None:
         before, after = vm.dir / "before.png", vm.dir / "after.png"
         vm.screenshot(before)
         # The serial line is off while asleep and loses what is sent to it, so the machine says when it is back
-        # A long line can lose characters on its way into a busy machine, so only a short name is sent.
+        # One short line to send: what it prints says why, if the machine refuses to sleep
         vm.run("cat >/run/nap <<'E'\necho asking; systemctl suspend 2>&1; echo asked $?\nuntil /run/busybox dmesg | /run/busybox grep -q 'PM: suspend exit'; do /run/busybox sleep 0.1; done\nE")
         vm.serial_start(". /run/nap")
         status = lambda: vm.cmd("query-status")["return"]["status"]  # noqa: E731
