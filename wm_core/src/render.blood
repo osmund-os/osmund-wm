@@ -52,6 +52,85 @@ pub fn fill_rect(mut fb: [u32], fb_w: i32, fb_h: i32, rx: i32, ry: i32, rw: i32,
     }
 }
 
+/// Blends straight (non-premultiplied) `rgb` at `alpha` over one pixel row, clipped to the framebuffer.
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn blend_span(mut fb: [u32], fb_w: i32, fb_h: i32, x0: i32, x1: i32, y: i32, rgb: u32, alpha: u32) {
+    let a = std.num.max(x0, 0i32)
+    let b = std.num.min(x1, fb_w)
+    if y < 0i32 || y >= fb_h || b <= a || alpha == 0u32 { return }
+    let r = div255(((rgb >> 16u32) & 0xFFu32) * alpha)
+    let g = div255(((rgb >> 8u32) & 0xFFu32) * alpha)
+    let bl = div255((rgb & 0xFFu32) * alpha)
+    let src = (alpha << 24u32) | (r << 16u32) | (g << 8u32) | bl
+    let off = y.to_u64() * fb_w.to_u64()
+    if off + b.to_u64() > fb.len() { return }
+    for x in a.to_u64()..b.to_u64() { fb[off + x] = blend_src_over(fb[off + x], src, 255u32) }
+}
+
+/// Liquid bridge between two windows about to fuse: full height at both windows, pinched in the middle.
+/// The neck widens and brightens as `tension_milli` (0..=1000) rises.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn draw_morph_bridge(
+    mut fb: [u32], fb_w: i32, fb_h: i32,
+    r: osmund_wm_core.layout.Rect, horizontal_gap: bool, tension_milli: i32, rgb: u32,
+) {
+    if r.w <= 0i32 || r.h <= 0i32 { return }
+    let t = std.num.clamp(tension_milli, 0i32, 1000i32).to_i64()
+    let alpha = (90i64 + t * 130i64 / 1000i64).to_u32()
+    let neck = 150i64 + t * 750i64 / 1000i64
+    let across = (if horizontal_gap { r.w } else { r.h }).to_i64()
+    let along = (if horizontal_gap { r.h } else { r.w }).to_i64()
+    for i in 0..r.h {
+        if horizontal_gap {
+            // Each row is filled where the curve is at least as tall as the row's distance from the centre
+            let off = i.to_i64() * 2i64 + 1i64 - along
+            let need = (if off < 0i64 { -off } else { off }) * 1000i64 / along
+            for j in 0..r.w {
+                let c = (j.to_i64() * 2i64 + 1i64 - across) * 1000i64 / across
+                if neck + (1000i64 - neck) * c * c / 1_000_000i64 >= need {
+                    blend_span(mut fb, fb_w, fb_h, r.x + j, r.x + j + 1i32, r.y + i, rgb, alpha)
+                }
+            }
+        } else {
+            let c = (i.to_i64() * 2i64 + 1i64 - across) * 1000i64 / across
+            let span = neck + (1000i64 - neck) * c * c / 1_000_000i64
+            let half = (along * span / 2000i64).to_i32()
+            let mid = r.x + r.w / 2i32
+            blend_span(mut fb, fb_w, fb_h, mid - half, mid + half, r.y + i, rgb, alpha)
+        }
+    }
+}
+
+/// One rounded glass shell behind a fused cluster: a faint fill with a brighter 1px rim.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn draw_morph_shell(mut fb: [u32], fb_w: i32, fb_h: i32, r: osmund_wm_core.layout.Rect, radius: i32, rgb: u32) {
+    if r.w <= 2i32 || r.h <= 2i32 { return }
+    let rad = std.num.clamp(radius, 0i32, std.num.min(r.w, r.h) / 2i32)
+    let prev_inset = rad
+    for i in 0..r.h {
+        let from_edge = std.num.min(i, r.h - 1i32 - i)
+        let inset = 0i32
+        if from_edge < rad {
+            let dy = rad - from_edge
+            while inset < rad && (rad - inset) * (rad - inset) + dy * dy > rad * rad { inset += 1i32 }
+        }
+        let x0 = r.x + inset
+        let x1 = r.x + r.w - inset
+        let y = r.y + i
+        if from_edge == 0i32 {
+            blend_span(mut fb, fb_w, fb_h, x0, x1, y, rgb, 150u32)
+        } else {
+            // Near a corner the rim spans every pixel the curve crosses on this row
+            let step = prev_inset - inset
+            let rim = std.num.max(if step < 0i32 { -step } else { step }, 1i32)
+            blend_span(mut fb, fb_w, fb_h, x0, x0 + rim, y, rgb, 150u32)
+            blend_span(mut fb, fb_w, fb_h, x0 + rim, x1 - rim, y, rgb, 44u32)
+            blend_span(mut fb, fb_w, fb_h, x1 - rim, x1, y, rgb, 150u32)
+        }
+        prev_inset = inset
+    }
+}
+
 /// Trap-free, spill-free 4x-unrolled AVX2 row blit (32 pixels / 128B per iter):
 /// copies `dst_row.len()` XRGB/ARGB pixels from `src_row` at hardware DRAM bandwidth.
 @inline @overflow(wrap)

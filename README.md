@@ -73,6 +73,19 @@ Every push and pull request runs a full **Dual-OS CI/CD pipeline**:
 
 ---
 
+
+## MorphGlass (window fusion)
+
+Pick the `morphglass` layout (`hyprctl keyword general:layout morphglass`), or use `freedom`, where `"enabled"` in `~/.config/osmund/morphglass.json` turns it on or off (on by default). Windows that are already open switch with the layout.
+
+- Drag a window near another: a liquid bridge appears. Drop it close to fuse them.
+- Drag a fused window: the whole group moves.
+- Hold Shift while dragging: the window tears out. A short pull drops it back in its slot.
+- Drag the shared edge, or use your resize bind: both sides resize.
+- Minimise a fused window: the group hides. Focus any member to bring it back.
+
+`--run-exec-once` only runs `exec-once` lines in a real login session (DRM), never nested or headless.
+
 ## Architecture
 
 **Pure zero-`unsafe` Bloodlang core (`~25.6K LOC` across `wm_core`, `wm`, `wm_win`, `wm_mcp`) + thin C OS/kernel-UAPI shims (`~1.6K LOC` C total, zero third-party libraries):**
