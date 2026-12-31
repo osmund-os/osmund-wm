@@ -85,7 +85,7 @@
 
 ## Milestone 13 — Hardware GPU Compositing, Zero-Copy DMABUF, Atomic DRM/KMS, VRR & HDR
 - [x] **`zwp_linux_dmabuf_v1` (v4/v5)**: GPU buffer import and format/modifier feedback tables.
-- [ ] **`wp_linux_drm_syncobj_v1`**: explicit sync timelines (critical for NVIDIA, AMD, Intel, Vulkan/OpenGL games & browsers). Requests are parsed, but release points are not signalled, so the global stays hidden.
+- [x] **`wp_linux_drm_syncobj_v1`**: explicit sync timelines (critical for NVIDIA, AMD, Intel, Vulkan/OpenGL games & browsers). A commit waits for its acquire point without blocking other clients, and release points signal when a buffer is replaced ([`bench/explicit_sync_e2e.py`](bench/explicit_sync_e2e.py)).
 - [x] **GPU Compositor Backend (EGL/GLES3 / Vulkan via thin safe C shim) + DRM Atomic Modesetting**:
   - Zero-copy **Direct Scanout** for fullscreen windows/games (`<0.05 ms` compositor overhead).
   - **Hardware Cursor Plane** (zero-latency cursor movement independent of scene repaints).

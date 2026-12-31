@@ -35,9 +35,6 @@ pub struct DmabufBuffer {
     pub format: u32
     pub flags: u32
     pub planes: Vec<DmabufPlane>
-    pub acquire_point: u64
-    pub release_point: u64
-    pub has_explicit_sync: bool
 }
 
 pub fn DmabufBuffer.new(id: u32, width: i32, height: i32, format: u32, flags: u32) -> DmabufBuffer {
@@ -48,9 +45,6 @@ pub fn DmabufBuffer.new(id: u32, width: i32, height: i32, format: u32, flags: u3
         format: format
         flags: flags
         planes: Vec.with_capacity(4u64)
-        acquire_point: 0u64
-        release_point: 0u64
-        has_explicit_sync: false
     }
 }
 
@@ -87,22 +81,49 @@ pub fn is_hdr_format(fmt: u32) -> bool {
         || fmt == DRM_FORMAT_ABGR16161616F
 }
 
-/// Explicit GPU sync timeline state (`wp_linux_drm_syncobj_v1`).
+/// A client's imported `wp_linux_drm_syncobj_timeline_v1`.
 @derive(Copy, Eq, Show)
 pub struct SyncTimeline {
     pub id: u32
-    pub acquire_point: u64
-    pub release_point: u64
-    pub signaled_point: u64
+    pub handle: u32
 }
 
-pub fn SyncTimeline.new(id: u32) -> SyncTimeline {
-    SyncTimeline { id: id, acquire_point: 0u64, release_point: 0u64, signaled_point: 0u64 }
+/// One point on a DRM timeline. It owns `handle`, so it stays valid after the client destroys the timeline object.
+@derive(Copy, Eq, Show)
+pub struct SyncPoint {
+    pub timeline_id: u32
+    pub handle: u32
+    pub point: u64
+}
+
+pub fn SyncPoint.none() -> SyncPoint {
+    SyncPoint { timeline_id: 0u32, handle: 0u32, point: 0u64 }
 }
 
 @budget(max_heap_allocs: 0)
-pub fn SyncTimeline.is_ready(t: SyncTimeline) -> bool {
-    t.signaled_point >= t.acquire_point
+pub fn SyncPoint.is_set(p: SyncPoint) -> bool {
+    p.timeline_id != 0u32
+}
+
+/// What a commit attaches to its surface.
+@derive(Copy, Eq, Show)
+pub enum AttachedBuffer {
+    None
+    Dmabuf
+    Other       // wl_shm or a single-pixel buffer: explicit sync does not apply
+}
+
+/// Protocol error (`wp_linux_drm_syncobj_surface_v1.error`) for a commit on a surface with explicit sync; 0 = valid.
+@budget(max_heap_allocs: 0)
+pub fn sync_commit_error(buffer: AttachedBuffer, acquire: SyncPoint, release: SyncPoint) -> u32 {
+    if buffer == .None {
+        return if acquire.is_set() || release.is_set() { 3u32 } else { 0u32 }   // no_buffer
+    }
+    if buffer == .Other { return 2u32 }                                               // unsupported_buffer
+    if !acquire.is_set() { return 4u32 }                                        // no_acquire_point
+    if !release.is_set() { return 5u32 }                                        // no_release_point
+    if acquire.timeline_id == release.timeline_id && acquire.point >= release.point { return 6u32 } // conflicting_points
+    0u32
 }
 
 /// Hyprland `misc:vrr` modes (0=off, 1=always, 2=fullscreen only, 3=fullscreen game/video).
@@ -366,11 +387,15 @@ test "Milestone 13 core: DMABUF, SyncTimeline, Direct Scanout/VRR/Tearing, Gamma
     assert buf.is_valid()
     assert is_hdr_format(buf.format) && !is_hdr_format(DRM_FORMAT_XRGB8888)
 
-    let tl = SyncTimeline.new(7u32)
-    tl.acquire_point = 5u64
-    assert !tl.is_ready()
-    tl.signaled_point = 5u64
-    assert tl.is_ready()
+    let none = SyncPoint.none()
+    let a5 = SyncPoint { timeline_id: 7u32, handle: 1u32, point: 5u64 }
+    let a6 = SyncPoint { timeline_id: 7u32, handle: 1u32, point: 6u64 }
+    let other5 = SyncPoint { timeline_id: 8u32, handle: 2u32, point: 5u64 }
+    assert sync_commit_error(.Dmabuf, a5, a6) == 0u32 && sync_commit_error(.Dmabuf, a5, other5) == 0u32
+    assert sync_commit_error(.None, none, none) == 0u32 && sync_commit_error(.None, a5, none) == 3u32
+    assert sync_commit_error(.Other, a5, a6) == 2u32
+    assert sync_commit_error(.Dmabuf, none, a6) == 4u32 && sync_commit_error(.Dmabuf, a5, none) == 5u32
+    assert sync_commit_error(.Dmabuf, a6, a5) == 6u32 && sync_commit_error(.Dmabuf, a5, a5) == 6u32
 
     // Fullscreen game with DMABUF & VRR mode 3 -> direct scanout + VRR active, tearing suppressed
     let d1 = evaluate_scanout(ScanoutInput {

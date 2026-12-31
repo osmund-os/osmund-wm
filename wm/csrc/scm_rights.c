@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -409,6 +410,84 @@ static int drm_create_dumb_fb(int fd, uint32_t w, uint32_t h,
     *fb_out = fb.fb_id;
     *map_out = (uint8_t *)m;
     return 0;
+}
+
+/* Explicit sync (wp_linux_drm_syncobj_v1). Timelines are plain DRM syncobjs, so any render node can wait on and
+ * signal them, whichever GPU the client uses. -1 = no node supports timelines and SYNCOBJ_EVENTFD. */
+static int g_sync_fd = -1;
+
+uint32_t osw_sys_syncobj_init(void) {
+    for (int n = 128; n < 144 && g_sync_fd < 0; n++) {
+        char path[32];
+        snprintf(path, sizeof(path), "/dev/dri/renderD%d", n);
+        int fd = open(path, O_RDWR | O_CLOEXEC);
+        if (fd < 0) continue;
+        struct drm_get_cap cap = { .capability = DRM_CAP_SYNCOBJ_TIMELINE };
+        struct drm_syncobj_eventfd probe = { .fd = -1 };
+        /* An unknown ioctl fails with ENOTTY/EINVAL; a known one rejects handle 0 with ENOENT */
+        if (ioctl(fd, DRM_IOCTL_GET_CAP, &cap) == 0 && cap.value == 1
+            && ioctl(fd, DRM_IOCTL_SYNCOBJ_EVENTFD, &probe) < 0 && errno == ENOENT) {
+            g_sync_fd = fd;
+        } else {
+            close(fd);
+        }
+    }
+    return g_sync_fd >= 0 ? 1u : 0u;
+}
+
+/* Returns a syncobj handle, or 0. Does not take ownership of `fd`. */
+uint32_t osw_sys_syncobj_import(int32_t fd) {
+    struct drm_syncobj_handle h = { .fd = fd };
+    if (g_sync_fd < 0 || fd < 0 || ioctl(g_sync_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &h) < 0) return 0u;
+    return h.handle;
+}
+
+/* A second handle to the same timeline, so a pending point outlives the client's timeline object. */
+uint32_t osw_sys_syncobj_dup(uint32_t handle) {
+    struct drm_syncobj_handle h = { .handle = handle, .fd = -1 };
+    if (g_sync_fd < 0 || handle == 0u || ioctl(g_sync_fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &h) < 0) return 0u;
+    uint32_t out = osw_sys_syncobj_import(h.fd);
+    close(h.fd);
+    return out;
+}
+
+void osw_sys_syncobj_destroy(uint32_t handle) {
+    struct drm_syncobj_destroy d = { .handle = handle };
+    if (g_sync_fd >= 0 && handle != 0u) (void)ioctl(g_sync_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &d);
+}
+
+uint32_t osw_sys_syncobj_signal(uint32_t handle, uint64_t point) {
+    struct drm_syncobj_timeline_array a = {
+        .handles = (uintptr_t)&handle, .points = (uintptr_t)&point, .count_handles = 1
+    };
+    if (g_sync_fd < 0 || handle == 0u) return 0u;
+    return ioctl(g_sync_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &a) == 0 ? 1u : 0u;
+}
+
+/* Never blocks: 1 = the point has signalled. */
+uint32_t osw_sys_syncobj_ready(uint32_t handle, uint64_t point) {
+    struct drm_syncobj_timeline_wait w = {
+        .handles = (uintptr_t)&handle, .points = (uintptr_t)&point, .timeout_nsec = 0,
+        .count_handles = 1, .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT
+    };
+    if (g_sync_fd < 0 || handle == 0u) return 0u;
+    return ioctl(g_sync_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &w) == 0 ? 1u : 0u;
+}
+
+int32_t osw_sys_eventfd_create(void) {
+    return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+}
+
+void osw_sys_eventfd_drain(int32_t fd) {
+    uint64_t v;
+    if (fd >= 0) { ssize_t n = read(fd, &v, sizeof(v)); (void)n; }
+}
+
+/* Makes `efd` readable once the point signals. */
+uint32_t osw_sys_syncobj_notify(uint32_t handle, uint64_t point, int32_t efd) {
+    struct drm_syncobj_eventfd e = { .handle = handle, .point = point, .fd = efd };
+    if (g_sync_fd < 0 || handle == 0u || efd < 0) return 0u;
+    return ioctl(g_sync_fd, DRM_IOCTL_SYNCOBJ_EVENTFD, &e) == 0 ? 1u : 0u;
 }
 
 uint64_t osw_sys_drm_render_rdev(void) {
