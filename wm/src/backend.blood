@@ -30,6 +30,14 @@ pub enum BackendEvent {
     PointerGesturePinchUpdate { scale_milli: i32 }
     TabletAxis { x_fixed: i32, y_fixed: i32, pressure: u32, tilt_x: i32, tilt_y: i32, proximity_in: bool, tip_down: bool }
     LidSwitch { closed: bool }
+    /// See `osmund_wm_core.input_devices.InputAction`.
+    PointerScroll { axis: u32, value_q8: i32, v120: i32, source: u32, stop: bool }
+    PointerMotionNorm { x: i32, y: i32 }
+    TouchDown { slot: u32, x: i32, y: i32 }
+    TouchMotion { slot: u32, x: i32, y: i32 }
+    TouchUp { slot: u32 }
+    TouchCancel
+    TouchFrame
     Configured
     CloseRequested
 }
@@ -65,6 +73,9 @@ pub struct NestedWlClient {
     pub buf0_id: u32
     pub buf1_id: u32
     pub pointer_id: u32
+    /// What the host said about the scroll frame being received: its source, and wheel steps per axis.
+    pub scroll_source: u32
+    pub scroll_steps: [i32; 2]
     pub keyboard_id: u32
     pub in_buf: std.bytes.Bytes
     pub in_pos: u64
@@ -206,6 +217,8 @@ pub fn NestedWlClient.connect(host_socket_path: str, width: i32, height: i32) ->
         buf0_id: 0u32
         buf1_id: 0u32
         pointer_id: 0u32
+        scroll_source: 0u32
+        scroll_steps: [0i32, 0i32]
         keyboard_id: 0u32
         in_buf: std.bytes.Bytes.with_capacity(4096u64)
         in_pos: 0u64
@@ -325,6 +338,30 @@ priv fn NestedWlClient.process_in_buf(mut nc: NestedWlClient, mut out_events: Ve
             let btn = r.u32(p) ?? 272u32
             let st = r.u32(p) ?? 0u32
             out_events.push(.PointerButton { button: btn, pressed: st != 0u32 })
+        } else if nc.pointer_id != 0u32 && hdr.object_id == nc.pointer_id && hdr.opcode == 4u16 {
+            // axis(time, axis, value): the host has already applied its own natural-scroll and speed settings
+            let _ = r.u32(p)
+            let axis = r.u32(p) ?? 0u32
+            let value = r.i32(p) ?? 0i32
+            if axis < 2u32 {
+                let steps = std.num.clamp(nc.scroll_steps[axis.to_u64()], -1000i32, 1000i32)
+                out_events.push(.PointerScroll { axis: axis, value_q8: value, v120: steps * 120i32, source: nc.scroll_source, stop: false })
+                nc.scroll_steps[axis.to_u64()] = 0i32
+            }
+        } else if nc.pointer_id != 0u32 && hdr.object_id == nc.pointer_id && hdr.opcode == 5u16 {
+            nc.scroll_source = 0u32
+            nc.scroll_steps = [0i32, 0i32]
+        } else if nc.pointer_id != 0u32 && hdr.object_id == nc.pointer_id && hdr.opcode == 6u16 {
+            nc.scroll_source = r.u32(p) ?? 0u32
+        } else if nc.pointer_id != 0u32 && hdr.object_id == nc.pointer_id && hdr.opcode == 7u16 {
+            // axis_stop(time, axis)
+            let _ = r.u32(p)
+            let axis = r.u32(p) ?? 0u32
+            if axis < 2u32 { out_events.push(.PointerScroll { axis: axis, value_q8: 0i32, v120: 0i32, source: nc.scroll_source, stop: true }) }
+        } else if nc.pointer_id != 0u32 && hdr.object_id == nc.pointer_id && hdr.opcode == 8u16 {
+            // axis_discrete(axis, steps), sent before the axis event it describes
+            let axis = r.u32(p) ?? 0u32
+            if axis < 2u32 { nc.scroll_steps[axis.to_u64()] = r.i32(p) ?? 0i32 }
         }
         continue()
     }
@@ -424,6 +461,8 @@ pub fn NestedWlClient.empty() -> NestedWlClient {
         buf0_id: 0u32
         buf1_id: 0u32
         pointer_id: 0u32
+        scroll_source: 0u32
+        scroll_steps: [0i32, 0i32]
         keyboard_id: 0u32
         in_buf: std.bytes.Bytes.new()
         in_pos: 0u64
@@ -443,6 +482,16 @@ pub struct DisplayBackend {
     pub evdev_fds: Vec<i32>
     /// `(major, minor)` of each entry in `evdev_fds`.
     pub evdev_ids: Vec<(u32, u32)>
+    /// Gesture state of each entry in `evdev_fds`.
+    pub devices: Vec<osmund_wm_core.input_devices.Device>
+    pub settings: osmund_wm_core.input_devices.InputSettings
+    /// Readable when a device was plugged in or removed.
+    pub hotplug_fd: i32
+    last_key_ms: u64
+    /// Descriptors that stopped working, to be deregistered and closed.
+    pub dead_fds: Vec<i32>
+    /// Releases owed for devices that went away, for the next `poll_events`.
+    pub owed: Vec<osmund_wm_core.input_devices.InputAction>
     pub drm_id: (u32, u32)
     pub seat: osmund_wm.seat.Seat
     /// The screen belongs to another console, or logind has paused it: draw nothing.
@@ -460,6 +509,12 @@ pub fn DisplayBackend.headless(width: i32, height: i32) -> DisplayBackend {
         drm_handle: -1i32
         evdev_fds: Vec.new()
         evdev_ids: Vec.new()
+        devices: Vec.new()
+        settings: osmund_wm_core.input_devices.InputSettings.default_settings()
+        hotplug_fd: -1i32
+        last_key_ms: 0u64
+        dead_fds: Vec.new()
+        owed: Vec.new()
         drm_id: (0u32, 0u32)
         seat: osmund_wm.seat.Seat.none()
         paused: false
@@ -478,6 +533,12 @@ pub fn DisplayBackend.open_nested(host_socket_path: str, width: i32, height: i32
             drm_handle: -1i32
             evdev_fds: Vec.new()
         evdev_ids: Vec.new()
+        devices: Vec.new()
+        settings: osmund_wm_core.input_devices.InputSettings.default_settings()
+        hotplug_fd: -1i32
+        last_key_ms: 0u64
+        dead_fds: Vec.new()
+        owed: Vec.new()
         drm_id: (0u32, 0u32)
         seat: osmund_wm.seat.Seat.none()
         paused: false
@@ -532,23 +593,21 @@ pub fn DisplayBackend.open_drm(bus_address: str, session_id: str) -> Option<Disp
         drm_handle: handle
         evdev_fds: Vec.new()
         evdev_ids: Vec.new()
+        devices: Vec.new()
+        settings: osmund_wm_core.input_devices.InputSettings.default_settings()
+        hotplug_fd: -1i32
+        last_key_ms: 0u64
+        dead_fds: Vec.new()
+        owed: Vec.new()
         drm_id: drm_id
         seat: move seat
         paused: false
         nested: NestedWlClient.empty()
     }
-    for i in 0..64u32 {
-        let (ma, mi) = osmund_wm.seat.read_devnum("/sys/class/input/event$i/dev")
-        if ma == 0u32 { continue }
-        let fd = b.seat.take_device(ma, mi)
-        if osmund_wm.os_unix.PosixScm.evdev_usable(fd) != 0u32 {
-            b.evdev_fds.push(fd)
-            b.evdev_ids.push((ma, mi))
-        } else if fd >= 0i32 {
-            osmund_wm.os_unix.close_raw_fd(fd)
-            b.seat.release(ma, mi)
-        }
-    }
+    b.hotplug_fd = osmund_wm.os_unix.PosixScm.udev_monitor()
+    let found: Vec<i32> = Vec.new()
+    let gone: Vec<i32> = Vec.new()
+    b.rescan_input(mut found, mut gone)
     if b.evdev_fds.is_empty() {
         // A screen with no way to type or leave is worse than the fallback desktop
         std.sys.Stdio.eprintln("osmund-wm: no input devices")
@@ -556,6 +615,104 @@ pub fn DisplayBackend.open_drm(bus_address: str, session_id: str) -> Option<Disp
         return .None
     }
     .Some(b)
+}
+
+/// Brings the input devices in line with what is plugged in. New descriptors go to `new_fds` to be polled, and those of
+/// removed devices to `gone_fds` to be deregistered and closed.
+pub fn DisplayBackend.rescan_input(mut b: DisplayBackend, mut new_fds: Vec<i32>, mut gone_fds: Vec<i32>) needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    osmund_wm.os_unix.PosixScm.drain(b.hotplug_fd)
+    let present: Vec<(u32, u32)> = Vec.new()
+    for i in 0..128u32 {
+        let id = osmund_wm.seat.read_devnum("/sys/class/input/event$i/dev")
+        let (ma, mi) = id
+        if ma == 0u32 { continue }
+        present.push(id)
+        let known = false
+        for k in 0..b.evdev_ids.len() { if b.evdev_ids[k] == id { known = true } }
+        if known { continue }
+        let fd = b.seat.take_device(ma, mi)
+        if osmund_wm.os_unix.PosixScm.evdev_usable(fd) == 0u32 {
+            if fd >= 0i32 {
+                osmund_wm.os_unix.close_raw_fd(fd)
+                b.seat.release(ma, mi)
+            }
+            continue
+        }
+        b.evdev_fds.push(fd)
+        b.evdev_ids.push(id)
+        b.devices.push(describe_device(fd, "/sys/class/input/event$i/device"))
+        sync_contacts(fd, mut b.devices[b.devices.len() - 1u64])
+        new_fds.push(fd)
+    }
+    let k = 0u64
+    while k < b.evdev_ids.len() {
+        let still = false
+        for i in 0..present.len() { if present[i] == b.evdev_ids[k] { still = true } }
+        if still {
+            k += 1u64
+            continue
+        }
+        let (ma, mi) = b.evdev_ids[k]
+        if b.evdev_fds[k] >= 0i32 { gone_fds.push(b.evdev_fds[k]) }
+        b.devices[k].reset(mut b.owed)
+        b.seat.release(ma, mi)
+        let _ = try { let _ = b.evdev_fds.remove(k)?; let _ = b.evdev_ids.remove(k)?; let _ = b.devices.remove(k)?; true } catch { _ => false }
+    }
+}
+
+pub fn DisplayBackend.has_touchscreen(b: DisplayBackend) -> bool {
+    for i in 0..b.devices.len() { if b.devices[i].kind == .Touchscreen { return true } }
+    false
+}
+
+priv fn sysfs_text(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { _ => "0" }
+}
+
+priv fn describe_device(fd: i32, dir: str) -> osmund_wm_core.input_devices.Device needs { osmund_wm.os_unix.PosixScm, std.sys.Fs } {
+    let class = osmund_wm_core.input_devices.classify(osmund_wm_core.input_devices.DeviceMasks {
+        properties: sysfs_text("$dir/properties")
+        abs: sysfs_text("$dir/capabilities/abs")
+        key: sysfs_text("$dir/capabilities/key")
+        rel: sysfs_text("$dir/capabilities/rel")
+    })
+    let first = if class.single { 0u32 } else { 53u32 }
+    osmund_wm_core.input_devices.Device.new(class, axis_range(fd, first), axis_range(fd, first + 1u32))
+}
+
+priv fn axis_range(fd: i32, axis: u32) -> osmund_wm_core.input_devices.AxisRange needs { osmund_wm.os_unix.PosixScm } {
+    let min = 0i32
+    let max = 0i32
+    let per_mm = 0i32
+    let _ = osmund_wm.os_unix.PosixScm.evdev_axis(fd, axis, mut min, mut max, mut per_mm)
+    osmund_wm_core.input_devices.AxisRange { min: min, max: max, per_mm: per_mm }
+}
+
+/// Catches up with where the kernel has a multitouch device's contacts.
+priv fn sync_contacts(fd: i32, mut d: osmund_wm_core.input_devices.Device) needs { osmund_wm.os_unix.PosixScm } {
+    if d.kind != .Touchpad && d.kind != .Touchscreen { return }
+    d.sync_current(osmund_wm.os_unix.PosixScm.evdev_slot(fd, 47u32, 0u32))
+    for i in 0..10u32 {
+        d.sync_slot(i.to_u64(), osmund_wm.os_unix.PosixScm.evdev_slot(fd, 53u32, i), osmund_wm.os_unix.PosixScm.evdev_slot(fd, 54u32, i))
+    }
+}
+
+priv fn push_action(mut out: Vec<BackendEvent>, a: osmund_wm_core.input_devices.InputAction) {
+    match a {
+        .Motion { dx, dy } => out.push(.PointerMotionRel { dx: dx, dy: dy })
+        .MotionAbs { x, y } => out.push(.PointerMotionNorm { x: x, y: y })
+        .Button { button, pressed } => out.push(.PointerButton { button: button, pressed: pressed })
+        .Scroll { axis, value_q8, v120, source, stop } => out.push(.PointerScroll { axis: axis, value_q8: value_q8, v120: v120, source: source, stop: stop })
+        .SwipeBegin { fingers } => out.push(.PointerGestureSwipeBegin { fingers: fingers })
+        .SwipeUpdate { dx, dy } => out.push(.PointerGestureSwipeUpdate { dx: dx, dy: dy })
+        .SwipeEnd { cancelled } => out.push(.PointerGestureSwipeEnd { cancelled: cancelled })
+        .TouchDown { slot, x, y } => out.push(.TouchDown { slot: slot, x: x, y: y })
+        .TouchMotion { slot, x, y } => out.push(.TouchMotion { slot: slot, x: x, y: y })
+        .TouchUp { slot } => out.push(.TouchUp { slot: slot })
+        .TouchCancel => out.push(.TouchCancel)
+        .TouchFrame => out.push(.TouchFrame)
+        .KeyUp { keycode } => out.push(.Key { keycode: keycode, pressed: false })
+    }
 }
 
 /// Handles what logind sent. Reopened input descriptors go to `new_fds` for the caller to poll. Revoked ones go to
@@ -579,6 +736,10 @@ pub fn DisplayBackend.poll_seat(mut b: DisplayBackend, mut new_fds: Vec<i32>, mu
                     if b.evdev_ids[i] == (major, minor) && b.evdev_fds[i] >= 0i32 {
                         gone_fds.push(b.evdev_fds[i])
                         b.evdev_fds[i] = -1i32
+                        // Keys are forgotten by `on_session_active`: letting them go here could run release bindings
+                        let held: Vec<osmund_wm_core.input_devices.InputAction> = Vec.new()
+                        b.devices[i].reset(mut held)
+                        for k in 0..held.len() { if !(held[k] is .KeyUp { .. }) { b.owed.push(held[k]) } }
                     }
                 }
             }
@@ -594,6 +755,7 @@ pub fn DisplayBackend.poll_seat(mut b: DisplayBackend, mut new_fds: Vec<i32>, mu
                     if b.evdev_ids[i] == (major, minor) {
                         if b.evdev_fds[i] >= 0i32 { gone_fds.push(b.evdev_fds[i]) }
                         b.evdev_fds[i] = fd
+                        sync_contacts(fd, mut b.devices[i])
                         new_fds.push(fd)
                         used = true
                     }
@@ -621,6 +783,9 @@ pub fn DisplayBackend.poll_events(mut b: DisplayBackend, mut out: Vec<BackendEve
             b.nested.poll_events(mut out)
         }
         .DrmKms => {
+            let acts: Vec<osmund_wm_core.input_devices.InputAction> = Vec.new()
+            for i in 0..b.owed.len() { push_action(mut out, b.owed[i]) }
+            b.owed.clear()
             for i in 0..b.evdev_fds.len() {
                 let fd = b.evdev_fds[i]
                 if fd < 0i32 { continue }
@@ -629,26 +794,42 @@ pub fn DisplayBackend.poll_events(mut b: DisplayBackend, mut out: Vec<BackendEve
                     let ec: u16 = 0u16
                     let ev: i32 = 0i32
                     let rc = osmund_wm.os_unix.PosixScm.evdev_read(fd, mut et, mut ec, mut ev)
+                    if rc < 0i32 {
+                        // Unplugged: stop polling it now, the rescan forgets it
+                        b.dead_fds.push(fd)
+                        b.evdev_fds[i] = -1i32
+                        b.devices[i].reset(mut acts)
+                        for ai in 0..acts.len() { push_action(mut out, acts[ai]) }
+                        acts.clear()
+                    }
                     if rc <= 0i32 { break }
+                    let now = std.perf.now_ns() / 1_000_000u64
+                    if b.devices[i].kind != .Tablet {
+                        acts.clear()
+                        b.devices[i].feed(et, ec, ev, now, b.last_key_ms, b.settings, mut acts)
+                        if et == 0u16 && ec == 3u16 { sync_contacts(fd, mut b.devices[i]) }
+                        for ai in 0..acts.len() { push_action(mut out, acts[ai]) }
+                        // 256..=351 are buttons, which `feed` handles
+                        if et == 1u16 && (ec < 256u16 || ec > 351u16) && ev != 2i32 {
+                            out.push(.Key { keycode: ec.to_u32(), pressed: ev == 1i32 })
+                            if ev == 1i32 { b.last_key_ms = now }
+                        } else if et == 5u16 && ec == 0u16 {
+                            out.push(.LidSwitch { closed: ev != 0i32 })
+                        }
+                        continue()
+                    }
                     if et == 1u16 {
-                        // EV_KEY (keys, mouse buttons & tablet tool/touch)
+                        // Stylus: BTN_TOOL_PEN (320), BTN_TOUCH (330) and its side buttons
                         if ec >= 272u16 && ec <= 279u16 {
                             out.push(.PointerButton { button: ec.to_u32(), pressed: ev != 0i32 })
                         } else if ec == 320u16 || ec == 330u16 {
-                            // BTN_TOOL_PEN (320) / BTN_TOUCH (330)
                             out.push(.TabletAxis {
                                 x_fixed: -1i32, y_fixed: -1i32, pressure: 0u32
                                 tilt_x: 0i32, tilt_y: 0i32
                                 proximity_in: if ec == 320u16 { ev != 0i32 } else { true }
                                 tip_down: if ec == 330u16 { ev != 0i32 } else { false }
                             })
-                        } else if ev == 0i32 || ev == 1i32 {
-                            out.push(.Key { keycode: ec.to_u32(), pressed: ev == 1i32 })
                         }
-                    } else if et == 2u16 {
-                        // EV_REL (mouse motion)
-                        if ec == 0u16 { out.push(.PointerMotionRel { dx: ev, dy: 0i32 }) }
-                        else if ec == 1u16 { out.push(.PointerMotionRel { dx: 0i32, dy: ev }) }
                     } else if et == 3u16 {
                         // EV_ABS (stylus / touch coordinates, pressure & tilt)
                         if ec == 0u16 {
@@ -662,9 +843,6 @@ pub fn DisplayBackend.poll_events(mut b: DisplayBackend, mut out: Vec<BackendEve
                         } else if ec == 27u16 {
                             out.push(.TabletAxis { x_fixed: -1i32, y_fixed: -1i32, pressure: 0u32, tilt_x: 0i32, tilt_y: ev * 1000i32, proximity_in: true, tip_down: false })
                         }
-                    } else if et == 5u16 && ec == 0u16 {
-                        // EV_SW + SW_LID
-                        out.push(.LidSwitch { closed: ev != 0i32 })
                     }
                     continue()
                 }
@@ -697,6 +875,9 @@ pub fn DisplayBackend.close(mut b: DisplayBackend) needs { osmund_wm.os_unix.Pos
     }
     b.evdev_fds.clear()
     b.evdev_ids.clear()
+    b.devices.clear()
+    if b.hotplug_fd >= 0i32 { osmund_wm.os_unix.close_raw_fd(b.hotplug_fd) }
+    b.hotplug_fd = -1i32
     // Last: logind then hands the console back
     b.seat.close()
     b.nested.close()

@@ -71,6 +71,12 @@ class Hands(Painter):
         self.req(self.mouse, 1, struct.pack("<5I", 0, x, y, W, H))
         self.roundtrip()
 
+    def scroll(self, steps: int) -> None:
+        self.req(self.mouse, 5, struct.pack("<I", 0))
+        self.req(self.mouse, 7, struct.pack("<IIii", 0, 0, steps * 15 * 256, steps))
+        self.req(self.mouse, 4)
+        self.roundtrip()
+
     def keymap(self, text: bytes) -> None:
         fd = os.memfd_create("keymap")
         os.write(fd, text)
@@ -181,6 +187,14 @@ def main() -> int:
             check("the window underneath has the pointer back", bool(app.got(app.pointer, 2)), app.events[-5:])
 
             app.clear()
+            hands.scroll(2)
+            hands.scroll(-1)
+            steps = [struct.unpack("<Ii", b) for b in app.got(app.pointer, 8)]
+            px = [struct.unpack("<IIi", b)[1:] for b in app.got(app.pointer, 4)]
+            check("a virtual wheel scrolls the app", steps == [(0, 2), (0, -1)] and px == [(0, 30 * 256), (0, -15 * 256)], (steps, px))
+            check("and the virtual mouse survives it", hands.roundtrip() and hands.error is None, hands.error)
+
+            app.clear()
             hands.keymap(OWN_CODES)
             hands.key(1)
             maps, keys = app.got(app.keyboard, 0), app.got(app.keyboard, 3)
@@ -241,6 +255,27 @@ def main() -> int:
             check("and `done` last", order[-1:] == [(out, 2)], order)
             check("an idle bar gets its new width", [c[1:] for c in word(ls, 0)] == [(W // 2, 24)], word(ls, 0))
             check("and its new scale", word(fs, 0) == [(240,)], word(fs, 0))
+            # Scrolling through an osmund-wm running in a window of this one
+            os.mkdir(f"{rt}/in", 0o700)
+            nest = subprocess.Popen([WM, "--backend", "wayland"], env={**env, "XDG_RUNTIME_DIR": f"{rt}/in", "WAYLAND_DISPLAY": path}, stdout=subprocess.PIPE, text=True)
+            try:
+                inner = App(f"{rt}/in/" + re.search(r"socket=(\S*)", nest.stdout.readline()).group(1))
+                inner.setup()
+                w2 = inner.toplevel()
+                inner.show(w2, inner.shm_buffer(8, 8, 1, lambda x, y: 0xFF402030), 8, 8, dst=(300, 300))
+                got = []
+                for i in range(40):  # until its window is up under the pointer
+                    hands.move(*[(W * k // 8, H // 2 + i) for k in (2, 6)][i % 2])
+                    hands.scroll(3)
+                    got = [struct.unpack("<Ii", b) for b in inner.got(inner.pointer, 8)]
+                    if got:
+                        break
+                    time.sleep(0.1)
+                check("and scrolling reaches apps in a nested session", got[:1] == [(0, 3)], got)
+                inner.s.close()
+            finally:
+                nest.send_signal(signal.SIGTERM)
+                nest.wait(5)
             late = App(path)
             late.setup()
             o2 = late.bind("wl_output", 4)

@@ -13,6 +13,7 @@ priv const TOK_IPC2_LISTEN: u64 = 3u64
 priv const TOK_BACKEND_WL: u64 = 4u64
 priv const TOK_SYNC: u64 = 5u64
 priv const TOK_SEAT: u64 = 6u64
+priv const TOK_HOTPLUG: u64 = 7u64
 priv const TOK_EVDEV_BASE: u64 = 100u64
 priv const TOK_CLIENT_BASE: u64 = 1000u64
 
@@ -472,6 +473,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 if disp.nested.sock_fd >= 0i32 {
                     std.sys.Poll.register(mut poller, disp.nested.sock_fd, std.sys.Token { raw: TOK_BACKEND_WL }, read_interest)?
                 }
+                if disp.hotplug_fd >= 0i32 {
+                    std.sys.Poll.register(mut poller, disp.hotplug_fd, std.sys.Token { raw: TOK_HOTPLUG }, read_interest)?
+                }
                 if disp.seat.fd >= 0i32 {
                     std.sys.Poll.register(mut poller, disp.seat.fd, std.sys.Token { raw: TOK_SEAT }, read_interest)?
                 }
@@ -506,6 +510,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 move hypr_cfg,
             )
             comp.drm_handle = disp.drm_handle
+            srv.set_touch_capability(disp.has_touchscreen())
             // auto: the GPU for a real or nested screen; a headless session stays small and needs no driver
             let want_gpu = cli.renderer == "gpu" || cli.renderer == "software" || (cli.renderer == "auto" && disp.kind != .Headless)
             if want_gpu {
@@ -621,6 +626,20 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                         }
                     } else if tok == TOK_IPC2_LISTEN {
                         ipc.accept_event_subscribers()
+                    } else if tok == TOK_HOTPLUG {
+                        new_fds.clear()
+                        gone_fds.clear()
+                        disp.rescan_input(mut new_fds, mut gone_fds)
+                        for fi in 0..gone_fds.len() {
+                            try { std.sys.Poll.deregister(mut poller, gone_fds[fi])? } catch { _ => {} }
+                            osmund_wm.os_unix.close_raw_fd(gone_fds[fi])
+                        }
+                        for fi in 0..new_fds.len() {
+                            try {
+                                std.sys.Poll.register(mut poller, new_fds[fi], std.sys.Token { raw: TOK_EVDEV_BASE }, read_interest)?
+                            } catch { _ => {} }
+                        }
+                        srv.set_touch_capability(disp.has_touchscreen())
                     } else if tok == TOK_SEAT {
                         let changed = false
                         if !disp.poll_seat(mut new_fds, mut gone_fds, mut changed) {
@@ -656,8 +675,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                     }
                 }
 
-                if poll_backend {
+                if poll_backend || !disp.owed.is_empty() {
+                    disp.settings = comp.input_settings()
                     disp.poll_events(mut backend_evs)
+                    for fi in 0..disp.dead_fds.len() {
+                        try { std.sys.Poll.deregister(mut poller, disp.dead_fds[fi])? } catch { _ => {} }
+                        osmund_wm.os_unix.close_raw_fd(disp.dead_fds[fi])
+                    }
+                    disp.dead_fds.clear()
                     for bi in 0..backend_evs.len() {
                         comp.handle_backend_event(mut srv, mut ipc, backend_evs[bi])
                     }
