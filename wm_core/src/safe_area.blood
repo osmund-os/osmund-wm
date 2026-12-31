@@ -292,15 +292,17 @@ priv fn split_json_objects(arr_body: str, mut out: Vec<str>) {
     }
 }
 
-/// Extracts the `[...]` array body following `"key":`.
+/// Extracts the `[...]` array body immediately following `"key":`.
 priv fn extract_array_body(text: str, key: str) -> Option<str> {
     let needle = "\"${key}\""
     let pos = text.find(needle) ?? text.len()
     if pos >= text.len() { return .None }
     let rest = text[pos + needle.len()..text.len()]
-    let lb = rest.find("[") ?? rest.len()
-    if lb >= rest.len() { return .None }
-    let sub = rest[lb + 1u64..rest.len()]
+    let col = rest.find(":") ?? rest.len()
+    if col >= rest.len() { return .None }
+    let after = rest[col + 1u64..rest.len()].trim()
+    if !after.starts_with("[") { return .None }
+    let sub = after[1u64..after.len()]
     let b: [u8] = sub
     let depth = 1i32
     let in_str = false
@@ -323,8 +325,41 @@ priv fn extract_array_body(text: str, key: str) -> Option<str> {
     .None
 }
 
+/// Extracts the `{...}` object body immediately following `"key":`.
+priv fn extract_object_body(text: str, key: str) -> Option<str> {
+    let needle = "\"${key}\""
+    let pos = text.find(needle) ?? text.len()
+    if pos >= text.len() { return .None }
+    let rest = text[pos + needle.len()..text.len()]
+    let col = rest.find(":") ?? rest.len()
+    if col >= rest.len() { return .None }
+    let after = rest[col + 1u64..rest.len()].trim()
+    if !after.starts_with("{") { return .None }
+    let sub = after[1u64..after.len()]
+    let b: [u8] = sub
+    let depth = 1i32
+    let in_str = false
+    let esc = false
+    for i in 0..b.len() {
+        let c = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+            continue
+        }
+        if c == 34u8 { in_str = true; continue }
+        if c == 123u8 { depth += 1i32 }
+        else if c == 125u8 {
+            depth -= 1i32
+            if depth == 0i32 { return .Some(sub[0u64..i].clone()) }
+        }
+    }
+    .None
+}
+
 priv fn parse_one_monitor(obj: str) -> MonitorSafeArea {
-    let mon = json_val(obj, "monitor") ?? (json_val(obj, "output") ?? (json_val(obj, "name") ?? "*"))
+    let mon = json_val(obj, "monitor") ?? (json_val(obj, "display") ?? (json_val(obj, "output") ?? (json_val(obj, "name") ?? "*")))
     let ins = EdgeInsets {
         top: std.num.max(json_i32(obj, "top", 0i32), 0i32)
         bottom: std.num.max(json_i32(obj, "bottom", 0i32), 0i32)
@@ -370,11 +405,27 @@ pub fn parse_safe_areas_json(text: str) -> SafeAreaConfig {
         }
         return cfg
     }
+    if extract_object_body(text, "monitors") is .Some(mbody) {
+        let mobjs: Vec<str> = Vec.new()
+        split_json_objects(mbody, mut mobjs)
+        for i in 0..mobjs.len() {
+            cfg.monitors.push(parse_one_monitor(mobjs[i]))
+        }
+        return cfg
+    }
     if extract_array_body(text, "outputs") is .Some(obody) {
         let oobjs: Vec<str> = Vec.new()
         split_json_objects(obody, mut oobjs)
         for i in 0..oobjs.len() {
             cfg.monitors.push(parse_one_monitor(oobjs[i]))
+        }
+        return cfg
+    }
+    if extract_object_body(text, "displays") is .Some(dbody) {
+        let dobjs: Vec<str> = Vec.new()
+        split_json_objects(dbody, mut dobjs)
+        for i in 0..dobjs.len() {
+            cfg.monitors.push(parse_one_monitor(dobjs[i]))
         }
         return cfg
     }
