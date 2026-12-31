@@ -1,5 +1,13 @@
 # `osmund-wm` — Hyprland 0.53 Port in Zero-Unsafe Bloodlang + Thin C OS Shims (Linux & Windows)
 
+> [!WARNING]
+> **Alpha: do not use `osmund-wm` as your real Linux login session yet.** Running it nested in a window (`--backend wayland`) or headless is fine. When it runs directly on hardware (`--backend drm`, which is what `osmund-wm.desktop` starts, or `--backend auto` from a text console):
+>
+> - what you type, including passwords, may also reach the text console underneath
+> - if it can't open the screen, it keeps running with a black screen instead of exiting
+> - touchpads don't move the pointer, and scrolling doesn't work
+> - suspend, switching consoles, plugging in devices or monitors, and more than one monitor aren't handled yet
+
 **`osmund-wm`** is the official window manager of **[OSmund](https://osmund.uk)** ([`osmund-os/osmund`](https://github.com/osmund-os/osmund)) — a standalone Hyprland 0.53.x port built with a **pure zero-`unsafe` Bloodlang (`v0.0.26`) core** (`wm_core`, `wm`, `wm_win`, `wm_mcp`, `28,227` LOC including tests) paired with **thin C OS/kernel-UAPI shims** (`1,705` LOC C total for Linux POSIX/DRM/evdev/DMABUF, Win32/DWM, and MCP AF_UNIX/TCP), running natively on **BOTH Linux AND Windows 10/11** from a single shared pure-Bloodlang engine (`wm_core`) with **zero third-party shared libraries**.
 
 - **Website:** <https://osmund.uk>
