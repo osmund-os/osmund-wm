@@ -105,6 +105,7 @@ priv struct ManagedWin {
     pseudo: bool
     pinned: bool
     hidden_by_wm: bool
+    mode_float: bool                 // floats only because the layout is Freedom / MorphGlass
     group_id: u32
     rect: osmund_wm_core.layout.Rect
 }
@@ -137,6 +138,7 @@ priv struct WinCompositor {
     takeover: osmund_wm_core.semantic.TakeoverGate
     safe_areas: osmund_wm_core.safe_area.SafeAreaConfig
     snap_preview: osmund_wm_core.layout_preset.SnapPreviewState
+    applied_layout: str
     morphglass: osmund_wm_core.morphglass.MorphGlassEngine
     plugins: osmund_wm_core.plugin_host.PluginHost
     layout_runs: u64
@@ -188,6 +190,7 @@ priv fn WinCompositor.new(
         takeover: osmund_wm_core.semantic.TakeoverGate.new()
         safe_areas: osmund_wm_core.safe_area.SafeAreaConfig.empty()
         snap_preview: osmund_wm_core.layout_preset.SnapPreviewState.inactive()
+        applied_layout: ""
         morphglass: osmund_wm_core.morphglass.MorphGlassEngine.default_engine()
         plugins: osmund_wm_core.plugin_host.PluginHost.new()
         layout_runs: 0u64
@@ -351,6 +354,7 @@ priv fn WinCompositor.sync_live_windows(mut c: WinCompositor) needs { Win32Platf
                 pseudo: false
                 pinned: eval.pinned
                 hidden_by_wm: false
+                mode_float: is_float && !eval.floating && !eval.pinned
                 group_id: 0u32
                 rect: cur_r
             })
@@ -384,7 +388,83 @@ priv fn WinCompositor.sync_live_windows(mut c: WinCompositor) needs { Win32Platf
     if changed { c.recompute_and_apply() }
 }
 
+/// Layouts where windows float freely (`supports_morphglass` modes).
+priv fn is_free_layout(name: str) -> bool {
+    osmund_wm_core.layout_preset.supports_morphglass(name)
+}
+
+/// Applies a layout change to windows that are already open: Freedom and MorphGlass release tiled
+/// windows where they stand, and going back to tiling takes back only those windows.
+priv fn WinCompositor.reconcile_layout(mut c: WinCompositor) needs { Win32Platform } {
+    if c.applied_layout == c.config.layout_name { return }
+    let was_free = is_free_layout(c.applied_layout)
+    let free = is_free_layout(c.config.layout_name)
+    c.applied_layout = c.config.layout_name.clone()
+    if was_free == free { return }
+    if !free { c.morphglass.clear() }
+    let work = c.primary_work_area()
+    for i in 0..c.windows.len() {
+        let w = c.windows[i]
+        let wid = w.win_id
+        let ws = w.workspace.to_u64()
+        if ws >= WS_COUNT { continue }
+        if free && !w.floating {
+            let _ = c.ws_trees[ws].remove_window(wid)
+            let _ = c.ws_masters[ws].remove_window(wid)
+            c.windows[i].floating = true
+            c.windows[i].mode_float = true
+        } else if !free && w.floating && w.mode_float {
+            c.windows[i].floating = false
+            c.windows[i].mode_float = false
+            let _ = c.ws_trees[ws].insert_window(wid, 0u32, work)
+            c.ws_masters[ws].insert_window(wid)
+        }
+    }
+}
+
+/// Reads what the user picked in the OSmund menu: edge snapping and the window layout.
+priv fn WinCompositor.load_window_prefs(mut c: WinCompositor) needs { std.sys.Fs } {
+    let dirs: [str; 2] = ["${c.home_dir}/.config/osmund", "${c.home_dir}/.config/obuntu"]
+    for i in 0..dirs.len() {
+        if read_text_or_empty("${dirs[i]}/window-gestures.json") is .Some(t) {
+            let flat = t.replace(" ", "")
+            if flat.contains("\"edge_snap\":false") { c.config.aero_snap_enabled = false }
+            break
+        }
+    }
+    for i in 0..dirs.len() {
+        if read_text_or_empty("${dirs[i]}/window-layout.conf") is .Some(t) {
+            if menu_layout(t) is .Some(name) {
+                c.config.layout_name = name
+                break
+            }
+        }
+    }
+}
+
+priv fn read_text_or_empty(p: str) -> Option<str> needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(p)? } catch { _ => false }
+    if !exists { return .None }
+    try { .Some(std.sys.Fs.read_text(p)?) } catch { _ => .None }
+}
+
+/// `# obuntu-layout: <name>` is written by the menu. Layout packages rewrite the file without it,
+/// so an older menu pick never overrides a package chosen later.
+priv fn menu_layout(text: str) -> Option<str> {
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if !l.starts_with("# obuntu-layout:") { continue }
+        let v = l[16u64..l.len()].trim()
+        if v == "tiling" { return .Some("dwindle") }
+        if v == "stacked" { return .Some("master") }
+        if osmund_wm_core.layout_preset.is_valid_wm_mode(v) { return .Some(v) }
+    }
+    .None
+}
+
 priv fn WinCompositor.recompute_and_apply(mut c: WinCompositor) needs { Win32Platform } {
+    c.reconcile_layout()
     let t0 = std.perf.now_ns()
     let work = c.primary_work_area()
     let wi = c.ws_idx()
@@ -734,6 +814,7 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
         c.safe_areas = osmund_wm_core.safe_area.load_safe_areas(c.home_dir)
         c.morphglass.set_config(osmund_wm_core.morphglass.load_morphglass_config(c.home_dir))
         c.config = move fresh
+        c.load_window_prefs()
         c.recompute_and_apply()
         return "ok"
     }
@@ -1423,6 +1504,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         Win32Platform.install_ctrl_handler()
         let comp = WinCompositor.new(move hcfg, cfg_path, home, dry_run)
         comp.refresh_monitors()
+        comp.load_window_prefs()
+        comp.recompute_and_apply()
         comp.sync_live_windows()
         comp.register_config_hotkeys()
 
@@ -1945,19 +2028,19 @@ test "WinCompositor supports all 15 dead-zone-safe snap zones, j/snappreview, an
             comp.windows.push(ManagedWin {
                 win_id: 1u32, hwnd: 101u64, pid: 1001u32, workspace: 1u32
                 title: "One", class_name: "Terminal", floating: true, minimized: false
-                fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, group_id: 0u32
+                fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, mode_float: false, group_id: 0u32
                 rect: osmund_wm_core.layout.Rect { x: 200i32, y: 100i32, w: 640i32, h: 600i32 }
             })
             comp.windows.push(ManagedWin {
                 win_id: 2u32, hwnd: 102u64, pid: 1002u32, workspace: 1u32
                 title: "Two", class_name: "Editor", floating: true, minimized: false
-                fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, group_id: 0u32
+                fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, mode_float: false, group_id: 0u32
                 rect: osmund_wm_core.layout.Rect { x: 1000i32, y: 100i32, w: 420i32, h: 300i32 }
             })
             comp.windows.push(ManagedWin {
                 win_id: 3u32, hwnd: 103u64, pid: 1003u32, workspace: 1u32
                 title: "Three", class_name: "Browser", floating: true, minimized: false
-                fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, group_id: 0u32
+                fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, mode_float: false, group_id: 0u32
                 rect: osmund_wm_core.layout.Rect { x: 1000i32, y: 500i32, w: 420i32, h: 298i32 }
             })
             comp.focused_win = 3u32
@@ -2025,7 +2108,7 @@ test "Real mouse drags snap to every edge and corner, and ignore clicks, Esc and
             comp.windows.push(ManagedWin {
                 win_id: 1u32, hwnd: 201u64, pid: 1u32, workspace: comp.ws_idx().to_u32()
                 title: "Drag", class_name: "App", floating: false, minimized: false
-                fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, group_id: 0u32
+                fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, mode_float: false, group_id: 0u32
                 rect: home
             })
             let wsi = comp.ws_idx()
@@ -2085,6 +2168,61 @@ test "Real mouse drags snap to every edge and corner, and ignore clicks, Esc and
             // A window the WM does not manage is left alone.
             comp.drag_end(DragSample { hwnd: 999u64, start: home, cur: free, cx: l, cy: my, mods: 0u32, kind: DRAG_KIND_MOVE })
             assert comp.pump_drag() == false
+            }
+        }
+    }
+}
+
+priv fn write_test_pref(name: str, text: str) -> bool needs { std.sys.Fs } {
+    let raw: [u8] = text
+    let b: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() { b.push(raw[i]) }
+    try {
+        std.sys.Fs.make_dir_all("/home/winprefs/.config/obuntu")?
+        std.sys.Fs.write("/home/winprefs/.config/obuntu/$name", b)?
+        true
+    } catch { _ => false }
+}
+
+test "Changing layout applies to open windows, and the menu's choice survives a reload" {
+    let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+    provide { std.sys.MemFs } {
+        provide { std.sys.SystemEnv } {
+            provide { Win32Platform } {
+            let comp = WinCompositor.new(move cfg, "", "/home/winprefs", true)
+            comp.refresh_monitors()
+            let ws = comp.ws_idx()
+            for i in 1..=2u32 {
+                comp.windows.push(ManagedWin {
+                    win_id: i, hwnd: 300u64 + i.to_u64(), pid: i, workspace: ws.to_u32()
+                    title: "W", class_name: "App", floating: i == 2u32, minimized: false
+                    fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, mode_float: false, group_id: 0u32
+                    rect: osmund_wm_core.layout.Rect { x: 300i32, y: 200i32, w: 500i32, h: 400i32 }
+                })
+            }
+            let _ = comp.ws_trees[ws].insert_window(1u32, 0u32, comp.primary_work_area())
+            comp.ws_masters[ws].insert_window(1u32)
+            comp.recompute_and_apply()
+
+            // Tiling -> MorphGlass frees the tiled window; back to tiling takes back only that one.
+            assert comp.handle_ipc("keyword general:layout morphglass") == "ok"
+            assert comp.windows[0u64].floating && comp.ws_trees[ws].window_count == 0u32
+            assert comp.handle_ipc("keyword general:layout freedom") == "ok"
+            assert comp.windows[0u64].floating
+            assert comp.handle_ipc("keyword general:layout dwindle") == "ok"
+            assert !comp.windows[0u64].floating && comp.ws_trees[ws].window_count == 1u32
+            assert comp.windows[1u64].floating
+
+            assert write_test_pref("window-layout.conf", "# obuntu-layout: morphglass\ngeneral {\n    layout = floating\n}\n")
+            assert write_test_pref("window-gestures.json", "{\n  \"shake_minimize\": true,\n  \"edge_snap\": false\n}")
+            assert comp.handle_ipc("reload") == "ok"
+            assert comp.config.layout_name == "morphglass" && !comp.config.aero_snap_enabled
+            assert comp.windows[0u64].floating
+            // A layout package rewrites the file without the marker: the old pick must not win.
+            assert write_test_pref("window-layout.conf", "# Managed by OSmund ShellLayoutAdapter\ngeneral {\n    layout = dwindle\n}\n")
+            assert write_test_pref("window-gestures.json", "{\"edge_snap\":true}")
+            assert comp.handle_ipc("reload") == "ok"
+            assert comp.config.layout_name == "dwindle" && comp.config.aero_snap_enabled
             }
         }
     }
