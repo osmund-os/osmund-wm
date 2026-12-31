@@ -97,6 +97,9 @@ def sleeps_and_wakes() -> None:
         typed = lambda: vm.serial(f"/run/busybox cat /run/user/{UID}/typed").strip()  # noqa: E731
         eventually(lambda: (vm.type("x\n"), time.sleep(0.5), "x" in typed())[-1], 60)
         time.sleep(0.5)
+        # /usr is a shared folder too: a program that touched a page of its own file for the first time after waking would
+        # hang on it. Read every file they have mapped into memory first.
+        vm.run("for p in $(pidof osmund-wm foot cat dbus-daemon systemd-logind); do busybox awk '$6 ~ /^\\// {print $6}' /proc/$p/maps; done | sort -u | while read -r f; do [ -f \"$f\" ] && cat \"$f\" >/dev/null; done")
         before, after = vm.dir / "before.png", vm.dir / "after.png"
         vm.screenshot(before)
         # The serial line is off while asleep and loses what is sent to it, so the machine says when it is back
@@ -120,7 +123,8 @@ def sleeps_and_wakes() -> None:
             return typed().endswith("awake")
 
         ok = eventually(arrives, 20)
-        check("and typing works", ok, "" if ok else [typed(), vm.serial("/run/busybox dmesg | /run/busybox tail -15; /run/busybox ps | /run/busybox grep osmund; cat /proc/bus/input/devices | /run/busybox grep -A5 -i keyboard")])
+        check("and typing works", ok, "" if ok else [typed(), vm.serial(
+            "for p in $(/run/busybox pidof osmund-wm foot cat systemd-logind); do echo; /run/busybox head -c 60 /proc/$p/stat; echo; /run/busybox cat /proc/$p/stack; done; /run/busybox dmesg | /run/busybox tail -3")])
         check("and shows", eventually(lambda: not same()))
         shot(vm, "5-awake")
     except (TimeoutError, OSError) as e:
