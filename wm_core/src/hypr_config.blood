@@ -219,6 +219,8 @@ pub struct HyprConfig {
     pub vfr: bool
     pub vrr: i32
     pub focus_on_activate: bool
+    pub mouse_enables_dpms: bool
+    pub key_enables_dpms: bool
     pub cursor_no_warps: bool
     pub ai_mcp_enabled: bool
     // Collections
@@ -310,6 +312,8 @@ pub fn HyprConfig.default_osmund(kind: osmund_wm_core.theme.ThemeKind) -> HyprCo
         vfr: true
         vrr: 1i32
         focus_on_activate: true
+        mouse_enables_dpms: false
+        key_enables_dpms: false
         cursor_no_warps: true
         ai_mcp_enabled: false
         vars: Map.new()
@@ -927,6 +931,10 @@ priv fn apply_scoped_setting(mut cfg: HyprConfig, full_key: str, val: str) {
         cfg.vfr = parse_bool(val)
     } else if full_key == "misc:vrr" {
         cfg.vrr = (std.num.parse_i64(val) ?? cfg.vrr.to_i64()).to_i32()
+    } else if full_key == "misc:mouse_move_enables_dpms" {
+        cfg.mouse_enables_dpms = parse_bool(val)
+    } else if full_key == "misc:key_press_enables_dpms" {
+        cfg.key_enables_dpms = parse_bool(val)
     } else if full_key == "misc:focus_on_activate" {
         cfg.focus_on_activate = parse_bool(val)
     } else if full_key == "misc:ai_mcp_enabled" {

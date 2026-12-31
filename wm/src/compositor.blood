@@ -484,6 +484,18 @@ priv fn Compositor.notify_user_activity(
     let _ = c.idle_mgr.notify_activity(now_ns)
 }
 
+/// Switches the screen on or off. The main loop then switches the hardware. Whatever was being touched or held is let go
+/// first: with the screen off, nobody can see what a tap would do, so none reach an app.
+pub fn Compositor.set_dpms(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, mut ipc: osmund_wm.hypr_ipc.IpcServer, on: bool) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    for mi in 0..c.monitors.len() { c.monitors[mi].dpms = on }
+    if c.dpms_on == on { return }
+    if !on { c.handle_backend_event(mut srv, mut ipc, .TouchCancel) }
+    c.dpms_on = on
+    c.bg_dirty = true
+    c.damage_dirty = true
+    srv.send_output_power(on)
+}
+
 /// Evaluates all `ext_idle_notifier_v1` timers (zero work when no idle clients are connected!).
 pub fn Compositor.tick_idle(
     mut c: Compositor,
@@ -1467,6 +1479,18 @@ pub fn Compositor.handle_backend_event(
     ev: osmund_wm.backend.BackendEvent,
 ) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     let now_ms = (std.perf.now_ns() / 1_000_000u64).to_u32()
+    if !c.dpms_on {
+        let pointing = ev is .PointerMotionAbs { .. } || ev is .PointerMotionNorm { .. } || ev is .PointerMotionRel { .. }
+            || ev is .PointerScroll { .. } || ev is .PointerButton { pressed: true, .. }
+        let touching = ev is .TouchDown { .. }
+        if pointing || touching {
+            // Counts as activity, which is how an idle daemon knows to switch the screen back on
+            c.notify_user_activity(mut srv, std.perf.now_ns())
+            if c.config.mouse_enables_dpms && pointing { c.set_dpms(mut srv, mut ipc, true) }
+            return
+        }
+        if c.config.key_enables_dpms && ev is .Key { pressed: true, .. } { c.set_dpms(mut srv, mut ipc, true) }
+    }
     match ev {
         .CloseRequested => { c.running = false }
         .Configured => {
@@ -2469,6 +2493,7 @@ pub fn Compositor.handle_wl_action(
                 c.handle_backend_event(mut srv, mut ipc, .PointerMotionRel { dx: dx, dy: dy })
             }
         }
+        .SetOutputPower { on } => { c.set_dpms(mut srv, mut ipc, on) }
         .VirtualPointerButton { button, pressed } => {
             c.handle_backend_event(mut srv, mut ipc, .PointerButton { button: button, pressed: pressed })
         }
@@ -3099,7 +3124,7 @@ pub fn Compositor.composite_and_present(
         allow_tearing_config: c.config.allow_tearing
     })
     c.monitors[c.focused_monitor].vrr = scan_dec.vrr_active
-    if scan_dec.direct_scanout && c.drm_handle >= 0i32 && fs_win != 0u32 {
+    if scan_dec.direct_scanout && c.dpms_on && c.drm_handle >= 0i32 && fs_win != 0u32 {
         if srv.surface_dmabuf_info(fs_win) is .Some(dbi) {
             if osmund_wm.os_unix.PosixScm.drm_scanout_dmabuf(
                 c.drm_handle, dbi.dmabuf_fd, dbi.width.to_u32(), dbi.height.to_u32(), dbi.stride, dbi.format,
@@ -5024,15 +5049,15 @@ pub fn Compositor.run_dispatcher(
         let parts = arg.trim().split(" ")
         let op = if parts.len() >= 1u64 { parts[0u64].trim() } else { "toggle" }
         let mon_filter = if parts.len() >= 2u64 { parts[1u64].trim() } else { "" }
+        let known = mon_filter.is_empty()
+        for mi in 0..c.monitors.len() { if c.monitors[mi].name == mon_filter { known = true } }
+        if !known { return "no such monitor" }
         let want_on = if op == "on" { true } else if op == "off" { false } else { !c.dpms_on }
-        c.dpms_on = want_on
-        for mi in 0..c.monitors.len() {
-            if mon_filter.is_empty() || c.monitors[mi].name == mon_filter {
-                c.monitors[mi].dpms = want_on
-            }
+        if mon_filter.is_empty() || c.monitors[0u64].name == mon_filter {
+            c.set_dpms(mut srv, mut ipc, want_on)
+        } else {
+            for mi in 0..c.monitors.len() { if c.monitors[mi].name == mon_filter { c.monitors[mi].dpms = want_on } }
         }
-        c.bg_dirty = true
-        c.damage_dirty = true
         return "ok"
     }
     if disp == "renameworkspace" {

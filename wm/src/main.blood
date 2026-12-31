@@ -572,8 +572,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 let retry_rem = comp.retry.remaining_backoff_ns(now_ns)
                 let timeout_opt = osmund_wm_core.pipeline.PresentGate.poll_timeout_ns(
                     osmund_wm_core.pipeline.PollDemand {
-                        has_damage: comp.damage_dirty && !disp.paused
-                        anim_active: anim_active && !disp.paused
+                        has_damage: comp.damage_dirty && !disp.paused && comp.dpms_on
+                        anim_active: anim_active && !disp.paused && comp.dpms_on
                         retry_remaining_ns: retry_rem
                         vfr_enabled: comp.config.vfr
                     },
@@ -702,7 +702,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                     comp.vt_request = 0u32
                 }
 
-                if comp.damage_dirty && !disp.paused {
+                if comp.dpms_on == disp.screen_off {
+                    if !disp.set_screen(comp.dpms_on) {
+                        std.sys.Stdio.eprintln("osmund-wm: the display would not switch ${if comp.dpms_on { "on" } else { "off" }}")
+                        comp.set_dpms(mut srv, mut ipc, !comp.dpms_on)
+                    }
+                }
+                if comp.damage_dirty && !disp.paused && comp.dpms_on {
                     srv.hold_releases = comp.direct_scanout_active
                     comp.composite_and_present(mut srv)
                     // The new buffer is composited or queued for flip, so the ones it replaced are free

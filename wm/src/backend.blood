@@ -496,6 +496,8 @@ pub struct DisplayBackend {
     pub seat: osmund_wm.seat.Seat
     /// The screen belongs to another console, or logind has paused it: draw nothing.
     pub paused: bool
+    /// The screen is switched off (`dpms off`).
+    pub screen_off: bool
     pub nested: NestedWlClient
 }
 
@@ -518,6 +520,7 @@ pub fn DisplayBackend.headless(width: i32, height: i32) -> DisplayBackend {
         drm_id: (0u32, 0u32)
         seat: osmund_wm.seat.Seat.none()
         paused: false
+        screen_off: false
         nested: NestedWlClient.empty()
     }
 }
@@ -542,6 +545,7 @@ pub fn DisplayBackend.open_nested(host_socket_path: str, width: i32, height: i32
         drm_id: (0u32, 0u32)
         seat: osmund_wm.seat.Seat.none()
         paused: false
+        screen_off: false
             nested: move nc
         })
     }
@@ -602,6 +606,7 @@ pub fn DisplayBackend.open_drm(bus_address: str, session_id: str) -> Option<Disp
         drm_id: drm_id
         seat: move seat
         paused: false
+        screen_off: false
         nested: NestedWlClient.empty()
     }
     b.hotplug_fd = osmund_wm.os_unix.PosixScm.udev_monitor()
@@ -749,7 +754,7 @@ pub fn DisplayBackend.poll_seat(mut b: DisplayBackend, mut new_fds: Vec<i32>, mu
                     // Same open file as the one we hold, with DRM master back
                     b.paused = false
                     changed = true
-                    let _ = osmund_wm.os_unix.PosixScm.drm_restore(b.drm_handle)
+                    let _ = b.light_screen()
                 }
                 for i in 0..b.evdev_ids.len() {
                     if b.evdev_ids[i] == (major, minor) {
@@ -764,7 +769,7 @@ pub fn DisplayBackend.poll_seat(mut b: DisplayBackend, mut new_fds: Vec<i32>, mu
             }
             .Woke => {
                 if !b.paused {
-                    let _ = osmund_wm.os_unix.PosixScm.drm_restore(b.drm_handle)
+                    let _ = b.light_screen()
                     changed = true
                 }
             }
@@ -851,6 +856,22 @@ pub fn DisplayBackend.poll_events(mut b: DisplayBackend, mut out: Vec<BackendEve
     }
 }
 
+/// Puts the last frame on the screen, or keeps the screen dark if it is switched off: waking the machine or coming back
+/// from another console must not light it.
+priv fn DisplayBackend.light_screen(b: DisplayBackend) -> bool needs { osmund_wm.os_unix.PosixScm } {
+    if b.kind != .DrmKms || b.drm_handle < 0i32 { return true }
+    (if b.screen_off { osmund_wm.os_unix.PosixScm.drm_off(b.drm_handle) } else { osmund_wm.os_unix.PosixScm.drm_restore(b.drm_handle) }) != 0u32
+}
+
+/// Switches the screen on or off. While another console has the screen this only takes effect on return.
+/// Returns `false`, changing nothing, when the display refuses.
+pub fn DisplayBackend.set_screen(mut b: DisplayBackend, on: bool) -> bool needs { osmund_wm.os_unix.PosixScm } {
+    b.screen_off = !on
+    if b.paused || b.light_screen() { return true }
+    b.screen_off = on
+    false
+}
+
 pub fn DisplayBackend.present(mut b: DisplayBackend, pixels: [u32], w: i32, h: i32) -> osmund_wm_core.pipeline.DrawOutcome needs { osmund_wm.os_unix.PosixScm } {
     if pixels.is_empty() { return .SkippedUnchanged }
     match b.kind {
@@ -858,7 +879,7 @@ pub fn DisplayBackend.present(mut b: DisplayBackend, pixels: [u32], w: i32, h: i
         .NestedWayland => b.nested.present(pixels, w, h)
         .DrmKms => {
             if b.drm_handle < 0i32 { return .OutputLost }
-            if b.paused { return .SkippedUnchanged }
+            if b.paused || b.screen_off { return .SkippedUnchanged }
             let rc = osmund_wm.os_unix.PosixScm.drm_present(b.drm_handle, pixels, w.to_u32(), h.to_u32())
             if rc != 0u32 { .Presented } else { .BusyRetry }
         }
