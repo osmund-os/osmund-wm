@@ -52,10 +52,36 @@ pub extern service Win32Platform {
     fn install_event_hooks() -> u32 = "osw_win_install_event_hooks"
     fn uninstall_event_hooks() = "osw_win_uninstall_event_hooks"
     fn take_event_dirty() -> u32 = "osw_win_take_event_dirty"
+    fn poll_drag(mut hwnd_out: u64, mut out: [i32]) -> u32 = "osw_win_poll_drag"
+    fn get_visual_rect(hwnd: u64, mut out: [i32]) -> u32 = "osw_win_get_visual_rect"
+    fn unmaximize(hwnd: u64) = "osw_win_unmaximize"
+    fn qs_post(slot: u32, data: [u8]) = "osw_win_qs_post"
     fn get_dpi_for_window(hwnd: u64) -> u32 = "osw_win_get_dpi_for_window"
 }
 
 priv const WS_COUNT: u64 = 16u64
+
+// `Win32Platform.poll_drag` flags and drag kinds (keep in step with `csrc/win32_wm.c`).
+priv const DRAG_STARTED: u32 = 1u32
+priv const DRAG_ACTIVE: u32 = 2u32
+priv const DRAG_ENDED: u32 = 4u32
+priv const DRAG_KIND_MOVE: i32 = 1i32
+priv const DRAG_KIND_RESIZE: i32 = 2i32
+// Ignore jitter from a plain title-bar click.
+priv const DRAG_MIN_PX: i32 = 4i32
+priv const QS_SLOT_SNAP: u32 = 0u32
+
+/// One sample of a real mouse drag, in visible-frame screen pixels.
+@derive(Copy, Eq)
+priv struct DragSample {
+    hwnd: u64
+    start: osmund_wm_core.layout.Rect
+    cur: osmund_wm_core.layout.Rect
+    cx: i32
+    cy: i32
+    mods: u32
+    kind: i32
+}
 
 priv struct WinMonitor {
     id: u32
@@ -179,14 +205,19 @@ priv fn WinCompositor.ws_idx(c: WinCompositor) -> u64 {
 }
 
 priv fn WinCompositor.primary_work_area(c: WinCompositor) -> osmund_wm_core.layout.Rect {
+    for i in 0..c.monitors.len() {
+        if c.monitors[i].primary { return c.monitor_work_area(i) }
+    }
+    c.monitor_work_area(0u64)
+}
+
+/// Usable area of one monitor: its work area minus the Display Safe Area and the bar.
+priv fn WinCompositor.monitor_work_area(c: WinCompositor, idx: u64) -> osmund_wm_core.layout.Rect {
     let base = osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1040i32 }
     let mname = "DISPLAY-1"
-    for i in 0..c.monitors.len() {
-        if c.monitors[i].primary { base = c.monitors[i].work; mname = c.monitors[i].name.clone(); break }
-    }
-    if c.monitors.len() > 0u64 && base.w == 1920i32 && !c.monitors[0u64].primary {
-        base = c.monitors[0u64].work
-        mname = c.monitors[0u64].name.clone()
+    if idx < c.monitors.len() {
+        base = c.monitors[idx].work
+        mname = c.monitors[idx].name.clone()
     }
     let ins = c.safe_areas.insets_for(mname)
     if !ins.is_zero() {
@@ -200,6 +231,21 @@ priv fn WinCompositor.primary_work_area(c: WinCompositor) -> osmund_wm_core.layo
         c.config.layout_bar_left,
         c.config.layout_bar_right,
     )
+}
+
+/// Usable area of the monitor under (or nearest to) a screen point.
+priv fn WinCompositor.work_area_at(c: WinCompositor, px: i32, py: i32) -> osmund_wm_core.layout.Rect {
+    let best = 0u64
+    let best_d = -1i64
+    for i in 0..c.monitors.len() {
+        let m = c.monitors[i].work
+        let dx = (px - std.num.clamp(px, m.x, m.x + m.w - 1i32)).to_i64()
+        let dy = (py - std.num.clamp(py, m.y, m.y + m.h - 1i32)).to_i64()
+        let d = dx * dx + dy * dy
+        if best_d < 0i64 || d < best_d { best = i; best_d = d }
+    }
+    if c.monitors.is_empty() { return c.primary_work_area() }
+    c.monitor_work_area(best)
 }
 
 priv fn WinCompositor.refresh_monitors(mut c: WinCompositor) needs { Win32Platform } {
@@ -1394,9 +1440,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
             let hooks_ok = if !dry_run { Win32Platform.install_event_hooks() != 0u32 } else { false }
             let cmd_buf: [u8; 4096] = [0u8; 4096]
             let poll_tick = 0u32
+            let dragging = false
             while comp.running && Win32Platform.quit_requested() == 0u32 {
                 // Event-driven wait on IPC socket (0.0% idle CPU, instant <1ms wake on IPC!)
-                Win32Platform.wait_ipc(listen_sock, 40u32)
+                // While a window is being dragged, sample at ~120 Hz so previews keep up.
+                Win32Platform.wait_ipc(listen_sock, if dragging { 8u32 } else { 40u32 })
                 if listen_sock >= 0i64 {
                     loop () {
                         let c_sock: i64 = -1i64
@@ -1418,7 +1466,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
                     let _ = comp.run_dispatcher(d, a)
                 }
                 if hooks_ok {
-                    if Win32Platform.take_event_dirty() != 0u32 {
+                    let dirty = Win32Platform.take_event_dirty()
+                    let was_dragging = dragging
+                    dragging = comp.pump_drag()
+                    // Never re-tile under the user's hand; catch up once the drag ends.
+                    if !dragging && (dirty != 0u32 || was_dragging) {
                         comp.sync_live_windows()
                     }
                 } else {
@@ -1438,6 +1490,117 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     0u8
 }
 
+priv fn qs_wire(target: str, func: str, args_json: str) -> str {
+    "{\"target\":\"$target\",\"fn\":\"$func\",\"args\":[$args_json]}"
+}
+
+priv fn WinCompositor.set_snap_preview(mut c: WinCompositor, next: osmund_wm_core.layout_preset.SnapPreviewState) needs { Win32Platform } {
+    let prev = c.snap_preview
+    c.snap_preview = next
+    if c.dry_run { return }
+    if next.active == prev.active && (!next.active || next.rect == prev.rect) { return }
+    let wire = if next.active {
+        let lbl = osmund_wm_core.layout_preset.aero_snap_edge_label(next.edge)
+        qs_wire("snapPreview", "show", "\"${next.rect.x}\",\"${next.rect.y}\",\"${next.rect.w}\",\"${next.rect.h}\",\"$lbl\"")
+    } else {
+        qs_wire("snapPreview", "hide", "")
+    }
+    let raw: [u8] = wire
+    Win32Platform.qs_post(QS_SLOT_SNAP, raw)
+}
+
+/// Feeds one real mouse drag into the WM. Returns true while a drag is in progress.
+priv fn WinCompositor.pump_drag(mut c: WinCompositor) -> bool needs { Win32Platform } {
+    let hwnd: u64 = 0u64
+    let v: [i32; 12] = [0i32; 12]
+    let flags = Win32Platform.poll_drag(mut hwnd, mut v)
+    if flags == 0u32 { return false }
+    let s = DragSample {
+        hwnd: hwnd
+        start: osmund_wm_core.layout.Rect { x: v[0], y: v[1], w: v[2], h: v[3] }
+        cur: osmund_wm_core.layout.Rect { x: v[4], y: v[5], w: v[6], h: v[7] }
+        cx: v[8]
+        cy: v[9]
+        mods: v[10].to_u32()
+        kind: v[11]
+    }
+    if (flags & DRAG_ENDED) != 0u32 {
+        c.drag_end(s)
+        return false
+    }
+    c.drag_update(s)
+    true
+}
+
+/// A border drag resizes; a title-bar drag moves. Apps with custom frames report neither, so fall
+/// back to whether the size changed.
+priv fn drag_is_resize(s: DragSample) -> bool {
+    if s.kind == DRAG_KIND_RESIZE { return true }
+    if s.kind == DRAG_KIND_MOVE { return false }
+    s.cur.w != s.start.w || s.cur.h != s.start.h
+}
+
+/// False for a click, and for a drag cancelled with Esc (Windows puts the window back).
+priv fn drag_moved(s: DragSample) -> bool {
+    let dx = s.cur.x - s.start.x
+    let dy = s.cur.y - s.start.y
+    dx >= DRAG_MIN_PX || dx <= -DRAG_MIN_PX || dy >= DRAG_MIN_PX || dy <= -DRAG_MIN_PX
+        || s.cur.w != s.start.w || s.cur.h != s.start.h
+}
+
+priv fn WinCompositor.drag_update(mut c: WinCompositor, s: DragSample) needs { Win32Platform } {
+    let .Some(mi) = c.find_by_hwnd(s.hwnd) else { return }
+    let none = osmund_wm_core.layout_preset.SnapPreviewState.inactive()
+    if drag_is_resize(s) || !drag_moved(s) || !c.config.aero_snap_enabled {
+        c.set_snap_preview(none)
+        return
+    }
+    let next = c.eval_snap_preview_at(c.windows[mi].win_id, s.cx, s.cy, s.mods)
+    c.set_snap_preview(next)
+}
+
+priv fn WinCompositor.drag_end(mut c: WinCompositor, s: DragSample) needs { Win32Platform } {
+    // Decide from where the button was released, not from the last preview frame.
+    c.set_snap_preview(osmund_wm_core.layout_preset.SnapPreviewState.inactive())
+    let .Some(mi) = c.find_by_hwnd(s.hwnd) else { return }
+    let wid = c.windows[mi].win_id
+    if !drag_moved(s) { return }
+    if !drag_is_resize(s) && c.config.aero_snap_enabled {
+        let hit = c.eval_snap_preview_at(wid, s.cx, s.cy, s.mods)
+        if hit.active {
+            c.float_window(mi)
+            c.place_floating(mi, hit.rect)
+            return
+        }
+    }
+    if c.windows[mi].floating {
+        c.windows[mi].rect = s.cur
+    }
+}
+
+/// Takes a window out of the tiling tree so it keeps the rect it is given.
+priv fn WinCompositor.float_window(mut c: WinCompositor, mi: u64) needs { Win32Platform } {
+    if c.windows[mi].floating { return }
+    let wid = c.windows[mi].win_id
+    let ws = c.windows[mi].workspace.to_u64()
+    if ws < WS_COUNT {
+        let _ = c.ws_trees[ws].remove_window(wid)
+        let _ = c.ws_masters[ws].remove_window(wid)
+    }
+    c.windows[mi].floating = true
+    c.recompute_and_apply()
+}
+
+priv fn WinCompositor.place_floating(mut c: WinCompositor, mi: u64, r: osmund_wm_core.layout.Rect) needs { Win32Platform } {
+    c.windows[mi].rect = r
+    if c.morphglass.find_window_idx(c.windows[mi].win_id) is .Some(mwi) {
+        c.morphglass.windows[mwi].rect = r
+    }
+    if c.dry_run { return }
+    Win32Platform.unmaximize(c.windows[mi].hwnd)
+    Win32Platform.set_window_rect(c.windows[mi].hwnd, r.x, r.y, r.w, r.h)
+}
+
 priv fn WinCompositor.eval_snap_preview_at(
     c: WinCompositor,
     win_id: u32,
@@ -1445,7 +1608,7 @@ priv fn WinCompositor.eval_snap_preview_at(
     cy: i32,
     mods: u32,
 ) -> osmund_wm_core.layout_preset.SnapPreviewState {
-    let wa = c.primary_work_area()
+    let wa = c.work_area_at(cx, cy)
     if osmund_wm_core.layout_preset.detect_snap_zone_dead_zone_safe_with_mods(cx, cy, wa, 20i32, mods) is .Some(edge) {
         let sr = osmund_wm_core.layout_preset.aero_snap_rect(wa, edge, c.config.palette.gaps_in, c.config.palette.gaps_out)
         return osmund_wm_core.layout_preset.SnapPreviewState {
@@ -1844,6 +2007,84 @@ test "WinCompositor supports all 15 dead-zone-safe snap zones, j/snappreview, an
             assert comp.handle_ipc("j/morphglass").contains("\"members\":[1,2]")
             assert comp.handle_ipc("dispatch morphglass_clear") == "ok"
             assert comp.handle_ipc("j/morphglass isActive") == "false"
+            }
+        }
+    }
+}
+
+test "Real mouse drags snap to every edge and corner, and ignore clicks, Esc and border resizes" {
+    let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+    provide { std.sys.MemFs } {
+        provide { std.sys.SystemEnv } {
+            provide { Win32Platform } {
+            let comp = WinCompositor.new(move cfg, "", "/home/windrag", true)
+            comp.refresh_monitors()
+            assert comp.handle_ipc("dispatch safearea DISPLAY-1 28 0 160 0") == "ok"
+            let home = osmund_wm_core.layout.Rect { x: 700i32, y: 300i32, w: 500i32, h: 360i32 }
+            // Tiled on purpose: dragging a tiled window to an edge has to float it first.
+            comp.windows.push(ManagedWin {
+                win_id: 1u32, hwnd: 201u64, pid: 1u32, workspace: comp.ws_idx().to_u32()
+                title: "Drag", class_name: "App", floating: false, minimized: false
+                fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, group_id: 0u32
+                rect: home
+            })
+            let wsi = comp.ws_idx()
+            let _ = comp.ws_trees[wsi].insert_window(1u32, 0u32, comp.primary_work_area())
+            comp.focused_win = 1u32
+
+            let wa = comp.primary_work_area()
+            let l = wa.x + 2i32
+            let r = wa.x + wa.w - 2i32
+            let t = wa.y + 2i32
+            let b = wa.y + wa.h - 2i32
+            let mx = wa.x + wa.w / 2i32
+            let my = wa.y + wa.h / 2i32
+            // (cursor x, cursor y, modifiers) -> zone. x = 5 is inside the 160 px dead strip.
+            let xs: [i32; 14] = [l, 5i32, r, mx, mx, mx, l, r, l, r, l, r, mx, l]
+            let ys: [i32; 14] = [my, my, my, t, t, b, t, t, b, b, my, my, t, my]
+            let ms: [u32; 14] = [0u32, 0u32, 0u32, 0u32, osmund_wm_core.hypr_config.MOD_CTRL, 0u32, 0u32, 0u32, 0u32, 0u32, osmund_wm_core.hypr_config.MOD_SHIFT, osmund_wm_core.hypr_config.MOD_SHIFT, osmund_wm_core.hypr_config.MOD_SHIFT, osmund_wm_core.hypr_config.MOD_ALT]
+            let names: [str; 14] = ["left", "left", "right", "max", "top", "bottom", "tl", "tr", "bl", "br", "1/3", "third_right", "middlethird", "2/3"]
+            for i in 0..names.len() {
+                let s = DragSample {
+                    hwnd: 201u64, start: home
+                    cur: osmund_wm_core.layout.Rect { x: home.x + 60i32, y: home.y + 40i32, w: home.w, h: home.h }
+                    cx: xs[i], cy: ys[i], mods: ms[i], kind: DRAG_KIND_MOVE
+                }
+                comp.drag_update(s)
+                assert comp.snap_preview.active
+                comp.drag_end(s)
+                assert !comp.snap_preview.active && comp.windows[0u64].floating
+                let got = comp.windows[0u64].rect
+                assert comp.handle_ipc("dispatch aerosnap ${names[i]}") == "ok"
+                assert comp.windows[0u64].rect == got
+            }
+
+            // Away from every edge: the window stays exactly where it was dropped.
+            let free = osmund_wm_core.layout.Rect { x: 640i32, y: 340i32, w: 500i32, h: 360i32 }
+            let drop = DragSample { hwnd: 201u64, start: home, cur: free, cx: mx, cy: my, mods: 0u32, kind: DRAG_KIND_MOVE }
+            comp.drag_end(drop)
+            assert comp.windows[0u64].rect == free
+
+            // A click, or Esc during a drag, at the edge must not snap.
+            comp.drag_end(DragSample { hwnd: 201u64, start: free, cur: free, cx: l, cy: my, mods: 0u32, kind: DRAG_KIND_MOVE })
+            assert comp.windows[0u64].rect == free
+            // Resizing by the border up to the edge must not snap, even when the app hides the hit kind.
+            let wide = osmund_wm_core.layout.Rect { x: wa.x, y: 340i32, w: free.w + free.x - wa.x, h: 360i32 }
+            let kinds: [i32; 2] = [DRAG_KIND_RESIZE, 0i32]
+            for i in 0..kinds.len() {
+                let rs = DragSample { hwnd: 201u64, start: free, cur: wide, cx: l, cy: my, mods: 0u32, kind: kinds[i] }
+                comp.drag_update(rs)
+                assert !comp.snap_preview.active
+                comp.drag_end(rs)
+                assert comp.windows[0u64].rect == wide
+            }
+            // Edge snap switched off: nothing happens.
+            comp.config.aero_snap_enabled = false
+            comp.drag_end(DragSample { hwnd: 201u64, start: home, cur: free, cx: l, cy: my, mods: 0u32, kind: DRAG_KIND_MOVE })
+            assert comp.windows[0u64].rect == free
+            // A window the WM does not manage is left alone.
+            comp.drag_end(DragSample { hwnd: 999u64, start: home, cur: free, cx: l, cy: my, mods: 0u32, kind: DRAG_KIND_MOVE })
+            assert comp.pump_drag() == false
             }
         }
     }
