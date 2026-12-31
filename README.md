@@ -6,7 +6,7 @@
 - **Standalone Repository:** <https://github.com/osmund-os/osmund-wm>
 - **Canonical Config Paths (`--config auto`):** `~/.config/osmund/wm.conf` → `~/.config/osmund/hyprland.conf` → `/usr/share/osmund/hypr/hyprland.conf` → `~/.config/hypr/hyprland.conf` (1-to-1 Hyprland fallback)
 
-> **Low footprint ≠ slow:** By eliminating third-party C++ runtime stacks, hidden GC pauses, and redundant memory copies, `osmund-wm` ships as a **1.045 MB (`--opt z`) / 1.608 MB (`--opt 3`)** Linux binary (`libc.so.6` + `ld-linux` only) and **515 KB (`--opt z`) / 735 KB (`--opt 3`)** Windows binary, with **0.00% idle CPU**, **1.57–1.93 MB idle PSS** (`1.82–1.93 MB` with full 12-file / 224-bind `--config auto`), **~1.5 ms cold start**, **~1.10× comparable-payload median IPC speedup** vs live Hyprland 0.53.3, **63 default Wayland globals (`65` with `--experimental-dmabuf`)**, and **37 opt-in MCP tools / 11 resources**.
+> **Low footprint ≠ slow:** By eliminating third-party C++ runtime stacks, hidden GC pauses, and redundant memory copies, `osmund-wm` ships as a **1.05 MiB (`1.10 MB`, `--opt z`) / 1.61 MiB (`1.69 MB`, `--opt 3`)** Linux binary (`libc.so.6` + `ld-linux` only) and **515 KB (`--opt z`) / 735 KB (`--opt 3`)** Windows binary, with **0.00% idle CPU**, **1.57–1.93 MiB idle PSS** (`1.82–1.93 MiB` with full 12-file / 224-bind `--config auto`), **~3.11 ms wall (`813 µs` internal) cold start**, **~1.10× comparable-payload median IPC speedup** vs live Hyprland 0.53.3, **63 default Wayland globals (`65` with `--experimental-dmabuf`)**, and **37 opt-in MCP tools / 11 resources**.
 
 ---
 
@@ -18,17 +18,19 @@ Measured on **Ubuntu 26.04 LTS (`x86_64` AVX2)** against live system **Hyprland 
 | --- | ---: | ---: | ---: | --- |
 | **Unsafe Bloodlang (`std.Unsafe`)** | C++ manual pointers | **0** (CI-enforced; thin ~863 LOC C UAPI shim) | **0** (CI-enforced; thin ~492 LOC Win32 C shim) | Memory & FD safety in all WM/protocol logic |
 | **Third-party shared libs / DLLs** | **135** libs | **0** (`libc.so.6` + `ld-linux` only) | **0** (Windows OS + CRT DLLs only) | Zero dependency bloat / instant load |
-| **WM binary (`--opt z` / `--opt 3`)** | **9.97 MB** | **1.045 MB** (`--opt z`) / **1.608 MB** (`--opt 3`) | **515 KB** / **735 KB** | **6× – 9.5× smaller (Linux)** |
-| **MCP server binary (37 tools / 11 res)** | N/A | **790.4 KB** | **680.5 KB** | Native Bloodlang `mcp.stdio` + C IPC shim |
+| **WM binary (`--opt z` / `--opt 3`)** | **9.97 MiB** | **1.05 MiB (`1.10 MB`, `--opt z`)** / **1.61 MiB (`1.69 MB`, `--opt 3`)** | **515 KB** / **735 KB** | **6× – 9.5× smaller (Linux)** |
+| **MCP server binary (37 tools / 11 res)** | N/A | **790.4 KB** (`0.77 MiB`) | **680.5 KB** | Native Bloodlang `mcp.stdio` + C IPC shim |
 | **Idle CPU (1s VFR / event wait)** | — | **0.00%** | **0.00%** | Zero background wakeups when idle |
 | **Active CPU (5-client burst)** | — | **~10–16%** | Event-driven `select()` | Minimal active CPU budget |
-| **Idle RAM** | **24–140 MB PSS** (`9–94 MB` dirty) | **1.57–1.93 MB PSS** (`1.82–1.93 MB` w/ `--config auto`, 224 binds) | **2.67 MB Private** (`6.68 MB` WS) | **13× – 75× lower RAM** |
-| **10 Wayland clients RAM (`--no-fb`)** | — | **1.93–1.95 MB PSS** (`420 KB` dirty) | — | **~15 KB per client** |
-| **Cold Startup (unloaded system)** | ~400–1,200+ ms | **~1.5 ms wall** (`~410 µs` internal) | **4.71 ms internal** (`35.3 ms` wall) | Sub-millisecond internal boot |
+| **Idle RAM** | **24–140 MiB PSS** (`9–94 MiB` dirty) | **1.57–1.93 MiB PSS** (`1.82–1.93 MiB` w/ `--config auto`, 224 binds) | **2.67 MB Private** (`6.68 MB` WS) | **13× – 75× lower RAM** |
+| **10 Wayland clients RAM (`--no-fb`)** | — | **1.93–1.95 MiB PSS** (`420 KB` dirty) | — | **~15 KB per client** |
+| **Cold Startup** | ~400–1,200+ ms | **3.11 ms wall** (`813 µs` internal) | **2.16 ms internal** (`16.36 ms` wall) | Sub-millisecond internal boot |
 | **13-file `hyprland.conf` cold load** | ~400–1,200+ ms | **~1.2 ms internal** (226 binds, 21 rules) | Shared `wm_core` parser | Full real config boot |
-| **Layout Recompute p50 (`1/5/10/50`w)** | — | **35 / 106 / 194 / 900 ns** | **100 / 200 / 300 / 1,400 ns** | `@budget(max_heap_allocs: 0)` |
-| **5-Client 1080p Animated Frame Avg** | — | **~1.6 ms** (unloaded, >600 FPS) | Native DWM composition | Zero-dst-read AVX2 SIMD |
-| **AVX2 Clear / Partial `946×24` / Half-Tile** | — | **315 µs** / **6.7 µs** / **458 µs** | **935 µs** / **5.40 µs** / **657 µs** | Software AVX2 CPU pipeline |
+| **Layout Recompute p50 (`1/5/10/50`w)** | — | **63 / 227 / 350 / 1,653 ns** | **44 / 84 / 142 / 550 ns** | `@budget(max_heap_allocs: 0)` |
+| **5-Client 1080p Animated Frame Avg** | — | **~1.6 ms** (>600 FPS) | Native DWM composition | Zero-dst-read AVX2 SIMD |
+| **AVX2 Clear / Partial `946×24` / Half-Tile** | — | **690 µs** / **6.0 µs** / **621 µs** | **380 µs** / **2.40 µs** / **300 µs** | Software AVX2 CPU pipeline |
+| **Dual-Kawase Blur (`400×64`) / Outside-Reach Skip** | — | **8.90 ms** / **234 ns** (`0 B` idle pool) | Shared `wm_core` engine | Lazy 0B pool + 8-rect damage |
+| **Native MCP `ui_observe + ui_click` (in-proc)** | N/A | **2.20 µs** (`118 µs` live stdio RTT) | TCP loopback (`37` tools) | Opt-in default OFF |
 | **20-Client Churn FD Leaks** | — | **`7 → 7` FDs (`0` leaks)**, `+24 KB` | Guaranteed HWND restore on exit | Zero resource leaks |
 
 See [`BENCHMARK.md`](BENCHMARK.md) for the complete breakdown & real-app E2E matrix.
@@ -77,8 +79,8 @@ Every push and pull request runs a full **Dual-OS CI/CD pipeline**:
 
 | Package | Bloodlang Core (0 `std.Unsafe`) | Thin C OS / Kernel-UAPI Shim |
 | --- | --- | --- |
-| [`wm_core`](wm_core/package.blood) | 100% OS-agnostic pure safe Bloodlang engine (`layout`, `layout_preset`, `safe_area`, `semantic`, `ai_diagnostics`, `backdrop_blur`, `pipeline`, `headless_harness`, `regex`, `hypr_config`, `mods`, `theme`, `anim`, `input`, `input_stack`, `dmabuf`, `surface_tree`, `protocols_live`, `effects`, `plugin_host`, `xwayland`, `render`). | None (pure Bloodlang) |
-| [`wm`](wm/package.blood) | Linux Wayland/DRM/evdev compositor (`osmund-wm`), **65** Wayland globals (full live protocols + lightweight compatibility globals), `/usr/bin/hyprctl` (18/18 JSON queries) & `.socket2.sock`, nested Wayland backend. | [`wm/csrc/scm_rights.c`](wm/csrc/scm_rights.c) (~863 LOC): POSIX `SCM_RIGHTS` / `SO_PEERCRED` / `memfd` / `getpid`, Linux DRM/KMS & linear DMABUF `mmap` ioctls, `/dev/input/event*` evdev, detached `fork`/`exec` (`libc.so.6` only). |
+| [`wm_core`](wm_core/package.blood) | 100% OS-agnostic pure safe Bloodlang engine (`layout`, `layout_preset`, `morphglass`, `safe_area`, `semantic`, `ai_diagnostics`, `backdrop_blur`, `pipeline`, `headless_harness`, `regex`, `hypr_config`, `mods`, `theme`, `anim`, `input`, `input_stack`, `dmabuf`, `surface_tree`, `protocols_live`, `effects`, `plugin_host`, `xwayland`, `render`). | None (pure Bloodlang) |
+| [`wm`](wm/package.blood) | Linux Wayland/DRM/evdev compositor (`osmund-wm`), **63 default (`65` with `--experimental-dmabuf`)** Wayland globals (full live protocols + lightweight compatibility globals), `/usr/bin/hyprctl` (18/18 JSON queries) & `.socket2.sock`, nested Wayland backend. | [`wm/csrc/scm_rights.c`](wm/csrc/scm_rights.c) (~863 LOC): POSIX `SCM_RIGHTS` / `SO_PEERCRED` / `memfd` / `getpid`, Linux DRM/KMS & linear DMABUF `mmap` ioctls, `/dev/input/event*` evdev, detached `fork`/`exec` (`libc.so.6` only). |
 | [`wm_win`](wm_win/package.blood) | Windows 10/11 native Win32 + DWM + Winsock2 compositor (`osmund-wm-win.exe`), Super-key hotkeys, TCP IPC. | [`wm_win/csrc/win32_wm.c`](wm_win/csrc/win32_wm.c) (~492 LOC) + Linux test stub [`win32_stub.c`](wm_win/csrc/win32_stub.c) (~163 LOC): Win32 `EnumWindows`/`SetWindowPos`/`RegisterHotKey`, DWM borders, Winsock2 loopback. |
 | [`wm_mcp`](wm_mcp/package.blood) | Cross-platform first-party Bloodlang MCP server (`osmund-wm-mcp` / `osmund-wm-mcp.exe`, **37** tools, **11** resources, strictly opt-in). | [`wm_mcp/csrc/ipc_client.c`](wm_mcp/csrc/ipc_client.c) (~127 LOC): POSIX `AF_UNIX` & Windows Winsock2 TCP IPC client transport. |
 
