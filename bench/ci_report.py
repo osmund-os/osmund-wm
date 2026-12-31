@@ -47,7 +47,7 @@ def build_report(linux: dict, win: dict, base: dict, sha: str) -> str:
         "<!-- osmund-wm-benchmark-comment -->",
         f"## `osmund-wm` Performance & Footprint Benchmark (`{sha[:7] if sha else 'local'}`)",
         "",
-        "> **Low footprint ≠ slow:** Pure zero-`unsafe` Bloodlang (`v0.0.26`), zero third-party shared libraries/DLLs, 1-to-1 Hyprland 0.53 parity across **Linux** & **Windows**.",
+        "> **Low footprint ≠ slow:** Pure zero-`unsafe` Bloodlang (`v0.0.26`), no third-party libraries linked (the GPU renderer loads the system's drivers), 1-to-1 Hyprland 0.53 parity across **Linux** & **Windows**.",
         "",
     ]
 
@@ -77,8 +77,8 @@ def build_report(linux: dict, win: dict, base: dict, sha: str) -> str:
             "| --- | --- | --- |",
             f"| **Idle CPU (1s VFR window)** | {fmt_delta(idle_cpu, lb.get('idle_cpu_pct'), True, '%', 2)} | `< 0.5%` (true VFR sleep) |",
             f"| **Active CPU (5-client workload)** | {fmt_delta(active_cpu, lb.get('active_cpu_pct'), True, '%', 2)} | Low active overhead |",
-            f"| **Idle RAM (PSS / Private Dirty)** | {fmt_delta(idle_pss, lb.get('idle_pss_mb'), True, ' MB', 3)} (`{idle_dirty} KB` dirty) | vs Hyprland ~24–140 MB PSS |",
-            f"| **10-Client RAM (`--no-fb` PSS)** | {fmt_delta(loaded_pss, lb.get('loaded_10_pss_mb'), True, ' MB', 3)} | `~13 KB/client` |",
+            f"| **Idle RAM, CPU renderer, no windows (PSS / Private Dirty)** | {fmt_delta(idle_pss, lb.get('idle_pss_mb'), True, ' MB', 3)} (`{idle_dirty} KB` dirty) | Not comparable with a desktop in use: the GPU renderer, the default on a screen, idles at 56–75 MiB |",
+            f"| **10-Client RAM (`--no-fb` PSS, nothing drawn)** | {fmt_delta(loaded_pss, lb.get('loaded_10_pss_mb'), True, ' MB', 3)} | `~13 KB/client` |",
             f"| **Cold Startup (wall / internal)** | {fmt_delta(st.get('wall_median_ms'), lb.get('startup_wall_ms'), True, ' ms', 3)} (`{st.get('internal_median_us')} µs` internal) | vs Hyprland ~400–1200 ms |",
             f"| **Layout Recompute p50 (5w / 50w)** | {fmt_delta(lay.get(5), lb.get('layout_5w_ns'), True, ' ns', 0)} / {fmt_delta(lay.get(50), lb.get('layout_50w_ns'), True, ' ns', 0)} | `0` heap allocs (`@budget`) |",
             f"| **5-Client 1080p Frame Avg** | {fmt_delta(frame_5c_ms, lb.get('frame_5c_ms'), True, ' ms', 3)} | `< 4.0 ms` (>250 FPS) |",
