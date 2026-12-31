@@ -144,9 +144,9 @@ jobs:
       - name: Run osmund-wm as a real login session in QEMU
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static zstd foot fonts-dejavu-core "linux-modules-extra-$(uname -r)"
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static zstd foot fonts-dejavu-core linux-image-generic
           sudo chmod 666 /dev/kvm
-          sudo install -m 644 "/boot/vmlinuz-$(uname -r)" /tmp/vmlinuz
+          sudo install -m 644 "$(ls /boot/vmlinuz-*-generic | tail -1)" /tmp/vmlinuz # the cloud kernel has no display drivers
           chmod +x build/osmund-wm
           python3 bench/login_safety.py /tmp/vmlinuz build/osmund-wm login-screens
       - uses: actions/upload-artifact@v4

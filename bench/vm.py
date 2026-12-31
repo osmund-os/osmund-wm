@@ -73,6 +73,13 @@ while True:
 MODULES = ["netfs", "9pnet", "9pnet_virtio", "9p"]
 
 
+def kernel_release(image: str) -> str:
+    """The version inside a bzImage, so its modules are used even when the host runs another kernel."""
+    data = Path(image).read_bytes()[:65536]
+    at = int.from_bytes(data[0x20E:0x210], "little") + 0x200
+    return data[at : data.index(b"\0", at)].split()[0].decode()
+
+
 class VM:
     def __init__(self, kernel: str, session: str, files: dict[str, Path], qemu: list[str]) -> None:
         self.dir = Path(tempfile.mkdtemp(prefix="osmvm_"))
@@ -89,7 +96,7 @@ class VM:
         (self.share / "session.sh").write_text(session)
         for name, src in files.items():
             shutil.copy(src, self.share / name)
-        self._initramfs()
+        self._initramfs(kernel_release(kernel))
         self.n = 0
         qmp = self.dir / "qmp"
         self.proc = subprocess.Popen(
@@ -112,17 +119,18 @@ class VM:
         self.cmd("qmp_capabilities")
         self.wait(lambda: (self.share / "cmd/up").exists(), 180, "the machine to boot")
 
-    def _initramfs(self) -> None:
+    def _initramfs(self, release: str) -> None:
         root = self.dir / "initrd.d"
         (root / "bin").mkdir(parents=True)
         (root / "mods").mkdir()
         shutil.copy(shutil.which("busybox"), root / "bin/busybox")
         for i, m in enumerate(MODULES):
-            src = subprocess.run(["modinfo", "-F", "filename", m], capture_output=True, text=True).stdout.strip()
+            src = subprocess.run(["modinfo", "-k", release, "-F", "filename", m], capture_output=True, text=True).stdout.strip()
             if src.endswith(".zst"):
                 subprocess.run(["zstd", "-qdc", src], stdout=open(root / f"mods/{i}-{m}.ko", "wb"), check=True)
             elif src.startswith("/"):
                 shutil.copy(src, root / f"mods/{i}-{m}.ko")
+        assert any((root / "mods").iterdir()), f"no 9p modules for kernel {release}: install its linux-modules package"
         (root / "init").write_text(INIT)
         (root / "init").chmod(0o755)
         names = "\n".join(str(p.relative_to(root)) for p in sorted(root.rglob("*")))
