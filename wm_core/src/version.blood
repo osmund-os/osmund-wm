@@ -1,0 +1,4 @@
+/// The version every program here reports. Release tags are `v` followed by it.
+namespace osmund_wm_core.version
+
+pub const VERSION: str = "2.1.0-alpha.1"

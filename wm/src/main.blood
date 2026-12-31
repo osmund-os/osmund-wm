@@ -355,7 +355,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
     // Answer before any socket or DRM setup, so asking for the version never starts a compositor
     for i in 0..args.len() {
         if args[i] == "--version" || args[i] == "-V" {
-            let _ = try { std.sys.Stdio.write_out("osmund-wm 2.0.0\n")?; true } catch { _ => false }
+            let _ = try { std.sys.Stdio.write_out("osmund-wm ${osmund_wm_core.version.VERSION}\n")?; true } catch { _ => false }
             return 0u8
         }
         if args[i] == "--help" || args[i] == "-h" {

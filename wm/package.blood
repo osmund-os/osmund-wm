@@ -1,6 +1,6 @@
 Package {
     name: "osmund_wm"
-    version: "1.2.0"
+    version: "2.1.0-alpha.1"
     entry: "osmund_wm.main"
     deps: [
         Dep { name: "osmund_wm_core", source: .Path { path: "../wm_core" }, caps: [.Fs] }
