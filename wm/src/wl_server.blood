@@ -522,6 +522,37 @@ pub struct RegionRecord {
     pub ops: Vec<osmund_wm_core.surface_tree.RegionOp>
 }
 
+/// One `zwp_text_input_v3`: a client's text fields, as far as it has described the current one.
+pub struct TextInput {
+    pub id: u32
+    enabling: bool                  // `enable` or `disable` came since the last commit
+    want: bool
+    pub live: bool                  // committed as enabled: something wants typing
+    commits: u32
+    text: str
+    has_text: bool
+    cursor: i32
+    anchor: i32
+    cause: u32
+    hint: u32
+    purpose: u32
+}
+
+/// What the input method (an on-screen keyboard, say) has typed but not committed yet.
+pub struct TypedText {
+    commit: str
+    preedit: str
+    has_preedit: bool
+    pre_begin: i32
+    pre_end: i32
+    before: u32
+    after: u32
+}
+
+priv fn TypedText.none() -> TypedText {
+    TypedText { commit: "", preedit: "", has_preedit: false, pre_begin: 0i32, pre_end: 0i32, before: 0u32, after: 0u32 }
+}
+
 /// A `zwp_virtual_keyboard_v1` and the keymap it uploaded.
 @derive(Copy)
 pub struct VirtualKeyboardRecord {
@@ -566,6 +597,8 @@ pub struct WlClient {
     pub lock_notifications: Vec<u32>
     pub pending_ctms: Vec<OutputCtm>
     pub security_ctx: osmund_wm_core.protocols_live.SecurityContext
+    pub text_inputs: Vec<TextInput>
+    pub typed: TypedText
     pub text_input_enabled: bool
     pub text_input_surrounding: str
     pub text_input_purpose: u32
@@ -621,6 +654,8 @@ pub fn WlClient.new(id: u32, raw_fd: i32, pid: i32) -> WlClient {
         security_ctx: osmund_wm_core.protocols_live.SecurityContext {
             client_id: id, sandbox_engine: "", app_id: "", instance_id: ""
         }
+        text_inputs: Vec.new()
+        typed: TypedText.none()
         text_input_enabled: false
         text_input_surrounding: ""
         text_input_purpose: 0u32
@@ -760,6 +795,12 @@ priv enum PoolOp {
     SetGamma { raw_fd: i32 }
     CommitCtm
     ReleaseCtm
+    TextInputNew { id: u32 }
+    TextInputCommit { id: u32 }
+    TextInputGone { id: u32 }
+    InputMethodNew { id: u32 }
+    InputMethodCommit { id: u32 }
+    InputMethodGone { id: u32 }
 }
 
 pub struct ClipboardState {
@@ -787,6 +828,9 @@ pub struct WlServer {
     pub focused_client_id: u32
     pub has_touch: bool
     pub screen_on: bool
+    /// The input method: its client and object; and the text input it types into.
+    im: (u32, u32)
+    im_target: (u32, u32)
     pub kbd_depressed: u32          // current modifiers, sent to whichever client gains focus
     pub kbd_locked: u32
     pub keymap: u64                 // keymap of the keys being sent (0 = the hardware keyboard's)
@@ -886,6 +930,8 @@ pub fn WlServer.create(
         keymap: 0u64
         has_touch: false
         screen_on: true
+        im: (0u32, 0u32)
+        im_target: (0u32, 0u32)
         kbd_depressed: 0u32
         kbd_locked: 0u32
         focused_surface_id: 0u32
@@ -935,6 +981,8 @@ pub fn WlServer.dummy_for_test(width: i32, height: i32) -> WlServer {
         keymap: 0u64
         has_touch: false
         screen_on: true
+        im: (0u32, 0u32)
+        im_target: (0u32, 0u32)
         kbd_depressed: 0u32
         kbd_locked: 0u32
         focused_surface_id: 0u32
@@ -1053,6 +1101,12 @@ priv fn send_delete_id(mut c: WlClient, obj_id: u32) {
     drop_id(mut c.touches, obj_id)
     drop_id(mut c.seats, obj_id)
     drop_id(mut c.output_powers, obj_id)
+    for i in 0..c.text_inputs.len() {
+        if c.text_inputs[i].id == obj_id {
+            let _ = try { let _ = c.text_inputs.remove(i)?; true } catch { _ => false }
+            break
+        }
+    }
     drop_id(mut c.outputs, obj_id)
     for i in 0..c.xdg_outputs.len() {
         let (id, _) = c.xdg_outputs[i]
@@ -3633,7 +3687,10 @@ priv fn dispatch_m13_to_m16(
         .InputMethodMgr => {
             if opcode == 0u16 {
                 let _ = r.u32(payload) // seat
-                if r.u32(payload) is .Some(imid) { c.objects.insert(imid, .InputMethodObj) }
+                if r.u32(payload) is .Some(imid) {
+                    c.objects.insert(imid, .InputMethodObj)
+                    return .InputMethodNew { id: imid }
+                }
             } else if opcode == 1u16 {
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
@@ -3751,34 +3808,88 @@ priv fn dispatch_m13_to_m16(
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
             } else if opcode == 1u16 {
-                if r.u32(payload) is .Some(tiid) { c.objects.insert(tiid, .TextInputObj) }
+                if r.u32(payload) is .Some(tiid) {
+                    c.objects.insert(tiid, .TextInputObj)
+                    c.text_inputs.push(TextInput {
+                        id: tiid, enabling: false, want: false, live: false, commits: 0u32, text: "", has_text: false, cursor: 0i32, anchor: 0i32
+                        cause: 0u32, hint: 0u32, purpose: 0u32
+                    })
+                    return .TextInputNew { id: tiid }
+                }
             }
             .None
         }
         .TextInputObj => {
+            let ti = loop (k: u64 = 0u64) {
+                if k >= c.text_inputs.len() { return .None }
+                if c.text_inputs[k].id == obj_id { break k }
+                continue(k + 1u64)
+            }
             if opcode == 0u16 {
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
+                return .TextInputGone { id: obj_id }
             } else if opcode == 1u16 {
-                c.text_input_enabled = true
+                // enable: a new field, so nothing said about the last one holds
+                c.text_inputs[ti].enabling = true
+                c.text_inputs[ti].want = true
+                c.text_inputs[ti].text = ""
+                c.text_inputs[ti].has_text = false
+                c.text_inputs[ti].cause = 0u32
+                c.text_inputs[ti].hint = 0u32
+                c.text_inputs[ti].purpose = 0u32
             } else if opcode == 2u16 {
-                c.text_input_enabled = false
+                c.text_inputs[ti].enabling = true
+                c.text_inputs[ti].want = false
             } else if opcode == 3u16 {
-                if r.str_owned(payload) is .Some(txt) { c.text_input_surrounding = txt }
+                let .Some(txt) = r.str_owned(payload) else { return .None }
+                c.text_inputs[ti].text = txt
+                c.text_inputs[ti].has_text = true
+                c.text_inputs[ti].cursor = r.i32(payload) ?? 0i32
+                c.text_inputs[ti].anchor = r.i32(payload) ?? 0i32
+            } else if opcode == 4u16 {
+                c.text_inputs[ti].cause = r.u32(payload) ?? 0u32
             } else if opcode == 5u16 {
-                let _ = r.u32(payload)
-                c.text_input_purpose = r.u32(payload) ?? 0u32
+                c.text_inputs[ti].hint = r.u32(payload) ?? 0u32
+                c.text_inputs[ti].purpose = r.u32(payload) ?? 0u32
             } else if opcode == 7u16 {
+                c.text_inputs[ti].commits += 1u32
                 actions.push(.ImeUpdate {
                     client_id: c.id
-                    active: c.text_input_enabled
-                    surrounding: c.text_input_surrounding.clone()
-                    purpose: c.text_input_purpose
+                    active: c.text_inputs[ti].want
+                    surrounding: c.text_inputs[ti].text.clone()
+                    purpose: c.text_inputs[ti].purpose
                 })
+                return .TextInputCommit { id: obj_id }
             }
             .None
         }
-        .DmabufFeedback | .PointerGestureObj | .InputMethodObj | .PresentationFeedbackObj => {
+        .InputMethodObj => {
+            if opcode == 0u16 {
+                if r.str_owned(payload) is .Some(t) { c.typed.commit = t }
+            } else if opcode == 1u16 {
+                if r.str_owned(payload) is .Some(t) {
+                    c.typed.preedit = t
+                    c.typed.has_preedit = true
+                    c.typed.pre_begin = r.i32(payload) ?? 0i32
+                    c.typed.pre_end = r.i32(payload) ?? 0i32
+                }
+            } else if opcode == 2u16 {
+                c.typed.before = r.u32(payload) ?? 0u32
+                c.typed.after = r.u32(payload) ?? 0u32
+            } else if opcode == 3u16 {
+                return .InputMethodCommit { id: obj_id }
+            } else if opcode == 4u16 || opcode == 5u16 {
+                // Suggestion popups and keyboard grabs are not implemented: the objects exist but nothing happens on them
+                if r.u32(payload) is .Some(nid) { c.objects.insert(nid, .GenericObj) }
+            } else if opcode == 6u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+                return .InputMethodGone { id: obj_id }
+            }
+            .None
+        }
+        .DmabufFeedback | .PointerGestureObj | .PresentationFeedbackObj => {
             if opcode == 0u16 {
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
@@ -5101,6 +5212,7 @@ pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool nee
             if s.focused_client_id == cid && s.focused_surface_id == hdr.object_id {
                 s.focused_client_id = 0u32
                 s.focused_surface_id = 0u32
+                if s.im_target.0 == cid { s.im_release() }
             }
         }
         match pool_op {
@@ -5123,6 +5235,14 @@ pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool nee
             .DragReceive { offer_obj_id, mime, target_fd } => { s.handle_drag_receive(offer_obj_id, mime, target_fd) }
             .DragOfferDestroy { offer_obj_id } => { s.handle_drag_offer_destroy(cid, offer_obj_id) }
             .SetGamma { raw_fd: gamma_fd } => { s.handle_gamma_lut_fd(gamma_fd) }
+            .TextInputNew { id } => {
+                if s.focused_client_id == cid && s.focused_surface_id != 0u32 { send_u32(mut s.clients[c_idx], id, 0u16, s.focused_surface_id) }
+            }
+            .TextInputCommit { id } => { s.text_input_commit(c_idx, id) }
+            .TextInputGone { id } => { if s.im_target == (cid, id) { s.im_release() } }
+            .InputMethodNew { id } => { s.im_new(cid, id) }
+            .InputMethodCommit { id } => { if s.im == (cid, id) { s.im_commit(c_idx) } }
+            .InputMethodGone { id } => { if s.im == (cid, id) { s.im = (0u32, 0u32) } }
             .CommitCtm => {
                 s.output_ctms.clear()
                 let n = s.clients[c_idx].pending_ctms.len()
@@ -5226,6 +5346,8 @@ pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool nee
             }
         }
         let _ = try { let _ = s.clients.remove(c_idx)?; true } catch { _ => false }
+        if s.im.0 == cid { s.im = (0u32, 0u32) }
+        if s.im_target.0 == cid { s.im_release() }
         return false
     }
     true
@@ -5429,6 +5551,117 @@ pub fn WlServer.close_toplevel(mut s: WlServer, win_id: u32) needs { osmund_wm.o
 }
 
 /// Surface-level keyboard focus switch (supports toplevels, layers, AND grabbed `xdg_popup`s!).
+priv fn send_u32(mut c: WlClient, id: u32, opcode: u16, v: u32) {
+    let h = osmund_wm.wl_wire.begin_msg(mut c.out_buf, id, opcode)
+    c.out_buf.push_u32_le(v)
+    osmund_wm.wl_wire.finish_msg(mut c.out_buf, h, opcode)
+}
+
+priv fn send_bare(mut c: WlClient, id: u32, opcode: u16) {
+    let h = osmund_wm.wl_wire.begin_msg(mut c.out_buf, id, opcode)
+    osmund_wm.wl_wire.finish_msg(mut c.out_buf, h, opcode)
+}
+
+/// A client finished describing its text field: tells the input method, which is how an on-screen keyboard knows to
+/// appear, what kind of text is wanted, and when to go away again.
+priv fn WlServer.text_input_commit(mut s: WlServer, ci: u64, id: u32) {
+    let cid = s.clients[ci].id
+    for i in 0..s.clients[ci].text_inputs.len() {
+        if s.clients[ci].text_inputs[i].id != id { continue }
+        let started = s.clients[ci].text_inputs[i].enabling && s.clients[ci].text_inputs[i].want
+        if s.clients[ci].text_inputs[i].enabling {
+            // Only the client that has the keyboard can ask for typing
+            s.clients[ci].text_inputs[i].live = s.clients[ci].text_inputs[i].want && s.focused_client_id == cid
+            s.clients[ci].text_inputs[i].enabling = false
+        }
+        if s.clients[ci].text_inputs[i].live {
+            s.im_target = (cid, id)
+            s.im_describe(started)
+        } else if s.im_target == (cid, id) {
+            s.im_release()
+        }
+        return
+    }
+}
+
+/// Passes the current text field on to the input method.
+priv fn WlServer.im_describe(mut s: WlServer, started: bool) {
+    let (cid, tid) = s.im_target
+    let .Some(ci) = s.find_client_idx_by_id(cid) else { return }
+    let .Some(mi) = s.find_client_idx_by_id(s.im.0) else { return }
+    let im = s.im.1
+    for i in 0..s.clients[ci].text_inputs.len() {
+        if s.clients[ci].text_inputs[i].id != tid { continue }
+        let text = s.clients[ci].text_inputs[i].text.clone()
+        let has_text = s.clients[ci].text_inputs[i].has_text
+        let (cursor, anchor) = (s.clients[ci].text_inputs[i].cursor, s.clients[ci].text_inputs[i].anchor)
+        let cause = s.clients[ci].text_inputs[i].cause
+        let (hint, purpose) = (s.clients[ci].text_inputs[i].hint, s.clients[ci].text_inputs[i].purpose)
+        if started {
+            s.clients[mi].typed = TypedText.none()
+            send_bare(mut s.clients[mi], im, 0u16)
+        }
+        if has_text {
+            let h = osmund_wm.wl_wire.begin_msg(mut s.clients[mi].out_buf, im, 2u16)
+            osmund_wm.wl_wire.push_str_wl(mut s.clients[mi].out_buf, text)
+            s.clients[mi].out_buf.push_u32_le(cursor.to_u32())
+            s.clients[mi].out_buf.push_u32_le(anchor.to_u32())
+            osmund_wm.wl_wire.finish_msg(mut s.clients[mi].out_buf, h, 2u16)
+            send_u32(mut s.clients[mi], im, 3u16, cause)
+        }
+        pointer_msg2(mut s.clients[mi], im, 4u16, hint, purpose)
+        send_bare(mut s.clients[mi], im, 5u16)
+        return
+    }
+}
+
+/// Nothing wants typing any more.
+priv fn WlServer.im_release(mut s: WlServer) {
+    s.im_target = (0u32, 0u32)
+    if s.find_client_idx_by_id(s.im.0) is .Some(mi) {
+        let im = s.im.1
+        s.clients[mi].typed = TypedText.none()
+        send_bare(mut s.clients[mi], im, 1u16)
+        send_bare(mut s.clients[mi], im, 5u16)
+    }
+}
+
+priv fn WlServer.im_new(mut s: WlServer, cid: u32, id: u32) {
+    if s.find_client_idx_by_id(s.im.0) is .Some(_) {
+        // One per seat: the second is told so
+        if s.find_client_idx_by_id(cid) is .Some(ci) { send_bare(mut s.clients[ci], id, 6u16) }
+        return
+    }
+    s.im = (cid, id)
+    if s.im_target.1 != 0u32 { s.im_describe(true) }
+}
+
+/// Delivers what the input method typed to the text field.
+priv fn WlServer.im_commit(mut s: WlServer, mi: u64) {
+    let t = std.mem.replace(mut s.clients[mi].typed, TypedText.none())
+    let (cid, tid) = s.im_target
+    let .Some(ci) = s.find_client_idx_by_id(cid) else { return }
+    for i in 0..s.clients[ci].text_inputs.len() {
+        if s.clients[ci].text_inputs[i].id != tid { continue }
+        if t.has_preedit && !t.preedit.is_empty() {
+            let h = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, tid, 2u16)
+            osmund_wm.wl_wire.push_str_wl(mut s.clients[ci].out_buf, t.preedit)
+            s.clients[ci].out_buf.push_u32_le(t.pre_begin.to_u32())
+            s.clients[ci].out_buf.push_u32_le(t.pre_end.to_u32())
+            osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h, 2u16)
+        }
+        if !t.commit.is_empty() {
+            let h = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, tid, 3u16)
+            osmund_wm.wl_wire.push_str_wl(mut s.clients[ci].out_buf, t.commit)
+            osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h, 3u16)
+        }
+        if t.before != 0u32 || t.after != 0u32 { pointer_msg2(mut s.clients[ci], tid, 4u16, t.before, t.after) }
+        let n = s.clients[ci].text_inputs[i].commits
+        send_u32(mut s.clients[ci], tid, 5u16, n)
+        return
+    }
+}
+
 pub fn WlServer.set_keyboard_focus_surface(
     mut s: WlServer,
     client_id: u32,
@@ -5456,8 +5689,14 @@ pub fn WlServer.set_keyboard_focus_surface(
                 s.clients[ci].out_buf.push_u32_le(prev_sid)
                 osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h, 2u16)
             }
+            for i in 0..s.clients[ci].text_inputs.len() {
+                let id = s.clients[ci].text_inputs[i].id
+                send_u32(mut s.clients[ci], id, 1u16, prev_sid)
+                s.clients[ci].text_inputs[i].live = false
+            }
             flush_client_out(mut s.clients[ci])
         }
+        if s.im_target.0 == prev_cid { s.im_release() }
     }
 
     if client_id != 0u32 && surface_obj_id != 0u32 {
@@ -5478,6 +5717,10 @@ pub fn WlServer.set_keyboard_focus_surface(
                 s.clients[ci].out_buf.push_u32_le(s.kbd_locked)
                 s.clients[ci].out_buf.push_u32_le(0u32)
                 osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hm, 4u16)
+            }
+            for i in 0..s.clients[ci].text_inputs.len() {
+                let id = s.clients[ci].text_inputs[i].id
+                send_u32(mut s.clients[ci], id, 0u16, surface_obj_id)
             }
             if !s.clipboard.mimes.is_empty() {
                 for di in 0..s.clients[ci].data_devices.len() {

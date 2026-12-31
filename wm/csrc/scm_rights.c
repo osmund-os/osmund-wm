@@ -41,10 +41,18 @@
 
 static volatile sig_atomic_t g_quit_flag = 0;
 
-static void on_quit_signal(int sig) {
-    (void)sig;
+static volatile sig_atomic_t g_quit_signal = 0;
+static volatile sig_atomic_t g_quit_sender = 0;
+static void on_quit_signal(int sig, siginfo_t *info, void *ctx) {
+    (void)ctx;
+    g_quit_signal = sig;
+    g_quit_sender = info ? (sig_atomic_t)info->si_pid : 0;
     g_quit_flag = 1;
 }
+
+/* Which signal asked us to stop, and the process that sent it (0 = the kernel or a terminal). */
+int32_t osw_sys_quit_signal(void) { return (int32_t)g_quit_signal; }
+int32_t osw_sys_quit_sender(void) { return (int32_t)g_quit_sender; }
 
 static void on_sigchld(int sig) {
     (void)sig;
@@ -73,7 +81,8 @@ void osw_sys_install_signals(void) {
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = on_quit_signal;
+    sa.sa_sigaction = on_quit_signal;
+    sa.sa_flags = SA_SIGINFO;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
