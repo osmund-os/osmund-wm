@@ -435,6 +435,7 @@ pub struct SurfaceState {
     pub fractional_scale_obj_id: u32
     pub last_sent_scale_120: u32
     pub entered_output: bool
+    pub commit_serial: u64          // changes whenever the surface's pixels may have changed
     pub attach_dx: i32
     pub attach_dy: i32
     pub tearing_hint: bool
@@ -478,6 +479,7 @@ pub struct DmabufBufferRecord {
     pub buf: osmund_wm_core.dmabuf.DmabufBuffer
     pub plane0_fd: i32
     pub extra_fds: Vec<i32>
+    pub uid: u64                    // never reused, unlike obj_id: keys the GPU's texture cache
 }
 
 @derive(Copy)
@@ -540,6 +542,8 @@ pub struct WlClient {
     pub text_input_purpose: u32
     pub compositor_ver: u32
     pub next_server_id: u32
+    pub buffer_count: u32
+    pub dmabuf_formats: Vec<(u32, u64)>
 }
 
 pub fn WlClient.new(id: u32, raw_fd: i32, pid: i32) -> WlClient {
@@ -581,6 +585,8 @@ pub fn WlClient.new(id: u32, raw_fd: i32, pid: i32) -> WlClient {
         text_input_purpose: 0u32
         compositor_ver: 0u32
         next_server_id: 0xFF00_0000u32
+        buffer_count: 0u32
+        dmabuf_formats: cpu_dmabuf_formats()
     }
 }
 
@@ -601,6 +607,21 @@ priv fn close_client_extra_fds(mut c: WlClient) needs { std.os.Libc } {
         }
     }
     c.dmabuf_buffers.clear()
+}
+
+priv fn WlClient.next_buffer_uid(mut c: WlClient) -> u64 {
+    c.buffer_count += 1u32
+    (c.id.to_u64() << 32u64) | c.buffer_count.to_u64()
+}
+
+/// Every `(format, modifier)` clients may send without a GPU renderer: what the CPU can read.
+pub fn cpu_dmabuf_formats() -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = Vec.new()
+    out.push((osmund_wm_core.dmabuf.DRM_FORMAT_XRGB8888, osmund_wm_core.dmabuf.DRM_FORMAT_MOD_LINEAR))
+    out.push((osmund_wm_core.dmabuf.DRM_FORMAT_ARGB8888, osmund_wm_core.dmabuf.DRM_FORMAT_MOD_LINEAR))
+    out.push((osmund_wm_core.dmabuf.DRM_FORMAT_XBGR8888, osmund_wm_core.dmabuf.DRM_FORMAT_MOD_LINEAR))
+    out.push((osmund_wm_core.dmabuf.DRM_FORMAT_ABGR8888, osmund_wm_core.dmabuf.DRM_FORMAT_MOD_LINEAR))
+    out
 }
 
 priv fn WlClient.alloc_server_id(mut c: WlClient) -> u32 {
@@ -721,6 +742,7 @@ pub struct WlServer {
     pub pointer_surface_id: u32
     pub session_locked: bool
     pub experimental_dmabuf: bool
+    pub dmabuf_formats: Vec<(u32, u64)> // what the GPU renderer can sample (empty = the CPU's list)
     pub explicit_sync: bool         // the kernel can wait on, signal and watch DRM timelines
     pub sync_event_fd: i32          // readable when an awaited acquire point signals
     pub hold_releases: bool         // a client buffer is on screen: release the old one after the next flip
@@ -813,6 +835,7 @@ pub fn WlServer.create(
         pointer_surface_id: 0u32
         session_locked: false
         experimental_dmabuf: true
+        dmabuf_formats: Vec.new()
         explicit_sync: false
         sync_event_fd: -1i32
         hold_releases: false
@@ -856,6 +879,7 @@ pub fn WlServer.dummy_for_test(width: i32, height: i32) -> WlServer {
         pointer_surface_id: 0u32
         session_locked: false
         experimental_dmabuf: false
+        dmabuf_formats: Vec.new()
         explicit_sync: false
         sync_event_fd: -1i32
         hold_releases: false
@@ -910,7 +934,9 @@ pub fn WlServer.accept_new_clients(mut s: WlServer, mut new_fds: Vec<i32>) needs
             let pid = osmund_wm.os_unix.PosixScm.get_peer_pid(raw)
             let cid = s.next_client_id
             s.next_client_id += 1u32
-            s.clients.push(WlClient.new(cid, raw, pid))
+            let nc = WlClient.new(cid, raw, pid)
+            if s.dmabuf_formats.len() > 0u64 { nc.dmabuf_formats = s.dmabuf_formats.clone() }
+            s.clients.push(move nc)
             new_fds.push(raw)
             continue()
         }
@@ -1315,22 +1341,20 @@ priv fn dispatch_registry(
         c.objects.insert(new_id, .DmabufMgr { ver: ver })
         // Per zwp_linux_dmabuf_v1 spec: v1-v3 send format/modifier on bind; v4 uses feedback table
         if ver < 4u32 {
-            let fmts: [u32; 5] = [
-                osmund_wm_core.dmabuf.DRM_FORMAT_XRGB8888,
-                osmund_wm_core.dmabuf.DRM_FORMAT_ARGB8888,
-                osmund_wm_core.dmabuf.DRM_FORMAT_XRGB2101010,
-                osmund_wm_core.dmabuf.DRM_FORMAT_ABGR16161616F,
-                osmund_wm_core.dmabuf.DRM_FORMAT_NV12,
-            ]
-            for fi in 0..fmts.len() {
-                let hf = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 0u16)
-                c.out_buf.push_u32_le(fmts[fi])
-                osmund_wm.wl_wire.finish_msg(mut c.out_buf, hf, 0u16)
+            let last = 0u32
+            for fi in 0..c.dmabuf_formats.len() {
+                let (fmt, modifier) = c.dmabuf_formats[fi]
+                if fmt != last {
+                    let hf = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 0u16)
+                    c.out_buf.push_u32_le(fmt)
+                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hf, 0u16)
+                    last = fmt
+                }
                 if ver >= 3u32 {
                     let hm = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 1u16)
-                    c.out_buf.push_u32_le(fmts[fi])
-                    c.out_buf.push_u32_le(0u32)
-                    c.out_buf.push_u32_le(0u32)
+                    c.out_buf.push_u32_le(fmt)
+                    c.out_buf.push_u32_le((modifier >> 32u64).to_u32())
+                    c.out_buf.push_u32_le((modifier & 0xFFFF_FFFFu64).to_u32())
                     osmund_wm.wl_wire.finish_msg(mut c.out_buf, hm, 1u16)
                 }
             }
@@ -1520,6 +1544,7 @@ priv fn dispatch_compositor(mut c: WlClient, opcode: u16, payload: [u8]) {
                 fractional_scale_obj_id: 0u32
                 last_sent_scale_120: 0u32
                 entered_output: false
+                commit_serial: 0u64
                 attach_dx: 0i32
                 attach_dy: 0i32
                 tearing_hint: false
@@ -1593,6 +1618,7 @@ priv fn advance_release(mut c: WlClient, si: u64, from_cache: bool) {
 /// pending positions, z-order stacking, and cached commits for all child subsurfaces.
 priv fn apply_surface_commit_recursive(mut c: WlClient, si: u64, from_cache: bool, depth: u32) {
     if depth >= 16u32 { return }
+    c.surfaces[si].commit_serial += 1u64
     if from_cache {
         if c.surfaces[si].cached_has_buf {
             let nb = c.surfaces[si].cached_buf_id
@@ -2836,20 +2862,15 @@ priv fn find_dmabuf_buf_idx(c: WlClient, buf_id: u32) -> Option<u64> {
 }
 
 priv fn send_dmabuf_feedback(mut c: WlClient, fb_id: u32) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
-    // 5 formats x 16 bytes {u32 format, u32 pad, u64 modifier=0} = 80-byte format table
-    let fmts: [u32; 5] = [
-        osmund_wm_core.dmabuf.DRM_FORMAT_XRGB8888,
-        osmund_wm_core.dmabuf.DRM_FORMAT_ARGB8888,
-        osmund_wm_core.dmabuf.DRM_FORMAT_XRGB2101010,
-        osmund_wm_core.dmabuf.DRM_FORMAT_ABGR16161616F,
-        osmund_wm_core.dmabuf.DRM_FORMAT_NV12,
-    ]
-    let tbl = std.bytes.Bytes.with_capacity(80u64)
-    for fi in 0..fmts.len() {
-        tbl.push_u32_le(fmts[fi])
+    // Format table: 16 bytes each, {u32 format, u32 pad, u64 modifier}
+    let count = c.dmabuf_formats.len()
+    let tbl = std.bytes.Bytes.with_capacity(count * 16u64)
+    for fi in 0..count {
+        let (fmt, modifier) = c.dmabuf_formats[fi]
+        tbl.push_u32_le(fmt)
         tbl.push_u32_le(0u32)
-        tbl.push_u32_le(0u32)
-        tbl.push_u32_le(0u32)
+        tbl.push_u32_le((modifier & 0xFFFF_FFFFu64).to_u32())
+        tbl.push_u32_le((modifier >> 32u64).to_u32())
     }
     if c.raw_fd >= 0i32 {
         flush_client_out(mut c)
@@ -2857,7 +2878,7 @@ priv fn send_dmabuf_feedback(mut c: WlClient, fb_id: u32) needs { osmund_wm.os_u
         if mfd >= 0i32 {
             let msg = std.bytes.Bytes.with_capacity(16u64)
             let hft = osmund_wm.wl_wire.begin_msg(mut msg, fb_id, 1u16) // format_table(fd, size)
-            msg.push_u32_le(80u32)
+            msg.push_u32_le((count * 16u64).to_u32())
             osmund_wm.wl_wire.finish_msg(mut msg, hft, 1u16)
             let fds: [i32; 1] = [mfd]
             let _ = osmund_wm.os_unix.PosixScm.send_with_fds(c.raw_fd, msg.view_of(), fds)
@@ -2883,10 +2904,14 @@ priv fn send_dmabuf_feedback(mut c: WlClient, fb_id: u32) needs { osmund_wm.os_u
     c.out_buf.push_u32_le(0u32)
     osmund_wm.wl_wire.finish_msg(mut c.out_buf, hfl, 6u16)
     let htf = osmund_wm.wl_wire.begin_msg(mut c.out_buf, fb_id, 5u16)
-    c.out_buf.push_u32_le(10u32)
-    c.out_buf.push_u32_le(0x0001_0000u32)
-    c.out_buf.push_u32_le(0x0003_0002u32)
-    c.out_buf.push_u32_le(0x0000_0004u32)
+    // One u16 table index per entry, padded to 4 bytes
+    c.out_buf.push_u32_le((count * 2u64).to_u32())
+    let idx = 0u64
+    while idx < count {
+        let hi = if idx + 1u64 < count { idx + 1u64 } else { 0u64 }
+        c.out_buf.push_u32_le(((hi << 16u64) | idx).to_u32())
+        idx += 2u64
+    }
     osmund_wm.wl_wire.finish_msg(mut c.out_buf, htf, 5u16)
     let htd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, fb_id, 3u16)
     osmund_wm.wl_wire.finish_msg(mut c.out_buf, htd, 3u16)
@@ -2931,6 +2956,7 @@ priv fn finalize_dmabuf_params(
             buf: move db
             plane0_fd: p0_fd
             extra_fds: move extra
+            uid: c.next_buffer_uid()
         })
         if !immed {
             let hc = osmund_wm.wl_wire.begin_msg(mut c.out_buf, params_id, 0u16) // created(new_id buffer)
@@ -3752,7 +3778,7 @@ priv fn dispatch_m20(
                     let db = osmund_wm_core.dmabuf.DmabufBuffer.new(bid, w, h, fmt, 0u32)
                     let _ = db.add_plane(0u32, off0, str0, 0u64)
                     c.dmabuf_buffers.push(DmabufBufferRecord {
-                        obj_id: bid, buf: move db, plane0_fd: raw_fd, extra_fds: Vec.new()
+                        obj_id: bid, buf: move db, plane0_fd: raw_fd, extra_fds: Vec.new(), uid: c.next_buffer_uid()
                     })
                 } else if raw_fd >= 0i32 {
                     osmund_wm.os_unix.close_raw_fd(raw_fd)

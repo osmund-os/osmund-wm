@@ -197,6 +197,7 @@ pub struct Compositor {
     pub morph_drag: osmund_wm_core.morphglass.MorphDrag
     pub morphglass_on_freedom: bool // `enabled` in morphglass.json; the `morphglass` layout is always on
     pub applied_layout: str
+    pub gpu: osmund_wm.gpu.Gpu      // inactive = everything is drawn by the CPU
     pub focused_layer: u32          // on-demand layer surface the user clicked (0 = none)
     pub drm_handle: i32
     pub direct_scanout_active: bool
@@ -344,6 +345,7 @@ pub fn Compositor.new(
         morph_drag: osmund_wm_core.morphglass.MorphDrag.free()
         morphglass_on_freedom: true
         applied_layout: ""
+        gpu: osmund_wm.gpu.Gpu.none()
         focused_layer: 0u32
         drm_handle: -1i32
         direct_scanout_active: false
@@ -552,14 +554,32 @@ pub fn Compositor.draw_groupbar_with_titles(
     mut c: Compositor,
     frame: osmund_wm_core.layout.Rect,
     gi: u64,
-) {
+) needs { osmund_wm.os_unix.PosixScm } {
     if gi >= c.groups.len() { return }
     let tab_count = c.groups[gi].members.len()
     if tab_count == 0u64 { return }
     let bar_h = c.config.groupbar_height
     let frame_phys = c.rect_to_phys(frame)
+    if c.gpu.active {
+        // Painted once into its own strip, then drawn as a texture
+        let strip_h = bar_h + 2i32
+        if frame_phys.w <= 0i32 || strip_h <= 0i32 { return }
+        let strip: Vec<u32> = Vec.filled(frame_phys.w.to_u64() * strip_h.to_u64(), 0u32)
+        let local = osmund_wm_core.layout.Rect { x: 0i32, y: strip_h, w: frame_phys.w, h: frame_phys.h }
+        c.paint_groupbar(mut strip, frame_phys.w, strip_h, local, gi)
+        c.gpu.sprite(c.groups[gi].id.to_u64(), c.gpu.frame, frame_phys.x, std.num.max(frame_phys.y - strip_h, 0i32), frame_phys.w, strip_h, strip)
+        return
+    }
+    let fb = std.mem.replace(mut c.fb, Vec.new())
+    c.paint_groupbar(mut fb, c.width, c.height, frame_phys, gi)
+    c.fb = move fb
+}
+
+priv fn Compositor.paint_groupbar(c: Compositor, mut fb: [u32], fb_w: i32, fb_h: i32, frame_phys: osmund_wm_core.layout.Rect, gi: u64) {
+    let tab_count = c.groups[gi].members.len()
+    let bar_h = c.config.groupbar_height
     osmund_wm_core.render.draw_groupbar(
-        mut c.fb, c.width, c.height, frame_phys,
+        mut fb, fb_w, fb_h, frame_phys,
         tab_count, c.groups[gi].active_idx,
         bar_h,
         c.config.groupbar_active_bg,
@@ -585,7 +605,7 @@ pub fn Compositor.draw_groupbar_with_titles(
             }
         }
         let _ = osmund_wm_core.effects.draw_text_5x7(
-            mut c.fb, c.width, c.height, tx, ty, max_tw, label, c.config.groupbar_text_color,
+            mut fb, fb_w, fb_h, tx, ty, max_tw, label, c.config.groupbar_text_color,
         )
     }
 }
@@ -2083,6 +2103,7 @@ pub fn Compositor.handle_wl_action(
                 c.bg_dirty = true
                 c.composite_and_present(mut srv)
             }
+            c.sync_fb()
             srv.complete_screencopy(
                 client_id, frame_obj_id, buf_id,
                 c.fb, c.width.to_u32(), c.height.to_u32(),
@@ -2099,6 +2120,7 @@ pub fn Compositor.handle_wl_action(
                 c.bg_dirty = true
                 c.composite_and_present(mut srv)
             }
+            c.sync_fb()
             srv.complete_image_copy(
                 client_id, frame_obj_id, buf_id,
                 c.fb, c.width.to_u32(), c.height.to_u32(),
@@ -2424,6 +2446,104 @@ pub fn Compositor.handle_wl_action(
     }
 }
 
+/// GPU counterpart of `blit_single_surface_obj`: dmabufs are sampled in place, shm surfaces uploaded when they change.
+priv fn Compositor.gpu_draw_surface(
+    mut c: Compositor,
+    srv: osmund_wm.wl_server.WlServer,
+    client_id: u32,
+    surf_id: u32,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    opa: u8,
+) needs { osmund_wm.os_unix.PosixScm } {
+    let .Some((ci, si)) = srv.find_surface_idx_on_client(client_id, surf_id) else { return }
+    let tf = srv.clients[ci].surfaces[si].current_transform
+    let s120 = c.output_scale_120()
+    if srv.surface_blit_info_by_obj(client_id, surf_id) is .Some(bi) {
+        let (lw, lh) = osmund_wm_core.render.surface_logical_size(bi.width, bi.height, tf)
+        let (out_w, out_h, clip_w, clip_h) = surface_out_and_clip(dst_w, dst_h, lw, lh, s120)
+        let clip = osmund_wm_core.layout.Rect { x: dst_x, y: dst_y, w: clip_w, h: clip_h }
+        if bi.is_single_pixel {
+            c.gpu.fill_premultiplied(clip, bi.single_argb, opa)
+            return
+        }
+        let .Some(pi) = srv.find_pool_index(bi.client_id, bi.pool_obj_id) else { return }
+        let view = srv.shm_pools[pi].map.view_of()
+        if bi.offset >= view.len() { return }
+        let key = (client_id.to_u64() << 32u64) | surf_id.to_u64()
+        let tex = c.gpu.shm_texture(
+            key, srv.clients[ci].surfaces[si].commit_serial, bi.width, bi.height, bi.stride.to_u32(), view[bi.offset..view.len()],
+        )
+        c.gpu.surface(tex, osmund_wm.gpu.TextureQuad {
+            out: osmund_wm_core.layout.Rect { x: dst_x, y: dst_y, w: out_w, h: out_h }
+            clip: clip, transform: tf, buf_w: bi.width, buf_h: bi.height, opaque: bi.format == 1u32, opacity: opa
+        })
+        return
+    }
+    let buf_id = srv.clients[ci].surfaces[si].current_buf_id
+    for bi in 0..srv.clients[ci].dmabuf_buffers.len() {
+        if srv.clients[ci].dmabuf_buffers[bi].obj_id != buf_id { continue }
+        let w = srv.clients[ci].dmabuf_buffers[bi].buf.width
+        let h = srv.clients[ci].dmabuf_buffers[bi].buf.height
+        let (lw, lh) = osmund_wm_core.render.surface_logical_size(w, h, tf)
+        let (out_w, out_h, clip_w, clip_h) = surface_out_and_clip(dst_w, dst_h, lw, lh, s120)
+        let tex = c.gpu.dmabuf_texture(
+            srv.clients[ci].dmabuf_buffers[bi].uid, srv.clients[ci].dmabuf_buffers[bi].buf,
+            srv.clients[ci].dmabuf_buffers[bi].plane0_fd, srv.clients[ci].dmabuf_buffers[bi].extra_fds,
+        )
+        c.gpu.surface(tex, osmund_wm.gpu.TextureQuad {
+            out: osmund_wm_core.layout.Rect { x: dst_x, y: dst_y, w: out_w, h: out_h }
+            clip: osmund_wm_core.layout.Rect { x: dst_x, y: dst_y, w: clip_w, h: clip_h }
+            transform: tf, buf_w: w, buf_h: h
+            opaque: osmund_wm_core.dmabuf.is_opaque_format(srv.clients[ci].dmabuf_buffers[bi].buf.format), opacity: opa
+        })
+        return
+    }
+}
+
+/// Brings the CPU framebuffer up to date with a frame the GPU drew. Only screenshots and outputs that present from
+/// memory need it, so a headless GPU session never pays for the copy.
+pub fn Compositor.sync_fb(mut c: Compositor) needs { osmund_wm.os_unix.PosixScm } {
+    if !c.gpu.active || !c.gpu.unread { return }
+    c.ensure_fb()
+    let fb = std.mem.replace(mut c.fb, Vec.new())
+    let _ = c.gpu.read_into(mut fb)
+    c.fb = move fb
+}
+
+priv fn Compositor.paint_border(mut c: Compositor, frame: osmund_wm_core.layout.Rect, rounding: i32, active: bool) needs { osmund_wm.os_unix.PosixScm } {
+    let pal = c.config.palette
+    if c.gpu.active {
+        c.gpu.border(frame, pal.border_size, rounding, active, pal)
+    } else {
+        osmund_wm_core.render.draw_window_border(mut c.fb, c.width, c.height, frame, pal.border_size, rounding, active, pal)
+    }
+}
+
+priv fn Compositor.paint_dim(mut c: Compositor, r: osmund_wm_core.layout.Rect, factor_q8: u32) needs { osmund_wm.os_unix.PosixScm } {
+    if c.gpu.active {
+        c.gpu.fill(r, std.num.min(factor_q8, 255u32) << 24u32)
+    } else {
+        dim_fb_rect(mut c.fb, c.width, c.height, r, factor_q8)
+    }
+}
+
+priv fn Compositor.paint_cursor(mut c: Compositor) needs { osmund_wm.os_unix.PosixScm } {
+    if !c.draw_cursor_enabled { return }
+    let s = c.output_scale_120()
+    let x = scale_px(c.input.cursor_x, s)
+    let y = scale_px(c.input.cursor_y, s)
+    if c.gpu.active {
+        let px: [u32; 196] = [0u32; 196]
+        osmund_wm_core.render.draw_cursor(mut px, 14i32, 14i32, 0i32, 0i32)
+        c.gpu.sprite(0xFFFF_FFFFu64, 1u64, x, y, 14i32, 14i32, px)
+    } else {
+        osmund_wm_core.render.draw_cursor(mut c.fb, c.width, c.height, x, y)
+    }
+}
+
 /// Blits a single Wayland surface object `(client_id, surface_obj_id)` using `blit_surface_transformed`,
 /// preserving 100% of our 4x-unrolled AVX2 SIMD speed when `transform.is_identity()`.
 priv fn Compositor.blit_single_surface_obj(
@@ -2443,6 +2563,10 @@ priv fn Compositor.blit_single_surface_obj(
     opa: u8,
     over_solid_bg: bool,
 ) needs { osmund_wm.os_unix.PosixScm } {
+    if c.gpu.active {
+        c.gpu_draw_surface(srv, client_id, surf_id, dst_x, dst_y, dst_w, dst_h, opa)
+        return
+    }
     let .Some(bi) = srv.surface_blit_info_by_obj(client_id, surf_id) else {
         // Linear-only DMABUF CPU mmap fallback when DRM direct scanout is not active (windowed/nested/headless)
         if srv.surface_dmabuf_info_by_obj(client_id, surf_id) is .Some(dbi) {
@@ -2480,7 +2604,7 @@ priv fn Compositor.blit_single_surface_obj(
     if bi.is_single_pixel {
         let (lw, lh) = osmund_wm_core.render.surface_logical_size(1i32, 1i32, bi.transform)
         let (_, _, fw, fh) = surface_out_and_clip(dst_w, dst_h, lw, lh, c.output_scale_120())
-        osmund_wm_core.render.fill_rect(mut c.fb, c.width, c.height, dst_x, dst_y, fw, fh, bi.single_argb)
+        osmund_wm_core.render.blend_rect(mut c.fb, c.width, c.height, dst_x, dst_y, fw, fh, bi.single_argb, opa)
         return
     }
     let .Some(pi) = srv.find_pool_index(bi.client_id, bi.pool_obj_id) else { return }
@@ -2589,7 +2713,7 @@ priv fn Compositor.blit_one_surface(
 }
 
 /// Glass shells behind the visible MorphGlass clusters.
-priv fn Compositor.draw_morph_shells(mut c: Compositor, cur_ws: u32) {
+priv fn Compositor.draw_morph_shells(mut c: Compositor, cur_ws: u32) needs { osmund_wm.os_unix.PosixScm } {
     if !c.morphglass_active() { return }
     let pad = c.morphglass.config.shell_padding_px
     let s = c.output_scale_120()
@@ -2599,23 +2723,29 @@ priv fn Compositor.draw_morph_shells(mut c: Compositor, cur_ws: u32) {
             if c.windows[mi].workspace != cur_ws && !c.windows[mi].pinned { continue }
             let b = c.morphglass.clusters[ci].bounds
             let r = c.rect_to_phys(osmund_wm_core.layout.Rect { x: b.x - pad, y: b.y - pad, w: b.w + pad * 2i32, h: b.h + pad * 2i32 })
-            osmund_wm_core.render.draw_morph_shell(
-                mut c.fb, c.width, c.height, r,
-                scale_px(c.morphglass.config.corner_radius_px, s), c.config.palette.active_border_a,
-            )
+            let radius = scale_px(c.morphglass.config.corner_radius_px, s)
+            if c.gpu.active {
+                c.gpu.morph_shell(r, radius, c.config.palette.active_border_a)
+            } else {
+                osmund_wm_core.render.draw_morph_shell(mut c.fb, c.width, c.height, r, radius, c.config.palette.active_border_a)
+            }
         }
     }
 }
 
 /// The liquid bridge shown while a dragged window is close enough to attract another.
-priv fn Compositor.draw_morph_bridge_preview(mut c: Compositor) {
+priv fn Compositor.draw_morph_bridge_preview(mut c: Compositor) needs { osmund_wm.os_unix.PosixScm } {
     if !c.input.drag_active || !c.morphglass_active() { return }
     if c.morphglass.active_bridge is .Some(br) {
         let side = br.edge == .Left || br.edge == .Right
         let r = c.rect_to_phys(br.bridge_rect)
-        osmund_wm_core.render.draw_morph_bridge(
-            mut c.fb, c.width, c.height, r, side, br.tension_milli, c.config.palette.active_border_a,
-        )
+        if c.gpu.active {
+            c.gpu.morph_bridge(r, side, br.tension_milli, c.config.palette.active_border_a)
+        } else {
+            osmund_wm_core.render.draw_morph_bridge(
+                mut c.fb, c.width, c.height, r, side, br.tension_milli, c.config.palette.active_border_a,
+            )
+        }
     }
 }
 
@@ -2635,15 +2765,20 @@ priv fn Compositor.draw_layer_band(mut c: Compositor, srv: osmund_wm.wl_server.W
                     opacity: 255u8
                     tint_argb: 0u32
                 }
-                let _ = osmund_wm_core.backdrop_blur.apply_backdrop_blur(
-                    mut c.fb, c.width, c.height,
-                    spec, mut c.blur_pool, mut c.damage,
-                )
-                if c.config.shadow_enabled {
-                    osmund_wm_core.backdrop_blur.draw_drop_shadow_after_blur(
+                if c.gpu.active {
+                    c.gpu.backdrop_blur(spec)
+                    if c.config.shadow_enabled { c.gpu.shadow(lr, 8i32, 2i32, 120u8, 0x000000u32) }
+                } else {
+                    let _ = osmund_wm_core.backdrop_blur.apply_backdrop_blur(
                         mut c.fb, c.width, c.height,
-                        lr, 8i32, 2i32, 120u8, 0x000000u32,
+                        spec, mut c.blur_pool, mut c.damage,
                     )
+                    if c.config.shadow_enabled {
+                        osmund_wm_core.backdrop_blur.draw_drop_shadow_after_blur(
+                            mut c.fb, c.width, c.height,
+                            lr, 8i32, 2i32, 120u8, 0x000000u32,
+                        )
+                    }
                 }
             }
             c.blit_one_surface(srv, c.layers[i].win_id, c.layers[i].rect, 0i32, 0i32, c.layers[i].rect.w, c.layers[i].rect.h, false, 255u8, false)
@@ -2681,7 +2816,7 @@ pub fn Compositor.composite_and_present(
     // `LockedClientDead`, or solid black + lock surface only on `LockedActive`.
     if c.session_lock.is_locked() {
         if c.render_fb && c.fb.len() == (c.width.to_u64() * c.height.to_u64()) {
-            osmund_wm_core.render.simd_fill_u32(mut c.fb, 0xFF00_0000u32)
+            if !c.gpu.begin(c.width, c.height, 0xFF00_0000u32) { osmund_wm_core.render.simd_fill_u32(mut c.fb, 0xFF00_0000u32) }
             if c.session_lock.state == .LockedActive && c.session_lock.lock_client_id != 0u32 && c.session_lock.lock_surface_id != 0u32 {
                 c.blit_surface_tree(
                     srv, c.session_lock.lock_client_id, c.session_lock.lock_surface_id,
@@ -2689,14 +2824,8 @@ pub fn Compositor.composite_and_present(
                     false, 255u8, true, 0u32,
                 )
             }
-            if c.draw_cursor_enabled {
-                let sc_lk = c.output_scale_120()
-                let cur_x_lk = scale_px(c.input.cursor_x, sc_lk)
-                let cur_y_lk = scale_px(c.input.cursor_y, sc_lk)
-                osmund_wm_core.render.draw_cursor(
-                    mut c.fb, c.width, c.height, cur_x_lk, cur_y_lk,
-                )
-            }
+            c.paint_cursor()
+            if c.gpu.active { c.gpu.end(false) }
             c.bg_dirty = false
         }
         c.dirty_list.clear()
@@ -2776,7 +2905,8 @@ pub fn Compositor.composite_and_present(
     if c.render_fb && c.fb.len() == (c.width.to_u64() * c.height.to_u64()) {
         // Only perform a full-screen clear+composite when background/layout/animation actually ticked,
         // or when a dirty window is semi-transparent/dimmed (to avoid double-blending on itself).
-        let need_full = c.bg_dirty || c.config.dim_inactive || c.config.active_opacity < 0.999 || c.config.inactive_opacity < 0.999
+        // The GPU redraws everything: that is cheaper than tracking what changed
+        let need_full = c.gpu.active || c.bg_dirty || c.config.dim_inactive || c.config.active_opacity < 0.999 || c.config.inactive_opacity < 0.999
         if !need_full && c.anim.has_active() && c.dirty_list.len() > 0u64 {
             for di in 0..c.dirty_list.len() {
                 let (_, d_opa) = c.anim.current_rect(c.dirty_list[di].win_id, osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 })
@@ -2788,7 +2918,7 @@ pub fn Compositor.composite_and_present(
             c.atlas.begin_frame()
             c.damage.mark_everything(c.width, c.height)
             let had_blur = false
-            osmund_wm_core.render.simd_fill_u32(mut c.fb, pal.bg)
+            if !c.gpu.begin(c.width, c.height, pal.bg) { osmund_wm_core.render.simd_fill_u32(mut c.fb, pal.bg) }
 
             // 1. Background & Bottom Layer-Shell surfaces (wallpaper, desktop widgets)
             let has_bg_layer = c.draw_layer_band(srv, 0u32, mut had_blur) || c.draw_layer_band(srv, 1u32, mut had_blur)
@@ -2814,7 +2944,7 @@ pub fn Compositor.composite_and_present(
                 } else {
                     ((anim_opa.to_u32() * vis.effective_opacity_q8) / 255u32).to_u8()
                 }
-                osmund_wm_core.render.draw_window_border(mut c.fb, c.width, c.height, frame_phys, b, rnd, is_foc, pal)
+                c.paint_border(frame_phys, rnd, is_foc)
                 if gid != 0u32 && c.config.groupbar_enabled && c.mods.group_tabs_enabled {
                     if c.find_group_idx(gid) is .Some(gi) {
                         c.draw_groupbar_with_titles(frame, gi)
@@ -2828,7 +2958,7 @@ pub fn Compositor.composite_and_present(
                 c.blit_one_surface(srv, r.win_id, cr, 0i32, 0i32, cr.w, cr.h, false, eff_opa, tiled_over_bg)
                 if vis.dim_factor_q8 > 0u32 {
                     let cr_phys = c.rect_to_phys(cr)
-                    dim_fb_rect(mut c.fb, c.width, c.height, cr_phys, vis.dim_factor_q8)
+                    c.paint_dim(cr_phys, vis.dim_factor_q8)
                 }
             }
 
@@ -2843,7 +2973,7 @@ pub fn Compositor.composite_and_present(
                     let eff_opa = vis.effective_opacity_q8.to_u8()
                     let rnd = if w.rounding >= 0i32 { w.rounding } else { pal.rounding }
                     let float_phys = c.rect_to_phys(w.float_rect)
-                    osmund_wm_core.render.draw_window_border(mut c.fb, c.width, c.height, float_phys, b, rnd, is_foc, pal)
+                    c.paint_border(float_phys, rnd, is_foc)
                     let cr = osmund_wm_core.layout.Rect {
                         x: w.float_rect.x + b, y: w.float_rect.y + b
                         w: std.num.max(w.float_rect.w - b * 2i32, 1i32)
@@ -2852,7 +2982,7 @@ pub fn Compositor.composite_and_present(
                     c.blit_one_surface(srv, w.win_id, cr, 0i32, 0i32, cr.w, cr.h, false, eff_opa, false)
                     if vis.dim_factor_q8 > 0u32 {
                         let cr_phys = c.rect_to_phys(cr)
-                        dim_fb_rect(mut c.fb, c.width, c.height, cr_phys, vis.dim_factor_q8)
+                        c.paint_dim(cr_phys, vis.dim_factor_q8)
                     }
                 }
             }
@@ -2883,7 +3013,12 @@ pub fn Compositor.composite_and_present(
             // 4b. Optional Pure-Black Broken Screen Dead-Zone Masking (0 work when unconfigured!)
             let mon_nm = c.monitors[c.focused_monitor].name
             if c.safe_areas.find_idx(mon_nm) is .Some(sai) {
-                osmund_wm_core.safe_area.paint_dead_zone_masks(mut c.fb, c.width, c.height, c.safe_areas.monitors[sai])
+                if c.gpu.active {
+                    let masks = osmund_wm_core.safe_area.dead_zone_mask_rects(c.width, c.height, c.safe_areas.monitors[sai])
+                    for mi in 0..masks.len() { c.gpu.fill(masks[mi], 0xFF00_0000u32) }
+                } else {
+                    osmund_wm_core.safe_area.paint_dead_zone_masks(mut c.fb, c.width, c.height, c.safe_areas.monitors[sai])
+                }
             }
 
             // 4c. Active Drag-and-Drop icon surface attached to the pointer cursor
@@ -2905,14 +3040,8 @@ pub fn Compositor.composite_and_present(
             }
 
             // 5. Software Cursor Sprite (for nested Wayland & bare-metal DRM/KMS)
-            if c.draw_cursor_enabled {
-                let sc_cur = c.output_scale_120()
-                let cur_x = scale_px(c.input.cursor_x, sc_cur)
-                let cur_y = scale_px(c.input.cursor_y, sc_cur)
-                osmund_wm_core.render.draw_cursor(
-                    mut c.fb, c.width, c.height, cur_x, cur_y,
-                )
-            }
+            c.paint_cursor()
+            if c.gpu.active { c.gpu.end(had_blur) }
             c.bg_dirty = false
         } else if c.dirty_list.len() > 0u64 {
             // STEADY-STATE FAST PATH: partial damage blit of committing windows only!
@@ -3467,7 +3596,7 @@ priv fn Compositor.handle_single_ipc(
     if cmd == "telemetry" {
         let avg_l = if c.telemetry.layout_runs > 0u64 { c.telemetry.layout_total_ns / c.telemetry.layout_runs } else { 0u64 }
         let avg_f = if c.telemetry.frames_rendered > 0u64 { c.telemetry.frame_total_ns / c.telemetry.frames_rendered } else { 0u64 }
-        return "{\"frames\":${c.telemetry.frames_rendered},\"full_frames\":${c.telemetry.full_frames},\"partial_frames\":${c.telemetry.partial_frames},\"commits\":${c.telemetry.commits_handled},\"windows\":${c.windows.len()},\"layers\":${c.layers.len()},\"groups\":${c.groups.len()},\"screencopies\":${c.telemetry.screencopies},\"peak_windows\":${c.telemetry.peak_windows},\"layout_avg_ns\":$avg_l,\"frame_avg_ns\":$avg_f,\"ipc_commands\":${c.telemetry.ipc_commands},\"idle_skips\":${c.present_gate.idle_skips},\"blur_allocated_bytes\":${c.blur_pool.allocated_bytes()},\"blur_passes_run\":${c.blur_pool.passes_run},\"blur_passes_skipped\":${c.blur_pool.passes_skipped},\"atlas_glyph_gen\":${c.atlas.glyph_generation},\"pipeline_hits\":${c.pipelines.hits}}"
+        return "{\"renderer\":\"${json_esc(c.gpu.renderer_name())}\",\"frames\":${c.telemetry.frames_rendered},\"full_frames\":${c.telemetry.full_frames},\"partial_frames\":${c.telemetry.partial_frames},\"commits\":${c.telemetry.commits_handled},\"windows\":${c.windows.len()},\"layers\":${c.layers.len()},\"groups\":${c.groups.len()},\"screencopies\":${c.telemetry.screencopies},\"peak_windows\":${c.telemetry.peak_windows},\"layout_avg_ns\":$avg_l,\"frame_avg_ns\":$avg_f,\"ipc_commands\":${c.telemetry.ipc_commands},\"idle_skips\":${c.present_gate.idle_skips},\"blur_allocated_bytes\":${c.blur_pool.allocated_bytes()},\"blur_passes_run\":${c.blur_pool.passes_run},\"blur_passes_skipped\":${c.blur_pool.passes_skipped},\"atlas_glyph_gen\":${c.atlas.glyph_generation},\"pipeline_hits\":${c.pipelines.hits}}"
     }
 
     if cmd == "snapshot" || cmd == "readback" {
@@ -3478,6 +3607,7 @@ priv fn Compositor.handle_single_ipc(
                 c.composite_and_present(mut srv)
             }
         }
+        c.sync_fb()
         let img = osmund_wm_core.headless_harness.BgraImage.from_fb(c.width, c.height, c.fb)
         let fhash = img.frame_hash()
         let center_px = img.pixel_at(c.width / 2i32, c.height / 2i32)
