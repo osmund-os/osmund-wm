@@ -409,13 +409,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
         hypr_cfg.ai_mcp_enabled = true
     }
 
-    // Apply monitor scale from hyprland.conf / monitors.conf if present
-    let eff_scale_120 = cli.scale_120
     let mon_desc = "osmund-wm"
     for mi in 0..hypr_cfg.monitors.len() {
-        let mc = hypr_cfg.monitors[mi]
-        if mc.scale_120 != 120u32 { eff_scale_120 = mc.scale_120 }
-        if !mc.desc.is_empty() { mon_desc = mc.desc.clone() }
+        if !hypr_cfg.monitors[mi].desc.is_empty() { mon_desc = hypr_cfg.monitors[mi].desc.clone() }
     }
 
     provide { std.os.Libc } {
@@ -426,6 +422,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
             let eff_w = disp.width
             let eff_h = disp.height
             let mon_name = disp.monitor_name.clone()
+            let eff_scale_120 = osmund_wm.compositor.scale_for(hypr_cfg.monitors, mon_name, cli.scale_120)
             let draw_cursor = disp.kind != .Headless
 
             let srv_opt = osmund_wm.wl_server.WlServer.create(
@@ -514,6 +511,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 move hypr_cfg,
             )
             comp.drm_handle = disp.drm_handle
+            comp.default_scale_120 = cli.scale_120
             srv.set_touch_capability(disp.has_touchscreen())
             // auto: the GPU for a real or nested screen; a headless session stays small and needs no driver
             let want_gpu = cli.renderer == "gpu" || cli.renderer == "software" || (cli.renderer == "auto" && disp.kind != .Headless)
@@ -579,8 +577,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 let retry_rem = comp.retry.remaining_backoff_ns(now_ns)
                 let timeout_opt = osmund_wm_core.pipeline.PresentGate.poll_timeout_ns(
                     osmund_wm_core.pipeline.PollDemand {
-                        has_damage: comp.damage_dirty && !disp.paused && comp.dpms_on
-                        anim_active: anim_active && !disp.paused && comp.dpms_on
+                        has_damage: comp.damage_dirty && !disp.paused && !disp.no_screen && comp.dpms_on
+                        anim_active: anim_active && !disp.paused && !disp.no_screen && comp.dpms_on
                         retry_remaining_ns: retry_rem
                         vfr_enabled: comp.config.vfr
                     },
@@ -725,13 +723,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                     comp.vt_request = 0u32
                 }
 
+                if disp.rescan_screens() {
+                    comp.set_screen(mut srv, mut ipc, disp.monitor_name, disp.width, disp.height, disp.refresh_mhz)
+                }
                 if comp.dpms_on == disp.screen_off {
                     if !disp.set_screen(comp.dpms_on) {
                         std.sys.Stdio.eprintln("osmund-wm: the display would not switch ${if comp.dpms_on { "on" } else { "off" }}")
                         comp.set_dpms(mut srv, mut ipc, !comp.dpms_on)
                     }
                 }
-                if comp.damage_dirty && !disp.paused && comp.dpms_on {
+                if comp.damage_dirty && !disp.paused && !disp.no_screen && comp.dpms_on {
                     srv.hold_releases = comp.direct_scanout_active
                     comp.composite_and_present(mut srv)
                     // The new buffer is composited or queued for flip, so the ones it replaced are free

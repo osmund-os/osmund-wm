@@ -500,6 +500,10 @@ pub struct DisplayBackend {
     pub paused: bool
     /// The screen is switched off (`dpms off`).
     pub screen_off: bool
+    /// No screen is connected: everything keeps running, but nothing is drawn.
+    pub no_screen: bool
+    /// A cable may have been plugged in or pulled out since the screens were last looked at.
+    screens_due: bool
     pub nested: NestedWlClient
 }
 
@@ -524,6 +528,8 @@ pub fn DisplayBackend.headless(width: i32, height: i32) -> DisplayBackend {
         seat: osmund_wm.seat.Seat.none()
         paused: false
         screen_off: false
+        no_screen: false
+        screens_due: false
         nested: NestedWlClient.empty()
     }
 }
@@ -550,6 +556,8 @@ pub fn DisplayBackend.open_nested(host_socket_path: str, width: i32, height: i32
         seat: osmund_wm.seat.Seat.none()
         paused: false
         screen_off: false
+        no_screen: false
+        screens_due: false
             nested: move nc
         })
     }
@@ -612,6 +620,8 @@ pub fn DisplayBackend.open_drm(bus_address: str, session_id: str) -> Option<Disp
         seat: move seat
         paused: false
         screen_off: false
+        no_screen: false
+        screens_due: false
         nested: NestedWlClient.empty()
     }
     b.hotplug_fd = osmund_wm.os_unix.PosixScm.udev_monitor()
@@ -630,7 +640,8 @@ pub fn DisplayBackend.open_drm(bus_address: str, session_id: str) -> Option<Disp
 /// Brings the input devices in line with what is plugged in. New descriptors go to `new_fds` to be polled, and those of
 /// removed devices to `gone_fds` to be deregistered and closed.
 pub fn DisplayBackend.rescan_input(mut b: DisplayBackend, mut new_fds: Vec<i32>, mut gone_fds: Vec<i32>) needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock, std.sys.Fs } {
-    osmund_wm.os_unix.PosixScm.drain(b.hotplug_fd)
+    let what = osmund_wm.os_unix.PosixScm.drain(b.hotplug_fd)
+    if (what & 2u32) != 0u32 { b.screens_due = true }
     // Nothing can be read while another console is shown. The caller rescans on return.
     if b.paused { return }
     let present: Vec<(u32, u32)> = Vec.new()
@@ -770,6 +781,7 @@ pub fn DisplayBackend.poll_seat(mut b: DisplayBackend, mut new_fds: Vec<i32>, mu
                 if (major, minor) == b.drm_id {
                     // Same open file as the one we hold, with DRM master back
                     b.paused = false
+                    b.screens_due = true
                     changed = true
                     let _ = b.light_screen()
                 }
@@ -785,6 +797,7 @@ pub fn DisplayBackend.poll_seat(mut b: DisplayBackend, mut new_fds: Vec<i32>, mu
                 if !used { osmund_wm.os_unix.close_raw_fd(fd) }
             }
             .Woke => {
+                b.screens_due = true
                 if !b.paused {
                     let _ = b.light_screen()
                     changed = true
@@ -876,8 +889,34 @@ pub fn DisplayBackend.poll_events(mut b: DisplayBackend, mut out: Vec<BackendEve
 /// Puts the last frame on the screen, or keeps the screen dark if it is switched off: waking the machine or coming back
 /// from another console must not light it.
 priv fn DisplayBackend.light_screen(b: DisplayBackend) -> bool needs { osmund_wm.os_unix.PosixScm } {
-    if b.kind != .DrmKms || b.drm_handle < 0i32 { return true }
+    if b.kind != .DrmKms || b.drm_handle < 0i32 || b.no_screen { return true }
     (if b.screen_off { osmund_wm.os_unix.PosixScm.drm_off(b.drm_handle) } else { osmund_wm.os_unix.PosixScm.drm_restore(b.drm_handle) }) != 0u32
+}
+
+/// Looks for screens if a cable moved. Returns `true` when the picture now goes to another screen, or to one with another
+/// size: `monitor_name`, `width`, `height` and `refresh_mhz` describe it.
+pub fn DisplayBackend.rescan_screens(mut b: DisplayBackend) -> bool needs { osmund_wm.os_unix.PosixScm, std.sys.Stdio } {
+    if !b.screens_due || b.paused || b.kind != .DrmKms { return false }
+    b.screens_due = false
+    let w = 0i32
+    let h = 0i32
+    let hz = 0i32
+    let nbuf: [u8; 64] = [0u8; 64]
+    let nlen = 0u64
+    let r = osmund_wm.os_unix.PosixScm.drm_replug(b.drm_handle, mut w, mut h, mut hz, mut nbuf, mut nlen)
+    if r == 0u32 { return false }
+    b.no_screen = r == 2u32
+    if b.no_screen {
+        std.sys.Stdio.eprintln("osmund-wm: ${b.monitor_name} was disconnected and there is no other screen; waiting for one")
+        return false
+    }
+    b.width = w
+    b.height = h
+    b.refresh_mhz = hz
+    b.monitor_name = try { std.text.from_utf8_slice(nbuf[0u64..nlen])? } catch { _ => b.monitor_name.clone() }
+    if b.screen_off { let _ = b.light_screen() }
+    std.sys.Stdio.eprintln("osmund-wm: now on ${b.monitor_name}, ${w}x${h}")
+    true
 }
 
 /// Switches the screen on or off. While another console has the screen this only takes effect on return.
@@ -896,7 +935,7 @@ pub fn DisplayBackend.present(mut b: DisplayBackend, pixels: [u32], w: i32, h: i
         .NestedWayland => b.nested.present(pixels, w, h)
         .DrmKms => {
             if b.drm_handle < 0i32 { return .OutputLost }
-            if b.paused || b.screen_off { return .SkippedUnchanged }
+            if b.paused || b.screen_off || b.no_screen { return .SkippedUnchanged }
             let rc = osmund_wm.os_unix.PosixScm.drm_present(b.drm_handle, pixels, w.to_u32(), h.to_u32())
             if rc != 0u32 { .Presented } else { .BusyRetry }
         }
