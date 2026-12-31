@@ -518,7 +518,23 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
         out.push_str("]")
         return out.to_str() ?? "[]"
     }
-    if cmd == "layers" { return "[]" }
+    if cmd == "layers" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{")
+        for mi in 0..c.monitors.len() {
+            if mi > 0u64 { out.push_str(",") }
+            out.push_str("\"${c.monitors[mi].name}\":{\"levels\":{\"0\":[],\"1\":[],\"2\":[],\"3\":[]}}")
+        }
+        out.push_str("}")
+        return out.to_str() ?? "{}"
+    }
+    if cmd == "layouts" { return "[\"dwindle\",\"master\",\"freedom\"]" }
+    if cmd == "configerrors" { return "[]" }
+    if cmd == "locked" {
+        let lck = if c.takeover.session_locked { "true" } else { "false" }
+        return "{\"locked\":$lck}"
+    }
+    if cmd == "descriptions" { return osmund_wm_core.hypr_config.descriptions_json(c.config) }
     if cmd == "devices" { return "{\"mice\":[{\"name\":\"win32-mouse\"}],\"keyboards\":[{\"name\":\"win32-keyboard\",\"layout\":\"${c.config.kb_layout}\"}]}" }
     if cmd == "animations" { return "[[],[]]" }
     if cmd == "mods" { return c.mods.list_json() }
@@ -540,7 +556,7 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
         return "ok"
     }
     if cmd == "version" {
-        return "{\"name\":\"osmund-wm\",\"platform\":\"windows-win32\",\"version\":\"1.2.0\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"layout\":\"${c.config.layout_name}\",\"workspaces\":16,\"dwm_theming\":true,\"hotkeys_registered\":${c.hotkeys_registered}}"
+        return "{\"name\":\"osmund-wm\",\"branch\":\"main\",\"commit\":\"2.0.0\",\"version\":\"2.0.0\",\"dirty\":false,\"commit_message\":\"osmund-wm pure Bloodlang\",\"commit_date\":\"2026-12-31\",\"tag\":\"v2.0.0\",\"commits\":\"1\",\"flags\":[],\"abiHash\":\"osmund-bloodlang-v2\",\"platform\":\"windows-win32\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"layout\":\"${c.config.layout_name}\",\"workspaces\":16,\"dwm_theming\":true,\"hotkeys_registered\":${c.hotkeys_registered}}"
     }
     if cmd == "submap" {
         return if c.active_submap.is_empty() { "default" } else { c.active_submap.clone() }
@@ -1550,6 +1566,12 @@ test "WinCompositor modular 1:1 layout packages hot-switch cleanly and reset wit
             assert comp.handle_ipc("systeminfo").contains("WinEventHook")
             assert comp.handle_ipc("j/cursorpos").contains("\"x\":0")
             assert comp.handle_ipc("j/instances").contains("osmund_wm_win")
+            assert comp.handle_ipc("j/layouts") == "[\"dwindle\",\"master\",\"freedom\"]"
+            assert comp.handle_ipc("j/configerrors") == "[]"
+            assert comp.handle_ipc("j/locked") == "{\"locked\":false}"
+            assert comp.handle_ipc("j/descriptions").contains("\"general:gaps_in\"")
+            assert comp.handle_ipc("j/layers").contains("\"levels\"")
+            assert comp.handle_ipc("j/version").contains("\"abiHash\":\"osmund-bloodlang-v2\"")
             assert Win32Platform.install_event_hooks() == 1u32
             assert Win32Platform.get_dpi_for_window(0u64) == 96u32
             Win32Platform.uninstall_event_hooks()

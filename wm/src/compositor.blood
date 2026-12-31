@@ -95,11 +95,15 @@ pub struct WindowMeta {
     pub fullscreen_mode: u32
     pub force_rgbx: bool
     pub tags: Vec<str>
+    pub xdg_tag: str
+    pub xdg_description: str
+    pub is_xwayland: bool
     pub float_rect: osmund_wm_core.layout.Rect
 }
 
 pub struct LayerMeta {
     pub win_id: u32
+    pub pid: i32
     pub layer: u32
     pub namespace_name: str
     pub width: u32
@@ -390,11 +394,13 @@ priv fn Compositor.log_event(mut c: Compositor, line: str) {
 priv fn Compositor.sync_session_lock_flags(
     mut c: Compositor,
     mut srv: osmund_wm.wl_server.WlServer,
-) {
+) needs { osmund_wm.os_unix.PosixScm } {
     let locked = c.session_lock.is_locked()
+    let changed = c.session_locked != locked
     c.session_locked = locked
     srv.session_locked = locked
     c.takeover.set_session_locked(locked)
+    if changed { srv.broadcast_lock_notification(locked) }
 }
 
 /// Applies a 256-entry hardware DRM gamma LUT for colour temperature `kelvin` (1000K..10000K).
@@ -1478,6 +1484,9 @@ pub fn Compositor.handle_wl_action(
                 fullscreen_mode: if eval.fullscreen { 2u32 } else { 0u32 }
                 force_rgbx: false
                 tags: Vec.new()
+                xdg_tag: ""
+                xdg_description: ""
+                is_xwayland: false
                 float_rect: osmund_wm_core.layout.Rect { x: fx, y: fy, w: fw, h: fh }
             })
             let tws = target_ws.to_u64()
@@ -1605,10 +1614,10 @@ pub fn Compositor.handle_wl_action(
                 c.input.drag_orig_rect = c.windows[mi].float_rect
             }
         }
-        .LayerSurfaceMap { win_id, layer, ns, w, h, anchor, exclusive_zone, m_top, m_right, m_bottom, m_left, kb_interactivity } => {
+        .LayerSurfaceMap { win_id, pid, layer, ns, w, h, anchor, exclusive_zone, m_top, m_right, m_bottom, m_left, kb_interactivity } => {
             let lrule = c.mods.evaluate_layer_rules(c.config.layer_rules, ns)
             c.layers.push(LayerMeta {
-                win_id: win_id, layer: layer, namespace_name: ns.clone()
+                win_id: win_id, pid: pid, layer: layer, namespace_name: ns.clone()
                 width: w, height: h, anchor: anchor, exclusive_zone: exclusive_zone
                 m_top: m_top, m_right: m_right, m_bottom: m_bottom, m_left: m_left
                 kb_interactivity: kb_interactivity, no_anim: lrule.no_anim, blur: lrule.blur
@@ -1903,6 +1912,85 @@ pub fn Compositor.handle_wl_action(
         .DragStarted { .. } | .DragUpdated => {
             c.bg_dirty = true
             c.damage_dirty = true
+        }
+        .CtmCommit { .. } | .CtmReset => {
+            c.bg_dirty = true
+            c.damage_dirty = true
+        }
+        .SurfaceOpacity { win_id, opacity_q8 } => {
+            if c.find_window_meta(win_id) is .Some(wi) {
+                let q8 = std.num.min(opacity_q8, 255u32)
+                c.windows[wi].opacity = q8.to_u8()
+                c.windows[wi].rule_opacity_q8 = if opacity_q8 >= 256u32 { 0u32 } else { std.num.max(q8, 1u32) }
+                c.bg_dirty = true
+                c.damage_dirty = true
+            }
+        }
+        .PointerWarp { client_id, surface_id, win_id, local_x, local_y, .. } => {
+            let sx = 0i32
+            let sy = 0i32
+            let found = for pi in 0..c.popups.len() {
+                if c.popups[pi].client_id == client_id && c.popups[pi].surface_id == surface_id {
+                    sx = c.popups[pi].screen_rect.x
+                    sy = c.popups[pi].screen_rect.y
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found && win_id != 0u32 {
+                let in_tiled = for ti in 0..c.tiled.len() {
+                    if c.tiled[ti].win_id == win_id {
+                        sx = c.tiled[ti].client.x
+                        sy = c.tiled[ti].client.y
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !in_tiled {
+                    if c.find_window_meta(win_id) is .Some(wi) {
+                        sx = c.windows[wi].float_rect.x
+                        sy = c.windows[wi].float_rect.y
+                    } else {
+                        for li in 0..c.layers.len() {
+                            if c.layers[li].win_id == win_id {
+                                sx = c.layers[li].rect.x
+                                sy = c.layers[li].rect.y
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            let wx = std.num.clamp(sx + local_x, 0i32, std.num.max(c.width - 1i32, 0i32))
+            let wy = std.num.clamp(sy + local_y, 0i32, std.num.max(c.height - 1i32, 0i32))
+            c.handle_backend_event(mut srv, mut ipc, .PointerMotionAbs { x: wx, y: wy })
+        }
+        .SystemBell { win_id } => {
+            let addr = if win_id != 0u32 { "0x${win_id}" } else { "" }
+            ipc.broadcast_event(osmund_wm_core.plugin_host.evt_bell(addr))
+        }
+        .ToplevelTag { win_id, tag } => {
+            if c.find_window_meta(win_id) is .Some(wi) {
+                c.windows[wi].xdg_tag = tag.clone()
+            }
+        }
+        .ToplevelDescription { win_id, description } => {
+            if c.find_window_meta(win_id) is .Some(wi) {
+                c.windows[wi].xdg_description = description.clone()
+            }
+        }
+        .XWaylandSurfaceSerial { client_id, surface_id, serial } => {
+            let _ = c.xwayland.pair_surface_by_serial(surface_id, serial)
+            if srv.find_surface_idx_on_client(client_id, surface_id) is .Some((ci, si)) {
+                let wid = srv.clients[ci].surfaces[si].win_id
+                if wid != 0u32 {
+                    if c.find_window_meta(wid) is .Some(wi) {
+                        c.windows[wi].is_xwayland = true
+                    }
+                }
+            }
         }
     }
 }
@@ -2369,6 +2457,89 @@ priv fn json_esc(s: str) -> str {
     s.replace("\\", "\\\\").replace("\"", "\\\"")
 }
 
+priv fn Compositor.window_title_for(c: Compositor, win_id: u32) -> str {
+    if win_id == 0u32 { return "" }
+    if c.find_window_meta(win_id) is .Some(wi) { return c.windows[wi].title.clone() }
+    ""
+}
+
+priv fn Compositor.ws_has_fullscreen(c: Compositor, ws: u64) -> bool {
+    let ws32 = ws.to_u32()
+    for i in 0..c.windows.len() {
+        if c.windows[i].workspace == ws32 && c.windows[i].fullscreen { return true }
+    }
+    false
+}
+
+priv fn Compositor.is_window_inhibiting_idle(c: Compositor, srv: osmund_wm.wl_server.WlServer, win_id: u32) -> bool {
+    if c.idle_mgr.inhibitors.len() == 0u64 { return false }
+    let .Some((cid, sid)) = srv.find_win_surface(win_id) else { return false }
+    let key = (cid.to_u64() << 32u64) | sid.to_u64()
+    for i in 0..c.idle_mgr.inhibitors.len() {
+        if c.idle_mgr.inhibitors[i] == key { return true }
+    }
+    false
+}
+
+priv fn Compositor.format_window_json(c: Compositor, srv: osmund_wm.wl_server.WlServer, wi: u64) -> str {
+    let w = c.windows[wi]
+    let rx = w.float_rect.x
+    let ry = w.float_rect.y
+    let rw = w.float_rect.w
+    let rh = w.float_rect.h
+    if !w.floating {
+        for ti in 0..c.tiled.len() {
+            if c.tiled[ti].win_id == w.win_id {
+                rx = c.tiled[ti].frame.x
+                ry = c.tiled[ti].frame.y
+                rw = c.tiled[ti].frame.w
+                rh = c.tiled[ti].frame.h
+                break
+            }
+        }
+    }
+    let fl_s = if w.floating { "true" } else { "false" }
+    let ps_s = if w.pseudo { "true" } else { "false" }
+    let fs_n = if w.fullscreen { if w.fullscreen_mode > 0u32 { w.fullscreen_mode } else { 2u32 } } else { 0u32 }
+    let pin_s = if w.pinned { "true" } else { "false" }
+    let act_s = if w.win_id == c.focused_win { "true" } else { "false" }
+    let xw_s = if w.is_xwayland { "true" } else { "false" }
+    let inh_s = if c.is_window_inhibiting_idle(srv, w.win_id) { "true" } else { "false" }
+    let (_, _, ctype) = srv.surface_scanout_hints(w.win_id)
+    let ct_s = match ctype {
+        .None => "none"
+        .Photo => "photo"
+        .Video => "video"
+        .Game => "game"
+    }
+    let fhid = c.mods.focus_history_id(w.win_id)
+    let wname = c.ws_name(w.workspace)
+    let cls = json_esc(w.app_id)
+    let icls = json_esc(w.initial_class)
+    let ttl = json_esc(w.title)
+    let ittl = json_esc(w.initial_title)
+    let xtag = json_esc(w.xdg_tag)
+    let xdesc = json_esc(w.xdg_description)
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"address\":\"0x${w.win_id}\",\"id\":${w.win_id},\"mapped\":true,\"hidden\":false,\"at\":[$rx,$ry],\"size\":[$rw,$rh],\"workspace\":{\"id\":${w.workspace},\"name\":\"$wname\"},\"floating\":$fl_s,\"pseudo\":$ps_s,\"monitor\":${w.monitor_id},\"class\":\"$cls\",\"title\":\"$ttl\",\"initialClass\":\"$icls\",\"initialTitle\":\"$ittl\",\"pid\":${w.pid},\"xwayland\":$xw_s,\"pinned\":$pin_s,\"fullscreen\":$fs_n,\"fullscreenClient\":$fs_n,\"grouped\":[")
+    if w.group_id != 0u32 {
+        if c.find_group_idx(w.group_id) is .Some(gi) {
+            for mi in 0..c.groups[gi].members.len() {
+                if mi > 0u64 { out.push_str(",") }
+                out.push_str("\"0x${c.groups[gi].members[mi]}\"")
+            }
+        }
+    }
+    out.push_str("],\"tags\":[")
+    for ti in 0..w.tags.len() {
+        if ti > 0u64 { out.push_str(",") }
+        out.push_str("\"${json_esc(w.tags[ti])}\"")
+    }
+    out.push_str("],\"swallowing\":\"0x0\",\"focusHistoryID\":$fhid,\"inhibitingIdle\":$inh_s,\"xdgTag\":\"$xtag\",\"xdgDescription\":\"$xdesc\",\"contentType\":\"$ct_s\",\"focused\":$act_s}")
+    out.to_str() ?? "{}"
+}
+
 priv fn Compositor.handle_single_ipc(
     mut c: Compositor,
     mut srv: osmund_wm.wl_server.WlServer,
@@ -2386,40 +2557,8 @@ priv fn Compositor.handle_single_ipc(
         let out = std.bytes.Bytes.new()
         out.push_str("[")
         for i in 0..c.windows.len() {
-            let w = c.windows[i]
-            let rx = w.float_rect.x
-            let ry = w.float_rect.y
-            let rw = w.float_rect.w
-            let rh = w.float_rect.h
-            if !w.floating {
-                for ti in 0..c.tiled.len() {
-                    if c.tiled[ti].win_id == w.win_id {
-                        rx = c.tiled[ti].frame.x
-                        ry = c.tiled[ti].frame.y
-                        rw = c.tiled[ti].frame.w
-                        rh = c.tiled[ti].frame.h
-                        break
-                    }
-                }
-            }
             if i > 0u64 { out.push_str(",") }
-            let fl_s = if w.floating { "true" } else { "false" }
-            let ps_s = if w.pseudo { "true" } else { "false" }
-            let fs_n = if w.fullscreen { if w.fullscreen_mode > 0u32 { w.fullscreen_mode } else { 2u32 } } else { 0u32 }
-            let pin_s = if w.pinned { "true" } else { "false" }
-            let act_s = if w.win_id == c.focused_win { "true" } else { "false" }
-            let fhid = c.mods.focus_history_id(w.win_id)
-            let wname = c.ws_name(w.workspace)
-            let cls = json_esc(w.app_id)
-            let icls = json_esc(w.initial_class)
-            let ttl = json_esc(w.title)
-            let ittl = json_esc(w.initial_title)
-            out.push_str("{\"address\":\"0x${w.win_id}\",\"id\":${w.win_id},\"mapped\":true,\"hidden\":false,\"at\":[$rx,$ry],\"size\":[$rw,$rh],\"workspace\":{\"id\":${w.workspace},\"name\":\"$wname\"},\"floating\":$fl_s,\"pseudo\":$ps_s,\"monitor\":${w.monitor_id},\"class\":\"$cls\",\"title\":\"$ttl\",\"initialClass\":\"$icls\",\"initialTitle\":\"$ittl\",\"pid\":${w.pid},\"xwayland\":false,\"pinned\":$pin_s,\"fullscreen\":$fs_n,\"fullscreenClient\":$fs_n,\"grouped\":[],\"tags\":[")
-            for ti in 0..w.tags.len() {
-                if ti > 0u64 { out.push_str(",") }
-                out.push_str("\"${json_esc(w.tags[ti])}\"")
-            }
-            out.push_str("],\"focused\":$act_s,\"focusHistoryID\":$fhid}")
+            out.push_str(c.format_window_json(srv, i))
         }
         out.push_str("]")
         return out.to_str() ?? "[]"
@@ -2428,12 +2567,7 @@ priv fn Compositor.handle_single_ipc(
     if cmd == "activewindow" {
         if c.focused_win == 0u32 { return "{}" }
         if c.find_window_meta(c.focused_win) is .Some(wi) {
-            let w = c.windows[wi]
-            let wname = c.ws_name(w.workspace)
-            let cls = json_esc(w.app_id)
-            let ttl = json_esc(w.title)
-            let fl_s = if w.floating { "true" } else { "false" }
-            return "{\"address\":\"0x${w.win_id}\",\"id\":${w.win_id},\"mapped\":true,\"workspace\":{\"id\":${w.workspace},\"name\":\"$wname\"},\"floating\":$fl_s,\"monitor\":${w.monitor_id},\"class\":\"$cls\",\"title\":\"$ttl\",\"pid\":${w.pid}}"
+            return c.format_window_json(srv, wi)
         }
         return "{}"
     }
@@ -2443,7 +2577,10 @@ priv fn Compositor.handle_single_ipc(
         let cnt = c.ws_window_count(wi)
         let wname = c.ws_name(wi.to_u32())
         let mname = c.monitors[c.focused_monitor].name
-        return "{\"id\":$wi,\"name\":\"$wname\",\"monitor\":\"$mname\",\"monitorID\":0,\"windows\":$cnt,\"hasfullscreen\":false,\"lastwindow\":\"0x${c.focused_win}\"}"
+        let mid = c.monitors[c.focused_monitor].id
+        let hfs = if c.ws_has_fullscreen(wi) { "true" } else { "false" }
+        let lw_title = json_esc(c.window_title_for(c.focused_win))
+        return "{\"id\":$wi,\"name\":\"$wname\",\"monitor\":\"$mname\",\"monitorID\":$mid,\"windows\":$cnt,\"hasfullscreen\":$hfs,\"lastwindow\":\"0x${c.focused_win}\",\"lastwindowtitle\":\"$lw_title\",\"ispersistent\":false}"
     }
 
     if cmd == "workspaces" {
@@ -2451,12 +2588,16 @@ priv fn Compositor.handle_single_ipc(
         out.push_str("[")
         let emitted = 0u32
         let mname = c.monitors[c.focused_monitor].name
+        let mid = c.monitors[c.focused_monitor].id
         for ws in 0..WS_COUNT {
             let cnt = c.ws_window_count(ws)
             if cnt > 0u32 || ws == c.ws_idx() {
                 if emitted > 0u32 { out.push_str(",") }
                 let wname = c.ws_name(ws.to_u32())
-                out.push_str("{\"id\":$ws,\"name\":\"$wname\",\"monitor\":\"$mname\",\"monitorID\":0,\"windows\":$cnt,\"hasfullscreen\":false,\"lastwindow\":\"0x${c.ws_focused[ws]}\"}")
+                let hfs = if c.ws_has_fullscreen(ws) { "true" } else { "false" }
+                let lw = c.ws_focused[ws]
+                let lw_title = json_esc(c.window_title_for(lw))
+                out.push_str("{\"id\":$ws,\"name\":\"$wname\",\"monitor\":\"$mname\",\"monitorID\":$mid,\"windows\":$cnt,\"hasfullscreen\":$hfs,\"lastwindow\":\"0x$lw\",\"lastwindowtitle\":\"$lw_title\",\"ispersistent\":false}")
                 emitted += 1u32
             }
         }
@@ -2471,6 +2612,7 @@ priv fn Compositor.handle_single_ipc(
             let m = c.monitors[i]
             if i > 0u64 { out.push_str(",") }
             let hz = m.refresh_mhz.to_f64() / 1000.0
+            let hz_int = std.num.max(m.refresh_mhz / 1000i32, 1i32)
             let sc = m.scale_120.to_f64() / 120.0
             let foc = if m.focused { "true" } else { "false" }
             let dpms = if m.dpms { "true" } else { "false" }
@@ -2481,7 +2623,7 @@ priv fn Compositor.handle_single_ipc(
             let rt = std.num.max(m.reserved_t, c.config.layout_bar_top)
             let rr = std.num.max(m.reserved_r, c.config.layout_bar_right)
             let rb = std.num.max(m.reserved_b, c.config.layout_bar_bottom)
-            out.push_str("{\"id\":${m.id},\"name\":\"${m.name}\",\"description\":\"${m.desc}\",\"width\":${m.width},\"height\":${m.height},\"refreshRate\":$hz,\"x\":${m.x},\"y\":${m.y},\"activeWorkspace\":{\"id\":$cur_ws,\"name\":\"$wname\"},\"specialWorkspace\":{\"id\":0,\"name\":\"${m.special_ws_name}\"},\"reserved\":[$rl,$rt,$rr,$rb],\"scale\":$sc,\"transform\":${m.transform},\"focused\":$foc,\"dpmsStatus\":$dpms,\"vrr\":$vrr}")
+            out.push_str("{\"id\":${m.id},\"name\":\"${m.name}\",\"description\":\"${m.desc}\",\"make\":\"OSmund\",\"model\":\"Virtual\",\"serial\":\"\",\"width\":${m.width},\"height\":${m.height},\"physicalWidth\":530,\"physicalHeight\":300,\"refreshRate\":$hz,\"x\":${m.x},\"y\":${m.y},\"activeWorkspace\":{\"id\":$cur_ws,\"name\":\"$wname\"},\"specialWorkspace\":{\"id\":0,\"name\":\"${m.special_ws_name}\"},\"reserved\":[$rl,$rt,$rr,$rb],\"scale\":$sc,\"transform\":${m.transform},\"focused\":$foc,\"dpmsStatus\":$dpms,\"vrr\":$vrr,\"solitary\":\"0\",\"solitaryBlockedBy\":null,\"activelyTearing\":false,\"tearingBlockedBy\":null,\"directScanoutTo\":\"0\",\"directScanoutBlockedBy\":null,\"disabled\":false,\"currentFormat\":\"XRGB8888\",\"mirrorOf\":\"none\",\"availableModes\":[\"${m.width}x${m.height}@${hz_int}.00Hz\"],\"colorManagementPreset\":\"srgb\",\"sdrBrightness\":1.0,\"sdrSaturation\":1.0,\"sdrMinLuminance\":0.2,\"sdrMaxLuminance\":250}")
         }
         out.push_str("]")
         return out.to_str() ?? "[]"
@@ -2507,14 +2649,49 @@ priv fn Compositor.handle_single_ipc(
 
     if cmd == "layers" {
         let out = std.bytes.Bytes.new()
-        out.push_str("[")
-        for i in 0..c.layers.len() {
-            let l = c.layers[i]
-            if i > 0u64 { out.push_str(",") }
-            out.push_str("{\"id\":${l.win_id},\"layer\":${l.layer},\"namespace\":\"${l.namespace_name}\",\"x\":${l.rect.x},\"y\":${l.rect.y},\"w\":${l.rect.w},\"h\":${l.rect.h},\"exclusiveZone\":${l.exclusive_zone}}")
+        out.push_str("{")
+        for mi in 0..c.monitors.len() {
+            if mi > 0u64 { out.push_str(",") }
+            let mname = json_esc(c.monitors[mi].name)
+            out.push_str("\"$mname\":{\"levels\":{")
+            for lvl in 0..4u32 {
+                if lvl > 0u32 { out.push_str(",") }
+                out.push_str("\"$lvl\":[")
+                if mi == 0u64 {
+                    let emitted = 0u32
+                    for i in 0..c.layers.len() {
+                        let l = c.layers[i]
+                        if l.layer == lvl {
+                            if emitted > 0u32 { out.push_str(",") }
+                            out.push_str("{\"address\":\"0x${l.win_id}\",\"x\":${l.rect.x},\"y\":${l.rect.y},\"w\":${l.rect.w},\"h\":${l.rect.h},\"namespace\":\"${json_esc(l.namespace_name)}\",\"pid\":${l.pid}}")
+                            emitted += 1u32
+                        }
+                    }
+                }
+                out.push_str("]")
+            }
+            out.push_str("}}")
         }
-        out.push_str("]")
-        return out.to_str() ?? "[]"
+        out.push_str("}")
+        return out.to_str() ?? "{}"
+    }
+
+    if cmd == "layouts" {
+        return "[\"dwindle\",\"master\",\"freedom\"]"
+    }
+
+    if cmd == "configerrors" {
+        if c.last_error.is_empty() { return "[]" }
+        return "[\"${json_esc(c.last_error)}\"]"
+    }
+
+    if cmd == "locked" {
+        let lck = if c.session_lock.is_locked() { "true" } else { "false" }
+        return "{\"locked\":$lck}"
+    }
+
+    if cmd == "descriptions" {
+        return osmund_wm_core.hypr_config.descriptions_json(c.config)
     }
 
     if cmd == "devices" {
@@ -2556,7 +2733,7 @@ priv fn Compositor.handle_single_ipc(
     }
 
     if cmd == "version" {
-        return "{\"name\":\"osmund-wm\",\"branch\":\"main\",\"version\":\"2.0.0\",\"tag\":\"v2.0.0\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"layout\":\"${c.config.layout_name}\",\"workspaces\":16,\"protocols\":53,\"damage_tracking\":true,\"simd\":\"avx2-u32x8\",\"backends\":[\"headless\",\"wayland\",\"drm\"]}"
+        return "{\"name\":\"osmund-wm\",\"branch\":\"main\",\"commit\":\"2.0.0\",\"version\":\"2.0.0\",\"dirty\":false,\"commit_message\":\"osmund-wm pure Bloodlang\",\"commit_date\":\"2026-12-31\",\"tag\":\"v2.0.0\",\"commits\":\"1\",\"flags\":[],\"abiHash\":\"osmund-bloodlang-v2\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"layout\":\"${c.config.layout_name}\",\"workspaces\":16,\"protocols\":65,\"damage_tracking\":true,\"simd\":\"avx2-u32x8\",\"backends\":[\"headless\",\"wayland\",\"drm\"]}"
     }
 
     if cmd == "mods" { return c.mods.list_json() }
@@ -2585,7 +2762,7 @@ priv fn Compositor.handle_single_ipc(
 
     if cmd == "systeminfo" {
         let act_kb = c.xkb.active_layout()
-        return "osmund-wm 2.0.0 (Bloodlang, linux-wayland, 0 unsafe, 53 Wayland protocols, monitors=${c.monitors.len()}, layout=${c.config.layout_name}, xkb=$act_kb, gamma=${c.color_state.gamma_temp_k}K, plugins=${c.plugins.plugins.len()}, dpms=${c.dpms_on})"
+        return "osmund-wm 2.0.0 (Bloodlang, linux-wayland, 0 unsafe, 65 Wayland protocols, monitors=${c.monitors.len()}, layout=${c.config.layout_name}, xkb=$act_kb, gamma=${c.color_state.gamma_temp_k}K, plugins=${c.plugins.plugins.len()}, dpms=${c.dpms_on})"
     }
 
     if cmd == "cursorpos" {
@@ -4585,14 +4762,14 @@ test "Compositor handles layer exclusive zones, Master+Dwindle layouts, and name
     assert comp.fb.len() == 0u64
     // Add top bar (24px) & bottom dock (48px) layer surfaces like OSmund shell!
     comp.layers.push(LayerMeta {
-        win_id: 100u32, layer: 2u32, namespace_name: "osmund-bar"
+        win_id: 100u32, pid: 1000i32, layer: 2u32, namespace_name: "osmund-bar"
         width: 1920u32, height: 24u32, anchor: 13u32, exclusive_zone: 24i32
         m_top: 0i32, m_right: 0i32, m_bottom: 0i32, m_left: 0i32
         kb_interactivity: 0u32, no_anim: false, blur: true
         rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 24i32 }
     })
     comp.layers.push(LayerMeta {
-        win_id: 101u32, layer: 2u32, namespace_name: "osmund-dock"
+        win_id: 101u32, pid: 1000i32, layer: 2u32, namespace_name: "osmund-dock"
         width: 800u32, height: 48u32, anchor: 2u32, exclusive_zone: 48i32
         m_top: 0i32, m_right: 0i32, m_bottom: 0i32, m_left: 0i32
         kb_interactivity: 0u32, no_anim: false, blur: true
@@ -4732,7 +4909,7 @@ test "Milestones 13-18 wiring: plugins, switchxkblayout, renameworkspace, floati
 
                     // 6. systeminfo, instances, notify/dismissnotify, seterror, rollinglog, globalshortcuts
                     let sinfo = comp.handle_ipc_command(mut srv, mut ipc, "systeminfo")
-                    assert sinfo.contains("osmund-wm 2.0.0") && sinfo.contains("53 Wayland protocols")
+                    assert sinfo.contains("osmund-wm 2.0.0") && sinfo.contains("65 Wayland protocols")
                     assert comp.handle_ipc_command(mut srv, mut ipc, "j/instances").contains("sig_m18")
                     assert comp.handle_ipc_command(mut srv, mut ipc, "notify 1 3000 rgb(c8102e) hello") == "ok"
                     assert comp.notifications.len() == 1u64
@@ -4797,8 +4974,35 @@ test "Milestones 13-18 wiring: plugins, switchxkblayout, renameworkspace, floati
                     assert comp.fb[0u64] == 0xFF00_0000u32 && comp.fb[320u64 * 640u64 + 320u64] == 0xFF00_0000u32
                     // Recovery lock client acquires and cleanly unlocks
                     comp.handle_wl_action(mut srv, mut ipc, .SessionLockAcquire { client_id: 10u32, lock_obj_id: 101u32 })
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/locked") == "{\"locked\":true}"
                     comp.handle_wl_action(mut srv, mut ipc, .SessionLockUnlock { client_id: 10u32 })
                     assert !comp.session_lock.is_locked() && !comp.session_locked && !comp.takeover.session_locked
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/locked") == "{\"locked\":false}"
+
+                    // 12. Milestone 20: 4 new IPC queries + exact Hyprland 0.53.3 JSON schemas + PointerWarp/ToplevelTag/Layers dict
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/layouts") == "[\"dwindle\",\"master\",\"freedom\"]"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/configerrors") == "[]"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "seterror rgba(ff0000ff) syntax") == "ok"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/configerrors").contains("syntax")
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "seterror disable") == "ok"
+                    let desc_j = comp.handle_ipc_command(mut srv, mut ipc, "j/descriptions")
+                    assert desc_j.contains("\"general:gaps_in\"") && desc_j.contains("\"decoration:rounding\"") && desc_j.contains("\"misc:vfr\"")
+
+                    // ToplevelTag + ToplevelDescription + PointerWarp + exact j/clients & j/activewindow schemas
+                    comp.handle_wl_action(mut srv, mut ipc, .ToplevelTag { win_id: 2u32, tag: "editor-main" })
+                    comp.handle_wl_action(mut srv, mut ipc, .ToplevelDescription { win_id: 2u32, description: "Primary Editor" })
+                    comp.handle_wl_action(mut srv, mut ipc, .PointerWarp { client_id: 1u32, surface_id: 20u32, win_id: 2u32, local_x: 15i32, local_y: 25i32, serial: 1u32 })
+                    let aw_j = comp.handle_ipc_command(mut srv, mut ipc, "j/activewindow")
+                    assert aw_j.contains("\"xdgTag\":\"editor-main\"") && aw_j.contains("\"xdgDescription\":\"Primary Editor\"")
+                    assert aw_j.contains("\"contentType\":\"none\"") && aw_j.contains("\"swallowing\":\"0x0\"") && aw_j.contains("\"inhibitingIdle\":false")
+                    let mon_j = comp.handle_ipc_command(mut srv, mut ipc, "j/monitors")
+                    assert mon_j.contains("\"make\":\"OSmund\"") && mon_j.contains("\"currentFormat\":\"XRGB8888\"") && mon_j.contains("\"colorManagementPreset\":\"srgb\"")
+                    let aws_j = comp.handle_ipc_command(mut srv, mut ipc, "j/activeworkspace")
+                    assert aws_j.contains("\"ispersistent\":false") && aws_j.contains("\"lastwindowtitle\":\"CODE\"")
+                    let ver_j = comp.handle_ipc_command(mut srv, mut ipc, "j/version")
+                    assert ver_j.contains("\"abiHash\":\"osmund-bloodlang-v2\"") && ver_j.contains("\"protocols\":65")
+                    let lay_j = comp.handle_ipc_command(mut srv, mut ipc, "j/layers")
+                    assert lay_j.contains("\"HEADLESS-1\":{\"levels\":{\"0\":[],\"1\":[],\"2\":[],\"3\":[]}}")
 
                     ipc.destroy()
                     srv.destroy()

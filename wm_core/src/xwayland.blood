@@ -48,6 +48,7 @@ pub fn XWaylandConfig.default() -> XWaylandConfig {
 pub struct X11Window {
     pub xid: u32
     pub wl_surface_id: u32
+    pub wl_serial: u64
     pub win_id: u32
     pub wm_class: str
     pub wm_instance: str
@@ -152,6 +153,7 @@ pub fn XWaylandManager.register_window(
     m.windows.push(X11Window {
         xid: xid
         wl_surface_id: 0u32
+        wl_serial: 0u64
         win_id: 0u32
         wm_class: wm_class.clone()
         wm_instance: ""
@@ -178,6 +180,38 @@ pub fn XWaylandManager.pair_surface(mut m: XWaylandManager, xid: u32, wl_surface
         }
     }
     false
+}
+
+/// Pairs an X11 surface via modern `xwayland_shell_v1` `WL_SURFACE_SERIAL` (`set_serial`).
+pub fn XWaylandManager.pair_surface_by_serial(mut m: XWaylandManager, wl_surface_id: u32, serial: u64) -> bool {
+    if serial == 0u64 { return false }
+    for i in 0..m.windows.len() {
+        if m.windows[i].wl_serial == serial || m.windows[i].wl_surface_id == wl_surface_id {
+            m.windows[i].wl_surface_id = wl_surface_id
+            m.windows[i].wl_serial = serial
+            return true
+        }
+    }
+    // Record pending XWayland surface serial until X11 window message arrives
+    m.windows.push(X11Window {
+        xid: (serial & 0xFFFF_FFFFu64).to_u32()
+        wl_surface_id: wl_surface_id
+        wl_serial: serial
+        win_id: 0u32
+        wm_class: "xwayland"
+        wm_instance: ""
+        wm_name: ""
+        window_type: .Normal
+        override_redirect: false
+        mapped: true
+        floating: false
+        fullscreen: false
+        x: 0i32
+        y: 0i32
+        w: 800i32
+        h: 600i32
+    })
+    true
 }
 
 pub fn XWaylandManager.unmap_window(mut m: XWaylandManager, xid: u32) {

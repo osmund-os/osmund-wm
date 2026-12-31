@@ -76,6 +76,18 @@ priv const GLOBAL_IMAGE_COPY_CAPTURE: u32 = 50u32
 priv const GLOBAL_POINTER_GESTURES: u32 = 51u32
 priv const GLOBAL_TABLET_MGR: u32 = 52u32
 priv const GLOBAL_INPUT_METHOD: u32 = 53u32
+priv const GLOBAL_HYPR_CTM: u32 = 54u32
+priv const GLOBAL_HYPR_LOCK_NOTIFY: u32 = 55u32
+priv const GLOBAL_HYPR_SURFACE: u32 = 56u32
+priv const GLOBAL_HYPR_TOPLEVEL_MAP: u32 = 57u32
+priv const GLOBAL_KDE_SERVER_DECO: u32 = 58u32
+priv const GLOBAL_WL_DRM: u32 = 59u32
+priv const GLOBAL_DRM_LEASE: u32 = 60u32
+priv const GLOBAL_POINTER_WARP: u32 = 61u32
+priv const GLOBAL_SYSTEM_BELL: u32 = 62u32
+priv const GLOBAL_TOPLEVEL_TAG: u32 = 63u32
+priv const GLOBAL_XWAYLAND_SHELL: u32 = 64u32
+priv const GLOBAL_TEXT_INPUT_V1: u32 = 65u32
 
 // Full evdev XKB v1 keymap (GB/US base with navigation, F-keys, punctuation, modifiers)
 priv const XKB_KEYMAP_GB: str = """
@@ -168,7 +180,7 @@ pub enum WlAction {
     ToplevelRequestMaximize { win_id: u32 }
     ToplevelRequestMove { win_id: u32 }
     LayerSurfaceMap {
-        win_id: u32, layer: u32, ns: str, w: u32, h: u32,
+        win_id: u32, pid: i32, layer: u32, ns: str, w: u32, h: u32,
         anchor: u32, exclusive_zone: i32, m_top: i32, m_right: i32, m_bottom: i32, m_left: i32,
         kb_interactivity: u32,
     }
@@ -208,6 +220,14 @@ pub enum WlAction {
     PopupDestroy { client_id: u32, xdg_popup_id: u32, surface_id: u32 }
     DragStarted { source_client_id: u32, icon_surface_id: u32 }
     DragUpdated
+    CtmCommit { count: u32 }
+    CtmReset
+    SurfaceOpacity { win_id: u32, opacity_q8: u32 }
+    PointerWarp { client_id: u32, surface_id: u32, win_id: u32, local_x: i32, local_y: i32, serial: u32 }
+    SystemBell { win_id: u32 }
+    ToplevelTag { win_id: u32, tag: str }
+    ToplevelDescription { win_id: u32, description: str }
+    XWaylandSurfaceSerial { client_id: u32, surface_id: u32, serial: u64 }
 }
 
 @derive(Copy, Eq)
@@ -315,6 +335,29 @@ priv enum ObjKind {
     RelativePointerObj
     TextInputMgr
     TextInputObj
+    ExtToplevelList
+    ForeignToplevelHandle { win_id: u32 }
+    ExtToplevelHandle { win_id: u32 }
+    HyprCtmCtrlMgr { blocked: bool }
+    HyprLockNotifier
+    HyprLockNotification
+    HyprSurfaceMgr
+    HyprSurface { surface_id: u32 }
+    HyprToplevelMapMgr
+    HyprToplevelMapHandle
+    KdeServerDecoMgr
+    KdeServerDeco
+    WlDrm
+    DrmLeaseDevice
+    DrmLeaseRequest
+    DrmLease
+    PointerWarpMgr
+    SystemBellMgr
+    ToplevelTagMgr
+    XWaylandShell
+    XWaylandSurface { surface_id: u32 }
+    TextInputV1Mgr
+    TextInputV1Obj
     GenericObj
 }
 
@@ -361,6 +404,7 @@ pub struct SurfaceState {
     pub layer_m_bottom: i32
     pub layer_m_left: i32
     pub layer_kb_interactivity: u32
+    pub layer_exclusive_edge: u32
     pub dmg_has_rect: bool
     pub dmg_x0: i32
     pub dmg_y0: i32
@@ -395,8 +439,25 @@ pub struct SurfaceState {
     pub has_explicit_sync: bool
     pub pending_pres_cbs: Vec<u32>
     pub active_pres_cbs: Vec<u32>
+    pub pending_hypr_opacity_q8: u32
+    pub current_hypr_opacity_q8: u32
+    pub hypr_opacity_dirty: bool
+    pub pending_visible_region_id: u32
+    pub current_visible_region_id: u32
+    pub xdg_tag: str
+    pub xdg_description: str
+    pub is_xwayland: bool
+    pub pending_xwayland_serial: u64
+    pub xwayland_serial: u64
+    pub xwayland_serial_dirty: bool
     pub title: str
     pub app_id: str
+}
+
+@derive(Copy)
+pub struct OutputCtm {
+    pub output_obj_id: u32
+    pub mat: [i32; 9]
 }
 
 pub struct DmabufParamsPending {
@@ -459,6 +520,8 @@ pub struct WlClient {
     pub dmabuf_buffers: Vec<DmabufBufferRecord>
     pub sync_timelines: Vec<osmund_wm_core.dmabuf.SyncTimeline>
     pub relative_pointers: Vec<u32>
+    pub lock_notifications: Vec<u32>
+    pub pending_ctms: Vec<OutputCtm>
     pub security_ctx: osmund_wm_core.protocols_live.SecurityContext
     pub text_input_enabled: bool
     pub text_input_surrounding: str
@@ -492,6 +555,8 @@ pub fn WlClient.new(id: u32, raw_fd: i32, pid: i32) -> WlClient {
         dmabuf_buffers: Vec.new()
         sync_timelines: Vec.new()
         relative_pointers: Vec.new()
+        lock_notifications: Vec.new()
+        pending_ctms: Vec.new()
         security_ctx: osmund_wm_core.protocols_live.SecurityContext {
             client_id: id, sandbox_engine: "", app_id: "", instance_id: ""
         }
@@ -551,6 +616,8 @@ priv struct ServerCounters {
     scale_120: u32
     repeat_rate: i32
     repeat_delay: i32
+    session_locked: bool
+    ctm_owner_cid: u32
 }
 
 priv fn ServerCounters.bump_serial(mut sc: ServerCounters) -> u32 {
@@ -581,6 +648,8 @@ priv enum PoolOp {
     DragReceive { offer_obj_id: u32, mime: str, target_fd: i32 }
     DragOfferDestroy { offer_obj_id: u32 }
     SetGamma { raw_fd: i32 }
+    CommitCtm
+    ReleaseCtm
 }
 
 pub struct ClipboardState {
@@ -611,6 +680,8 @@ pub struct WlServer {
     pub pointer_client_id: u32
     pub pointer_surface_id: u32
     pub session_locked: bool
+    pub ctm_owner_client_id: u32
+    pub output_ctms: Vec<OutputCtm>
     pub pres_seq: u64
     pub gamma_r: [u16; 256]
     pub gamma_g: [u16; 256]
@@ -697,6 +768,8 @@ pub fn WlServer.create(
         pointer_client_id: 0u32
         pointer_surface_id: 0u32
         session_locked: false
+        ctm_owner_client_id: 0u32
+        output_ctms: Vec.new()
         pres_seq: 0u64
         gamma_r: [0u16; 256]
         gamma_g: [0u16; 256]
@@ -734,6 +807,8 @@ pub fn WlServer.dummy_for_test(width: i32, height: i32) -> WlServer {
         pointer_client_id: 0u32
         pointer_surface_id: 0u32
         session_locked: false
+        ctm_owner_client_id: 0u32
+        output_ctms: Vec.new()
         pres_seq: 0u64
         gamma_r: [0u16; 256]
         gamma_g: [0u16; 256]
@@ -919,11 +994,11 @@ priv fn dispatch_display(mut c: WlClient, mut sc: ServerCounters, opcode: u16, p
             send_global(mut c, reg_id, GLOBAL_SUBCOMPOSITOR, "wl_subcompositor", 1u32)
             send_global(mut c, reg_id, GLOBAL_SHM, "wl_shm", 1u32)
             send_global(mut c, reg_id, GLOBAL_DATA_DEV_MGR, "wl_data_device_manager", 3u32)
-            send_global(mut c, reg_id, GLOBAL_XDG_WM_BASE, "xdg_wm_base", 6u32)
+            send_global(mut c, reg_id, GLOBAL_XDG_WM_BASE, "xdg_wm_base", 7u32)
             send_global(mut c, reg_id, GLOBAL_SEAT, "wl_seat", 9u32)
             send_global(mut c, reg_id, GLOBAL_OUTPUT, "wl_output", 4u32)
             send_global(mut c, reg_id, GLOBAL_XDG_DECORATION, "zxdg_decoration_manager_v1", 1u32)
-            send_global(mut c, reg_id, GLOBAL_LAYER_SHELL, "zwlr_layer_shell_v1", 4u32)
+            send_global(mut c, reg_id, GLOBAL_LAYER_SHELL, "zwlr_layer_shell_v1", 5u32)
             send_global(mut c, reg_id, GLOBAL_SCREENCOPY, "zwlr_screencopy_manager_v1", 3u32)
             send_global(mut c, reg_id, GLOBAL_XDG_OUTPUT, "zxdg_output_manager_v1", 3u32)
             send_global(mut c, reg_id, GLOBAL_WLR_DATA_CONTROL, "zwlr_data_control_manager_v1", 2u32)
@@ -954,13 +1029,13 @@ priv fn dispatch_display(mut c: WlClient, mut sc: ServerCounters, opcode: u16, p
             send_global(mut c, reg_id, GLOBAL_HYPR_FOCUS_GRAB, "hyprland_focus_grab_manager_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_HYPR_SHORTCUTS, "hyprland_global_shortcuts_manager_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_HYPR_EXPORT, "hyprland_toplevel_export_manager_v1", 2u32)
-            send_global(mut c, reg_id, GLOBAL_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 4u32)
+            send_global(mut c, reg_id, GLOBAL_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 5u32)
             send_global(mut c, reg_id, GLOBAL_DRM_SYNCOBJ, "wp_linux_drm_syncobj_manager_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_TEARING_CTRL, "wp_tearing_control_manager_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_COLOR_MGMT, "wp_color_manager_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_COLOR_REPR, "wp_color_representation_manager_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_CONTENT_TYPE, "wp_content_type_manager_v1", 1u32)
-            send_global(mut c, reg_id, GLOBAL_PRESENTATION, "wp_presentation", 1u32)
+            send_global(mut c, reg_id, GLOBAL_PRESENTATION, "wp_presentation", 2u32)
             send_global(mut c, reg_id, GLOBAL_FIFO, "wp_fifo_manager_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_COMMIT_TIMING, "wp_commit_timing_manager_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_SECURITY_CTX, "wp_security_context_manager_v1", 1u32)
@@ -968,18 +1043,30 @@ priv fn dispatch_display(mut c: WlClient, mut sc: ServerCounters, opcode: u16, p
             send_global(mut c, reg_id, GLOBAL_POINTER_GESTURES, "zwp_pointer_gestures_v1", 3u32)
             send_global(mut c, reg_id, GLOBAL_TABLET_MGR, "zwp_tablet_manager_v2", 1u32)
             send_global(mut c, reg_id, GLOBAL_INPUT_METHOD, "zwp_input_method_manager_v2", 1u32)
+            send_global(mut c, reg_id, GLOBAL_HYPR_CTM, "hyprland_ctm_control_manager_v1", 2u32)
+            send_global(mut c, reg_id, GLOBAL_HYPR_LOCK_NOTIFY, "hyprland_lock_notifier_v1", 1u32)
+            send_global(mut c, reg_id, GLOBAL_HYPR_SURFACE, "hyprland_surface_manager_v1", 2u32)
+            send_global(mut c, reg_id, GLOBAL_HYPR_TOPLEVEL_MAP, "hyprland_toplevel_mapping_manager_v1", 1u32)
+            send_global(mut c, reg_id, GLOBAL_KDE_SERVER_DECO, "org_kde_kwin_server_decoration_manager", 1u32)
+            send_global(mut c, reg_id, GLOBAL_WL_DRM, "wl_drm", 2u32)
+            send_global(mut c, reg_id, GLOBAL_DRM_LEASE, "wp_drm_lease_device_v1", 1u32)
+            send_global(mut c, reg_id, GLOBAL_POINTER_WARP, "wp_pointer_warp_v1", 1u32)
+            send_global(mut c, reg_id, GLOBAL_SYSTEM_BELL, "xdg_system_bell_v1", 1u32)
+            send_global(mut c, reg_id, GLOBAL_TOPLEVEL_TAG, "xdg_toplevel_tag_manager_v1", 1u32)
+            send_global(mut c, reg_id, GLOBAL_XWAYLAND_SHELL, "xwayland_shell_v1", 1u32)
+            send_global(mut c, reg_id, GLOBAL_TEXT_INPUT_V1, "zwp_text_input_manager_v1", 1u32)
         }
     }
 }
 
 priv fn dispatch_registry(
     mut c: WlClient,
-    sc: ServerCounters,
+    mut sc: ServerCounters,
     mon_name: str,
     mon_desc: str,
     opcode: u16,
     payload: [u8],
-) {
+) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     if opcode != 0u16 { return }
     let r = osmund_wm.wl_wire.Reader.new()
     let .Some(name) = r.u32(payload) else { return }
@@ -1075,6 +1162,7 @@ priv fn dispatch_registry(
     }
     else if name == GLOBAL_WLR_OUTPUT_POWER { c.objects.insert(new_id, .WlrOutputPowerMgr) }
     else if name == GLOBAL_FOREIGN_TOPLEVEL { c.objects.insert(new_id, .ForeignToplevelMgr) }
+    else if name == GLOBAL_EXT_TOPLEVEL { c.objects.insert(new_id, .ExtToplevelList) }
     else if name == GLOBAL_EXT_WORKSPACE {
         c.objects.insert(new_id, .ExtWorkspaceMgr)
         let hd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 2u16)
@@ -1164,6 +1252,72 @@ priv fn dispatch_registry(
     else if name == GLOBAL_POINTER_GESTURES { c.objects.insert(new_id, .PointerGesturesMgr) }
     else if name == GLOBAL_TABLET_MGR { c.objects.insert(new_id, .TabletMgr) }
     else if name == GLOBAL_INPUT_METHOD { c.objects.insert(new_id, .InputMethodMgr) }
+    else if name == GLOBAL_HYPR_CTM {
+        let is_blocked = sc.ctm_owner_cid != 0u32 && sc.ctm_owner_cid != c.id
+        c.objects.insert(new_id, .HyprCtmCtrlMgr { blocked: is_blocked })
+        if is_blocked {
+            if ver >= 2u32 {
+                // hyprland_ctm_control_manager_v1.blocked() = opcode 0
+                let hb = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 0u16)
+                osmund_wm.wl_wire.finish_msg(mut c.out_buf, hb, 0u16)
+            }
+        } else {
+            sc.ctm_owner_cid = c.id
+        }
+    }
+    else if name == GLOBAL_HYPR_LOCK_NOTIFY { c.objects.insert(new_id, .HyprLockNotifier) }
+    else if name == GLOBAL_HYPR_SURFACE { c.objects.insert(new_id, .HyprSurfaceMgr) }
+    else if name == GLOBAL_HYPR_TOPLEVEL_MAP { c.objects.insert(new_id, .HyprToplevelMapMgr) }
+    else if name == GLOBAL_KDE_SERVER_DECO {
+        c.objects.insert(new_id, .KdeServerDecoMgr)
+        // org_kde_kwin_server_decoration_manager.default_mode(2 = Server) = opcode 0
+        let hdm = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 0u16)
+        c.out_buf.push_u32_le(2u32)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hdm, 0u16)
+    }
+    else if name == GLOBAL_WL_DRM {
+        c.objects.insert(new_id, .WlDrm)
+        // wl_drm.device("/dev/dri/renderD128") = opcode 0
+        let hdev = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 0u16)
+        osmund_wm.wl_wire.push_str_wl(mut c.out_buf, "/dev/dri/renderD128")
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hdev, 0u16)
+        // wl_drm.format(XRGB8888, ARGB8888) = opcode 1
+        let hf1 = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 1u16)
+        c.out_buf.push_u32_le(osmund_wm_core.dmabuf.DRM_FORMAT_XRGB8888)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hf1, 1u16)
+        let hf2 = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 1u16)
+        c.out_buf.push_u32_le(osmund_wm_core.dmabuf.DRM_FORMAT_ARGB8888)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hf2, 1u16)
+        // wl_drm.capabilities(1 = prime) = opcode 3 (v2+)
+        if ver >= 2u32 {
+            let hcap = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 3u16)
+            c.out_buf.push_u32_le(1u32)
+            osmund_wm.wl_wire.finish_msg(mut c.out_buf, hcap, 3u16)
+        }
+    }
+    else if name == GLOBAL_DRM_LEASE {
+        c.objects.insert(new_id, .DrmLeaseDevice)
+        // wp_drm_lease_device_v1: drm_fd(fd) = opcode 0, done() = opcode 2
+        if c.raw_fd >= 0i32 {
+            flush_client_out(mut c)
+            let mfd = osmund_wm.os_unix.PosixScm.create_memfd_sized(16u64)
+            if mfd >= 0i32 {
+                let msg = std.bytes.Bytes.with_capacity(12u64)
+                let hfd = osmund_wm.wl_wire.begin_msg(mut msg, new_id, 0u16)
+                osmund_wm.wl_wire.finish_msg(mut msg, hfd, 0u16)
+                let fds: [i32; 1] = [mfd]
+                let _ = osmund_wm.os_unix.PosixScm.send_with_fds(c.raw_fd, msg.view_of(), fds)
+                osmund_wm.os_unix.close_raw_fd(mfd)
+            }
+        }
+        let hdone = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 2u16)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hdone, 2u16)
+    }
+    else if name == GLOBAL_POINTER_WARP { c.objects.insert(new_id, .PointerWarpMgr) }
+    else if name == GLOBAL_SYSTEM_BELL { c.objects.insert(new_id, .SystemBellMgr) }
+    else if name == GLOBAL_TOPLEVEL_TAG { c.objects.insert(new_id, .ToplevelTagMgr) }
+    else if name == GLOBAL_XWAYLAND_SHELL { c.objects.insert(new_id, .XWaylandShell) }
+    else if name == GLOBAL_TEXT_INPUT_V1 { c.objects.insert(new_id, .TextInputV1Mgr) }
     else { c.objects.insert(new_id, .GenericObj) }
 }
 
@@ -1199,6 +1353,7 @@ priv fn dispatch_compositor(mut c: WlClient, opcode: u16, payload: [u8]) {
                 layer_m_bottom: 0i32
                 layer_m_left: 0i32
                 layer_kb_interactivity: 0u32
+                layer_exclusive_edge: 0u32
                 dmg_has_rect: false
                 dmg_x0: 0i32
                 dmg_y0: 0i32
@@ -1233,6 +1388,17 @@ priv fn dispatch_compositor(mut c: WlClient, opcode: u16, payload: [u8]) {
                 has_explicit_sync: false
                 pending_pres_cbs: Vec.new()
                 active_pres_cbs: Vec.new()
+                pending_hypr_opacity_q8: 256u32
+                current_hypr_opacity_q8: 256u32
+                hypr_opacity_dirty: false
+                pending_visible_region_id: 0u32
+                current_visible_region_id: 0u32
+                xdg_tag: ""
+                xdg_description: ""
+                is_xwayland: false
+                pending_xwayland_serial: 0u64
+                xwayland_serial: 0u64
+                xwayland_serial_dirty: false
                 title: ""
                 app_id: ""
             })
@@ -1471,6 +1637,28 @@ priv fn dispatch_surface(
 
         apply_surface_commit_recursive(mut c, si, false, 0u32)
 
+        // Commit double-buffered hyprland_surface_v1 & xwayland_shell_v1 state
+        c.surfaces[si].current_visible_region_id = c.surfaces[si].pending_visible_region_id
+        if c.surfaces[si].hypr_opacity_dirty {
+            c.surfaces[si].current_hypr_opacity_q8 = c.surfaces[si].pending_hypr_opacity_q8
+            c.surfaces[si].hypr_opacity_dirty = false
+            let opa_wid = c.surfaces[si].win_id
+            if opa_wid != 0u32 {
+                actions.push(.SurfaceOpacity { win_id: opa_wid, opacity_q8: c.surfaces[si].current_hypr_opacity_q8 })
+            }
+        }
+        if c.surfaces[si].xwayland_serial_dirty {
+            c.surfaces[si].xwayland_serial = c.surfaces[si].pending_xwayland_serial
+            c.surfaces[si].xwayland_serial_dirty = false
+            if c.surfaces[si].xwayland_serial != 0u64 {
+                actions.push(.XWaylandSurfaceSerial {
+                    client_id: c.id
+                    surface_id: obj_id
+                    serial: c.surfaces[si].xwayland_serial
+                })
+            }
+        }
+
         if c.surfaces[si].has_toplevel && c.surfaces[si].win_id != 0u32 {
             let wid = c.surfaces[si].win_id
             if !c.surfaces[si].initial_commit_done {
@@ -1478,6 +1666,15 @@ priv fn dispatch_surface(
                 let ttl = c.surfaces[si].title.clone()
                 let aid = c.surfaces[si].app_id.clone()
                 actions.push(.ToplevelNew { win_id: wid, title: ttl, app_id: aid, pid: c.pid })
+                if !c.surfaces[si].xdg_tag.is_empty() {
+                    actions.push(.ToplevelTag { win_id: wid, tag: c.surfaces[si].xdg_tag.clone() })
+                }
+                if !c.surfaces[si].xdg_description.is_empty() {
+                    actions.push(.ToplevelDescription { win_id: wid, description: c.surfaces[si].xdg_description.clone() })
+                }
+                if c.surfaces[si].current_hypr_opacity_q8 < 256u32 {
+                    actions.push(.SurfaceOpacity { win_id: wid, opacity_q8: c.surfaces[si].current_hypr_opacity_q8 })
+                }
             } else {
                 let has_subs = c.surfaces[si].current_sub_stack.len() > 1u64
                 let non_ident = !c.surfaces[si].current_transform.is_identity()
@@ -1521,6 +1718,7 @@ priv fn dispatch_surface(
                 osmund_wm.wl_wire.finish_msg(mut c.out_buf, h, 0u16)
                 actions.push(.LayerSurfaceMap {
                     win_id: c.surfaces[si].win_id
+                    pid: c.pid
                     layer: c.surfaces[si].layer_kind
                     ns: c.surfaces[si].app_id.clone()
                     w: lw
@@ -2099,6 +2297,11 @@ priv fn dispatch_xdg_and_ext(
                 // set_layer(uint layer)
                 if r.u32(payload) is .Some(ly) {
                     if find_surface_idx(c, surface_id) is .Some(si) { c.surfaces[si].layer_kind = ly }
+                }
+            } else if opcode == 9u16 {
+                // set_exclusive_edge(uint edge) — zwlr_layer_shell_v1 v5
+                if r.u32(payload) is .Some(edge) {
+                    if find_surface_idx(c, surface_id) is .Some(si) { c.surfaces[si].layer_exclusive_edge = edge }
                 }
             }
         }
@@ -3122,6 +3325,424 @@ priv fn dispatch_m13_to_m16(
     }
 }
 
+priv fn dispatch_m20(
+    mut c: WlClient,
+    sc: ServerCounters,
+    mut actions: Vec<WlAction>,
+    kind: ObjKind,
+    obj_id: u32,
+    opcode: u16,
+    payload: [u8],
+) -> PoolOp needs { std.os.Libc } {
+    let r = osmund_wm.wl_wire.Reader.new()
+    match kind {
+        .HyprCtmCtrlMgr { blocked } => {
+            if opcode == 0u16 {
+                // set_ctm_for_output(output: object, mat0..mat8: 9x fixed)
+                if blocked { return .None }
+                let out_id = r.u32(payload) ?? 0u32
+                let mat: [i32; 9] = [256i32, 0i32, 0i32, 0i32, 256i32, 0i32, 0i32, 0i32, 256i32]
+                for mi in 0..9u64 {
+                    mat[mi] = r.i32(payload) ?? mat[mi]
+                }
+                let updated = for ci in 0..c.pending_ctms.len() {
+                    if c.pending_ctms[ci].output_obj_id == out_id {
+                        c.pending_ctms[ci].mat = mat
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !updated {
+                    c.pending_ctms.push(OutputCtm { output_obj_id: out_id, mat: mat })
+                }
+            } else if opcode == 1u16 {
+                // commit()
+                if !blocked { return .CommitCtm }
+            } else if opcode == 2u16 {
+                // destroy()
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+                c.pending_ctms.clear()
+                if !blocked { return .ReleaseCtm }
+            }
+            .None
+        }
+        .HyprLockNotifier => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                // get_lock_notification(id: new_id)
+                if r.u32(payload) is .Some(nid) {
+                    c.objects.insert(nid, .HyprLockNotification)
+                    c.lock_notifications.push(nid)
+                    if sc.session_locked {
+                        // hyprland_lock_notification_v1.locked() = opcode 0
+                        let hl = osmund_wm.wl_wire.begin_msg(mut c.out_buf, nid, 0u16)
+                        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hl, 0u16)
+                    }
+                }
+            }
+            .None
+        }
+        .HyprLockNotification => {
+            if opcode == 0u16 {
+                for i in 0..c.lock_notifications.len() {
+                    if c.lock_notifications[i] == obj_id {
+                        let _ = try { let _ = c.lock_notifications.remove(i)?; true } catch { _ => false }
+                        break
+                    }
+                }
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .HyprSurfaceMgr => {
+            if opcode == 0u16 {
+                // get_hyprland_surface(id: new_id, surface: object)
+                let .Some(hsid) = r.u32(payload) else { return .None }
+                let sid = r.u32(payload) ?? 0u32
+                c.objects.insert(hsid, .HyprSurface { surface_id: sid })
+            } else if opcode == 1u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .HyprSurface { surface_id } => {
+            if opcode == 0u16 {
+                // set_opacity(opacity: fixed 24.8 -> 0..256)
+                let opa_fix = r.i32(payload) ?? 256i32
+                let clamped = std.num.clamp(opa_fix, 0i32, 256i32).to_u32()
+                if find_surface_idx(c, surface_id) is .Some(si) {
+                    c.surfaces[si].pending_hypr_opacity_q8 = clamped
+                    c.surfaces[si].hypr_opacity_dirty = true
+                }
+            } else if opcode == 1u16 {
+                // destroy()
+                if find_surface_idx(c, surface_id) is .Some(si) {
+                    c.surfaces[si].pending_hypr_opacity_q8 = 256u32
+                    c.surfaces[si].hypr_opacity_dirty = true
+                    c.surfaces[si].pending_visible_region_id = 0u32
+                }
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 2u16 {
+                // set_visible_region(region: object?) — v2
+                let reg_id = r.u32(payload) ?? 0u32
+                if find_surface_idx(c, surface_id) is .Some(si) {
+                    c.surfaces[si].pending_visible_region_id = reg_id
+                }
+            }
+            .None
+        }
+        .HyprToplevelMapMgr => {
+            if opcode == 0u16 || opcode == 1u16 {
+                // get_window_for_toplevel(0) / get_window_for_toplevel_wlr(1): handle: new_id, toplevel: object
+                let .Some(hid) = r.u32(payload) else { return .None }
+                let tl_id = r.u32(payload) ?? 0u32
+                c.objects.insert(hid, .HyprToplevelMapHandle)
+                let resolved_win = 0u32
+                if tl_id != 0u32 {
+                    if c.objects.lookup(tl_id) is .Some(tl_kind) {
+                        match tl_kind {
+                            .ForeignToplevelHandle { win_id } => { resolved_win = win_id }
+                            .ExtToplevelHandle { win_id } => { resolved_win = win_id }
+                            .XdgToplevel { win_id, .. } => { resolved_win = win_id }
+                            .Surface { win_id } => { resolved_win = win_id }
+                            _ => {}
+                        }
+                    }
+                }
+                if resolved_win != 0u32 {
+                    // window_address(address_hi, address) = opcode 0
+                    let addr64 = resolved_win.to_u64()
+                    let ha = osmund_wm.wl_wire.begin_msg(mut c.out_buf, hid, 0u16)
+                    c.out_buf.push_u32_le((addr64 >> 32u64).to_u32())
+                    c.out_buf.push_u32_le((addr64 & 0xFFFF_FFFFu64).to_u32())
+                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, ha, 0u16)
+                } else {
+                    // failed() = opcode 1
+                    let hf = osmund_wm.wl_wire.begin_msg(mut c.out_buf, hid, 1u16)
+                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hf, 1u16)
+                }
+            } else if opcode == 2u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .HyprToplevelMapHandle => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .KdeServerDecoMgr => {
+            if opcode == 0u16 {
+                // create(id: new_id, surface: object) -> mode(2 = Server)
+                let .Some(did) = r.u32(payload) else { return .None }
+                let _ = r.u32(payload)
+                c.objects.insert(did, .KdeServerDeco)
+                let hm = osmund_wm.wl_wire.begin_msg(mut c.out_buf, did, 0u16)
+                c.out_buf.push_u32_le(2u32)
+                osmund_wm.wl_wire.finish_msg(mut c.out_buf, hm, 0u16)
+            }
+            .None
+        }
+        .KdeServerDeco => {
+            if opcode == 0u16 {
+                // release()
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                // request_mode(mode) -> respond with mode(2 = Server)
+                let _ = r.u32(payload)
+                let hm = osmund_wm.wl_wire.begin_msg(mut c.out_buf, obj_id, 0u16)
+                c.out_buf.push_u32_le(2u32)
+                osmund_wm.wl_wire.finish_msg(mut c.out_buf, hm, 0u16)
+            }
+            .None
+        }
+        .WlDrm => {
+            if opcode == 0u16 {
+                // authenticate(id: uint) -> authenticated() = opcode 2
+                let _ = r.u32(payload)
+                let ha = osmund_wm.wl_wire.begin_msg(mut c.out_buf, obj_id, 2u16)
+                osmund_wm.wl_wire.finish_msg(mut c.out_buf, ha, 2u16)
+            } else if opcode == 1u16 || opcode == 2u16 {
+                // create_buffer / create_planar_buffer
+                if r.u32(payload) is .Some(bid) { c.objects.insert(bid, .DmabufBuffer) }
+            } else if opcode == 3u16 {
+                // create_prime_buffer(id: new_id, name: fd, w, h, format, offsets/strides...)
+                let bid = r.u32(payload) ?? 0u32
+                let w = r.i32(payload) ?? 0i32
+                let h = r.i32(payload) ?? 0i32
+                let fmt = r.u32(payload) ?? osmund_wm_core.dmabuf.DRM_FORMAT_XRGB8888
+                let off0 = (r.i32(payload) ?? 0i32).to_u32()
+                let str0 = (r.i32(payload) ?? 0i32).to_u32()
+                let raw_fd = c.in_fds.pop_front() ?? -1i32
+                if bid != 0u32 {
+                    c.objects.insert(bid, .DmabufBuffer)
+                    let db = osmund_wm_core.dmabuf.DmabufBuffer.new(bid, w, h, fmt, 0u32)
+                    let _ = db.add_plane(0u32, off0, str0, 0u64)
+                    c.dmabuf_buffers.push(DmabufBufferRecord {
+                        obj_id: bid, buf: move db, plane0_fd: raw_fd, extra_fds: Vec.new()
+                    })
+                } else if raw_fd >= 0i32 {
+                    osmund_wm.os_unix.close_raw_fd(raw_fd)
+                }
+            }
+            .None
+        }
+        .DrmLeaseDevice => {
+            if opcode == 0u16 {
+                // create_lease_request(id: new_id)
+                if r.u32(payload) is .Some(req_id) { c.objects.insert(req_id, .DrmLeaseRequest) }
+            } else if opcode == 1u16 {
+                // release() -> send released() = opcode 3 and destroy
+                let hr = osmund_wm.wl_wire.begin_msg(mut c.out_buf, obj_id, 3u16)
+                osmund_wm.wl_wire.finish_msg(mut c.out_buf, hr, 3u16)
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .DrmLeaseRequest => {
+            if opcode == 1u16 {
+                // submit(id: new_id<wp_drm_lease_v1>) -> deny gracefully via finished() = opcode 1
+                if r.u32(payload) is .Some(lid) {
+                    c.objects.insert(lid, .DrmLease)
+                    let hf = osmund_wm.wl_wire.begin_msg(mut c.out_buf, lid, 1u16)
+                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hf, 1u16)
+                }
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .DrmLease => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .PointerWarpMgr => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                // warp_pointer(surface: object, pointer: object, x: fixed, y: fixed, serial: uint)
+                let surf_id = r.u32(payload) ?? 0u32
+                let _ptr_id = r.u32(payload) ?? 0u32
+                let lx = (r.i32(payload) ?? 0i32) / 256i32
+                let ly = (r.i32(payload) ?? 0i32) / 256i32
+                let ser = r.u32(payload) ?? 0u32
+                let wid = find_root_win_id(c, surf_id)
+                actions.push(.PointerWarp {
+                    client_id: c.id
+                    surface_id: surf_id
+                    win_id: wid
+                    local_x: lx
+                    local_y: ly
+                    serial: ser
+                })
+            }
+            .None
+        }
+        .SystemBellMgr => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                // ring(surface: object?)
+                let surf_id = r.u32(payload) ?? 0u32
+                let wid = if surf_id != 0u32 { find_root_win_id(c, surf_id) } else { 0u32 }
+                actions.push(.SystemBell { win_id: wid })
+            }
+            .None
+        }
+        .ToplevelTagMgr => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                // set_toplevel_tag(toplevel: object, tag: string)
+                let tl_id = r.u32(payload) ?? 0u32
+                let tag = r.str_owned(payload) ?? ""
+                if c.objects.lookup(tl_id) is .Some(.XdgToplevel { surface_id, win_id, .. }) {
+                    if find_surface_idx(c, surface_id) is .Some(si) {
+                        c.surfaces[si].xdg_tag = tag.clone()
+                    }
+                    if win_id != 0u32 {
+                        actions.push(.ToplevelTag { win_id: win_id, tag: tag })
+                    }
+                }
+            } else if opcode == 2u16 {
+                // set_toplevel_description(toplevel: object, description: string)
+                let tl_id = r.u32(payload) ?? 0u32
+                let desc = r.str_owned(payload) ?? ""
+                if c.objects.lookup(tl_id) is .Some(.XdgToplevel { surface_id, win_id, .. }) {
+                    if find_surface_idx(c, surface_id) is .Some(si) {
+                        c.surfaces[si].xdg_description = desc.clone()
+                    }
+                    if win_id != 0u32 {
+                        actions.push(.ToplevelDescription { win_id: win_id, description: desc })
+                    }
+                }
+            }
+            .None
+        }
+        .XWaylandShell => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            } else if opcode == 1u16 {
+                // get_xwayland_surface(id: new_id, surface: object)
+                let .Some(xws_id) = r.u32(payload) else { return .None }
+                let sid = r.u32(payload) ?? 0u32
+                c.objects.insert(xws_id, .XWaylandSurface { surface_id: sid })
+                if find_surface_idx(c, sid) is .Some(si) {
+                    c.surfaces[si].is_xwayland = true
+                }
+            }
+            .None
+        }
+        .XWaylandSurface { surface_id } => {
+            if opcode == 0u16 {
+                // set_serial(serial_lo: uint, serial_hi: uint)
+                let lo = r.u32(payload) ?? 0u32
+                let hi = r.u32(payload) ?? 0u32
+                let ser = (hi.to_u64() << 32u64) | lo.to_u64()
+                if find_surface_idx(c, surface_id) is .Some(si) {
+                    c.surfaces[si].pending_xwayland_serial = ser
+                    c.surfaces[si].xwayland_serial_dirty = true
+                }
+            } else if opcode == 1u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .TextInputV1Mgr => {
+            if opcode == 0u16 {
+                // create_text_input(id: new_id)
+                if r.u32(payload) is .Some(tiid) { c.objects.insert(tiid, .TextInputV1Obj) }
+            }
+            .None
+        }
+        .TextInputV1Obj => {
+            if opcode == 0u16 {
+                // activate(seat, surface) -> send enter(surface) = opcode 0
+                let _ = r.u32(payload)
+                let sid = r.u32(payload) ?? 0u32
+                c.text_input_enabled = true
+                if sid != 0u32 {
+                    let he = osmund_wm.wl_wire.begin_msg(mut c.out_buf, obj_id, 0u16)
+                    c.out_buf.push_u32_le(sid)
+                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, he, 0u16)
+                }
+                actions.push(.ImeUpdate {
+                    client_id: c.id, active: true, surrounding: c.text_input_surrounding.clone(), purpose: c.text_input_purpose
+                })
+            } else if opcode == 1u16 {
+                // deactivate(seat) -> send leave() = opcode 1
+                c.text_input_enabled = false
+                let hl = osmund_wm.wl_wire.begin_msg(mut c.out_buf, obj_id, 1u16)
+                osmund_wm.wl_wire.finish_msg(mut c.out_buf, hl, 1u16)
+                actions.push(.ImeUpdate {
+                    client_id: c.id, active: false, surrounding: c.text_input_surrounding.clone(), purpose: c.text_input_purpose
+                })
+            } else if opcode == 2u16 || opcode == 3u16 {
+                // show_input_panel(2) / hide_input_panel(3) -> input_panel_state = opcode 3
+                let hp = osmund_wm.wl_wire.begin_msg(mut c.out_buf, obj_id, 3u16)
+                c.out_buf.push_u32_le(if opcode == 2u16 { 1u32 } else { 0u32 })
+                osmund_wm.wl_wire.finish_msg(mut c.out_buf, hp, 3u16)
+            } else if opcode == 5u16 {
+                if r.str_owned(payload) is .Some(txt) { c.text_input_surrounding = txt }
+            } else if opcode == 6u16 {
+                let _ = r.u32(payload)
+                c.text_input_purpose = r.u32(payload) ?? 0u32
+            } else if opcode == 9u16 {
+                actions.push(.ImeUpdate {
+                    client_id: c.id, active: c.text_input_enabled, surrounding: c.text_input_surrounding.clone(), purpose: c.text_input_purpose
+                })
+            }
+            .None
+        }
+        .ExtToplevelList => {
+            if opcode == 0u16 {
+                // stop() -> finished() = opcode 1
+                let hf = osmund_wm.wl_wire.begin_msg(mut c.out_buf, obj_id, 1u16)
+                osmund_wm.wl_wire.finish_msg(mut c.out_buf, hf, 1u16)
+            } else if opcode == 1u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .ForeignToplevelHandle { .. } => {
+            if opcode == 9u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .ExtToplevelHandle { .. } => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
 priv fn dispatch_one_on_client(
     mut c: WlClient,
     mut sc: ServerCounters,
@@ -3137,7 +3758,7 @@ priv fn dispatch_one_on_client(
     let .Some(kind) = c.objects.lookup(obj_id) else { return .None }
     match kind {
         .Display => { dispatch_display(mut c, mut sc, opcode, payload); .None }
-        .Registry => { dispatch_registry(mut c, sc, mon_name, mon_desc, opcode, payload); .None }
+        .Registry => { dispatch_registry(mut c, mut sc, mon_name, mon_desc, opcode, payload); .None }
         .Compositor => { dispatch_compositor(mut c, opcode, payload); .None }
         .Surface { .. } => { dispatch_surface(mut c, mut sc, mut actions, obj_id, opcode, payload); .None }
         .Seat => { dispatch_seat(mut c, sc, obj_id, opcode, payload); .None }
@@ -3266,6 +3887,17 @@ priv fn dispatch_one_on_client(
         | .RelativePointerMgr | .RelativePointerObj
         | .TextInputMgr | .TextInputObj => {
             dispatch_m13_to_m16(mut c, sc, mut actions, kind, obj_id, opcode, payload)
+        }
+        .ExtToplevelList | .ForeignToplevelHandle { .. } | .ExtToplevelHandle { .. }
+        | .HyprCtmCtrlMgr { .. } | .HyprLockNotifier | .HyprLockNotification
+        | .HyprSurfaceMgr | .HyprSurface { .. }
+        | .HyprToplevelMapMgr | .HyprToplevelMapHandle
+        | .KdeServerDecoMgr | .KdeServerDeco
+        | .WlDrm | .DrmLeaseDevice | .DrmLeaseRequest | .DrmLease
+        | .PointerWarpMgr | .SystemBellMgr | .ToplevelTagMgr
+        | .XWaylandShell | .XWaylandSurface { .. }
+        | .TextInputV1Mgr | .TextInputV1Obj => {
+            dispatch_m20(mut c, sc, mut actions, kind, obj_id, opcode, payload)
         }
         .Callback => .None
         _ => {
@@ -3823,6 +4455,8 @@ pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool nee
         scale_120: s.scale_120
         repeat_rate: s.repeat_rate
         repeat_delay: s.repeat_delay
+        session_locked: s.session_locked
+        ctm_owner_cid: s.ctm_owner_client_id
     }
 
     let small_buf: [u8; 256] = [0u8; 256]
@@ -3880,12 +4514,29 @@ pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool nee
             .DragReceive { offer_obj_id, mime, target_fd } => { s.handle_drag_receive(offer_obj_id, mime, target_fd) }
             .DragOfferDestroy { offer_obj_id } => { s.handle_drag_offer_destroy(cid, offer_obj_id) }
             .SetGamma { raw_fd: gamma_fd } => { s.handle_gamma_lut_fd(gamma_fd) }
+            .CommitCtm => {
+                s.output_ctms.clear()
+                let n = s.clients[c_idx].pending_ctms.len()
+                for ci in 0..n {
+                    s.output_ctms.push(s.clients[c_idx].pending_ctms[ci])
+                }
+                s.actions.push(.CtmCommit { count: n.to_u32() })
+            }
+            .ReleaseCtm => {
+                if s.ctm_owner_client_id == cid {
+                    s.ctm_owner_client_id = 0u32
+                    sc.ctm_owner_cid = 0u32
+                    s.output_ctms.clear()
+                    s.actions.push(.CtmReset)
+                }
+            }
         }
         continue()
     }
 
     s.next_win_id = sc.next_win_id
     s.next_serial = sc.next_serial
+    s.ctm_owner_client_id = sc.ctm_owner_cid
 
     if s.clients[c_idx].in_pos >= s.clients[c_idx].in_buf.len() {
         s.clients[c_idx].in_buf.clear()
@@ -3917,6 +4568,11 @@ pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool nee
         if s.pointer_client_id == cid {
             s.pointer_client_id = 0u32
             s.pointer_surface_id = 0u32
+        }
+        if s.ctm_owner_client_id == cid {
+            s.ctm_owner_client_id = 0u32
+            s.output_ctms.clear()
+            s.actions.push(.CtmReset)
         }
         for si in 0..s.clients[c_idx].surfaces.len() {
             let wid = s.clients[c_idx].surfaces[si].win_id
@@ -4459,6 +5115,22 @@ pub fn WlServer.send_idle_notification(mut s: WlServer, client_id: u32, obj_id: 
     flush_client_out(mut s.clients[ci])
 }
 
+/// Broadcasts `hyprland_lock_notification_v1` `locked` (0) or `unlocked` (1) to every subscribed client.
+pub fn WlServer.broadcast_lock_notification(mut s: WlServer, locked: bool) needs { osmund_wm.os_unix.PosixScm } {
+    let op = if locked { 0u16 } else { 1u16 }
+    for ci in 0..s.clients.len() {
+        let n = s.clients[ci].lock_notifications.len()
+        if n > 0u64 {
+            for li in 0..n {
+                let nid = s.clients[ci].lock_notifications[li]
+                let h = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, nid, op)
+                osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h, op)
+            }
+            flush_client_out(mut s.clients[ci])
+        }
+    }
+}
+
 pub fn WlServer.send_relative_pointer_motion(mut s: WlServer, client_id: u32, utime_us: u64, dx: i32, dy: i32) needs { osmund_wm.os_unix.PosixScm } {
     if client_id == 0u32 { return }
     let .Some(ci) = s.find_client_idx_by_id(client_id) else { return }
@@ -4649,6 +5321,7 @@ test "wl_subsurface synced vs desynced commit semantics, place_above/below, and 
     let sc = ServerCounters {
         next_win_id: 1u32, next_serial: 1u32, width: 1920i32, height: 1080i32
         scale_120: 180u32, repeat_rate: 25i32, repeat_delay: 600i32
+        session_locked: false, ctm_owner_cid: 0u32
     }
     let actions: Vec<WlAction> = Vec.new()
     let empty_mimes: [str; 0] = []
@@ -4748,6 +5421,7 @@ test "xdg_positioner, xdg_popup, and wl_data_device start_drag wire protocol sta
     let sc = ServerCounters {
         next_win_id: 1u32, next_serial: 10u32, width: 1920i32, height: 1080i32
         scale_120: 120u32, repeat_rate: 25i32, repeat_delay: 600i32
+        session_locked: false, ctm_owner_cid: 0u32
     }
     let actions: Vec<WlAction> = Vec.new()
     let empty_mimes: [str; 0] = []
@@ -4836,11 +5510,12 @@ test "xdg_positioner, xdg_popup, and wl_data_device start_drag wire protocol sta
     }
 }
 
-test "Milestones 13-16 protocols: 53 globals, zwp_linux_dmabuf_v1, syncobj, tearing, content_type, session_lock & idle" {
+test "Milestones 13-20 protocols: 65 globals, zwp_linux_dmabuf_v1, syncobj, tearing, content_type, session_lock & idle" {
     let c = WlClient.new(5u32, -1i32, 2025i32)
     let sc = ServerCounters {
         next_win_id: 1u32, next_serial: 1u32, width: 1920i32, height: 1080i32
         scale_120: 120u32, repeat_rate: 40i32, repeat_delay: 250i32
+        session_locked: false, ctm_owner_cid: 0u32
     }
     let actions: Vec<WlAction> = Vec.new()
     let empty_mimes: [str; 0] = []
@@ -4848,7 +5523,7 @@ test "Milestones 13-16 protocols: 53 globals, zwp_linux_dmabuf_v1, syncobj, tear
 
     provide { std.os.Libc } {
         provide { osmund_wm.os_unix.PosixScm } {
-            // 1. wl_display.get_registry(2) advertises all 53 globals!
+            // 1. wl_display.get_registry(2) advertises all 65 globals (100% superset of Hyprland 0.53.3)!
             let b = std.bytes.Bytes.new()
             b.push_u32_le(2u32)
             let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 1u32, 1u16, b.view_of())
@@ -4861,7 +5536,7 @@ test "Milestones 13-16 protocols: 53 globals, zwp_linux_dmabuf_v1, syncobj, tear
                     pos += hdr.size.to_u64()
                 } else { break }
             }
-            assert global_count == 53u32
+            assert global_count == 65u32
 
             // 2. Bind compositor(10), dmabuf(40->11), syncobj(41->12), tearing(42->13), content_type(45->14), session_lock(21->15), idle_notifier(22->16)
             c.objects.insert(10u32, .Compositor)
@@ -4922,6 +5597,210 @@ test "Milestones 13-16 protocols: 53 globals, zwp_linux_dmabuf_v1, syncobj, tear
             assert actions[0u64] is .SessionLockAcquire { client_id: 5u32, lock_obj_id: 60u32 }
             assert actions[1u64] is .SessionLockSurface { client_id: 5u32, surface_id: 20u32 }
             assert actions[2u64] is .IdleTimerAdd { client_id: 5u32, obj_id: 62u32, timeout_ms: 5000u64, respect_inhibit: true }
+
+            close_client_extra_fds(mut c)
+        }
+    }
+}
+
+priv fn test_bind_global(
+    mut c: WlClient,
+    mut sc: ServerCounters,
+    mut actions: Vec<WlAction>,
+    mut new_win: u32,
+    gname: u32,
+    giface: str,
+    gver: u32,
+    nid: u32,
+) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    let empty_mimes: [str; 0] = []
+    let pb = std.bytes.Bytes.new()
+    pb.push_u32_le(gname)
+    osmund_wm.wl_wire.push_str_wl(mut pb, giface)
+    pb.push_u32_le(gver)
+    pb.push_u32_le(nid)
+    let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 2u32, 0u16, pb.view_of())
+}
+
+test "Milestone 20: all 12 new Wayland protocols & 4 bumped versions (65 globals superset of Hyprland 0.53.3)" {
+    let c = WlClient.new(7u32, -1i32, 3030i32)
+    let sc = ServerCounters {
+        next_win_id: 1u32, next_serial: 1u32, width: 1920i32, height: 1080i32
+        scale_120: 120u32, repeat_rate: 40i32, repeat_delay: 250i32
+        session_locked: true, ctm_owner_cid: 0u32
+    }
+    let actions: Vec<WlAction> = Vec.new()
+    let empty_mimes: [str; 0] = []
+    let new_win = 0u32
+
+    provide { std.os.Libc } {
+        provide { osmund_wm.os_unix.PosixScm } {
+            let b = std.bytes.Bytes.new()
+            // Bind wl_registry(2) and verify bumped versions: xdg_wm_base v7, layer_shell v5, dmabuf v5, presentation v2
+            b.push_u32_le(2u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 1u32, 1u16, b.view_of())
+            let saw_xdg_v7 = false
+            let saw_layer_v5 = false
+            let saw_dma_v5 = false
+            let saw_pres_v2 = false
+            let g_cnt = 0u32
+            let reg_out = c.out_buf.view_of()
+            let pos = 0u64
+            while pos + 8u64 <= reg_out.len() {
+                if osmund_wm.wl_wire.peek_header(reg_out, pos) is .Some(hdr) {
+                    if hdr.object_id == 2u32 && hdr.opcode == 0u16 {
+                        g_cnt += 1u32
+                        let pl = reg_out[pos + 8u64..pos + hdr.size.to_u64()]
+                        let rr = osmund_wm.wl_wire.Reader.new()
+                        let _ = rr.u32(pl)
+                        let iface = rr.str_owned(pl) ?? ""
+                        let ver = rr.u32(pl) ?? 0u32
+                        if iface == "xdg_wm_base" && ver == 7u32 { saw_xdg_v7 = true }
+                        if iface == "zwlr_layer_shell_v1" && ver == 5u32 { saw_layer_v5 = true }
+                        if iface == "zwp_linux_dmabuf_v1" && ver == 5u32 { saw_dma_v5 = true }
+                        if iface == "wp_presentation" && ver == 2u32 { saw_pres_v2 = true }
+                    }
+                    pos += hdr.size.to_u64()
+                } else { break }
+            }
+            assert g_cnt == 65u32 && saw_xdg_v7 && saw_layer_v5 && saw_dma_v5 && saw_pres_v2
+            c.out_buf.clear()
+
+            // Bind all 12 new globals via wl_registry.bind(name, iface, ver, new_id)
+            test_bind_global(mut c, mut sc, mut actions, mut new_win, GLOBAL_COMPOSITOR, "wl_compositor", 6u32, 10u32)
+            test_bind_global(mut c, mut sc, mut actions, mut new_win, GLOBAL_XDG_WM_BASE, "xdg_wm_base", 7u32, 11u32)
+            test_bind_global(mut c, mut sc, mut actions, mut new_win, GLOBAL_LAYER_SHELL, "zwlr_layer_shell_v1", 5u32, 12u32)
+            test_bind_global(mut c, mut sc, mut actions, mut new_win, GLOBAL_HYPR_CTM, "hyprland_ctm_control_manager_v1", 2u32, 54u32)
+            test_bind_global(mut c, mut sc, mut actions, mut new_win, GLOBAL_HYPR_LOCK_NOTIFY, "hyprland_lock_notifier_v1", 1u32, 55u32)
+            test_bind_global(mut c, mut sc, mut actions, mut new_win, GLOBAL_HYPR_SURFACE, "hyprland_surface_manager_v1", 2u32, 56u32)
+            test_bind_global(mut c, mut sc, mut actions, mut new_win, GLOBAL_HYPR_TOPLEVEL_MAP, "hyprland_toplevel_mapping_manager_v1", 1u32, 57u32)
+            test_bind_global(mut c, mut sc, mut actions, mut new_win, GLOBAL_KDE_SERVER_DECO, "org_kde_kwin_server_decoration_manager", 1u32, 58u32)
+            test_bind_global(mut c, mut sc, mut actions, mut new_win, GLOBAL_WL_DRM, "wl_drm", 2u32, 59u32)
+            test_bind_global(mut c, mut sc, mut actions, mut new_win, GLOBAL_DRM_LEASE, "wp_drm_lease_device_v1", 1u32, 60u32)
+            test_bind_global(mut c, mut sc, mut actions, mut new_win, GLOBAL_POINTER_WARP, "wp_pointer_warp_v1", 1u32, 61u32)
+            test_bind_global(mut c, mut sc, mut actions, mut new_win, GLOBAL_SYSTEM_BELL, "xdg_system_bell_v1", 1u32, 62u32)
+            test_bind_global(mut c, mut sc, mut actions, mut new_win, GLOBAL_TOPLEVEL_TAG, "xdg_toplevel_tag_manager_v1", 1u32, 63u32)
+            test_bind_global(mut c, mut sc, mut actions, mut new_win, GLOBAL_XWAYLAND_SHELL, "xwayland_shell_v1", 1u32, 64u32)
+            test_bind_global(mut c, mut sc, mut actions, mut new_win, GLOBAL_TEXT_INPUT_V1, "zwp_text_input_manager_v1", 1u32, 65u32)
+            assert sc.ctm_owner_cid == 7u32
+
+            // Create surface 20 + xdg_surface 21 + xdg_toplevel 22 + surface 25 (xwayland) + layer_surface 26 (v5 exclusive_edge)
+            b.clear(); b.push_u32_le(20u32); dispatch_compositor(mut c, 0u16, b.view_of())
+            b.clear(); b.push_u32_le(21u32); b.push_u32_le(20u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 11u32, 2u16, b.view_of())
+            b.clear(); b.push_u32_le(22u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 21u32, 1u16, b.view_of())
+            let wid = new_win
+            assert wid != 0u32
+
+            // 1. hyprland_ctm_control_manager_v1: set_ctm_for_output + commit -> PoolOp.CommitCtm
+            b.clear(); b.push_u32_le(7u32)
+            for mi in 0..9u32 { b.push_u32_le(if mi == 0u32 || mi == 4u32 || mi == 8u32 { 256u32 } else { 0u32 }) }
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 54u32, 0u16, b.view_of())
+            assert c.pending_ctms.len() == 1u64
+            let op_ctm = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 54u32, 1u16, b.view_of()[0u64..0u64])
+            assert op_ctm is .CommitCtm
+
+            // 2. hyprland_lock_notifier_v1: get_lock_notification(100) while session_locked=true emits immediate `locked` (op 0)
+            c.out_buf.clear()
+            b.clear(); b.push_u32_le(100u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 55u32, 1u16, b.view_of())
+            assert c.lock_notifications.len() == 1u64 && c.lock_notifications[0u64] == 100u32
+            if osmund_wm.wl_wire.peek_header(c.out_buf.view_of(), 0u64) is .Some(lh) {
+                assert lh.object_id == 100u32 && lh.opcode == 0u16
+            } else { assert false }
+
+            // 3. hyprland_surface_manager_v1: get_hyprland_surface(101, surf=20) -> set_opacity(128=0.5) & set_visible_region(99)
+            b.clear(); b.push_u32_le(101u32); b.push_u32_le(20u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 56u32, 0u16, b.view_of())
+            b.clear(); b.push_u32_le(128u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 101u32, 0u16, b.view_of())
+            b.clear(); b.push_u32_le(99u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 101u32, 2u16, b.view_of())
+
+            // 4. hyprland_toplevel_mapping_manager_v1: valid handle emits window_address(op 0); invalid emits failed(op 1)
+            c.objects.insert(102u32, .ForeignToplevelHandle { win_id: wid })
+            c.out_buf.clear()
+            b.clear(); b.push_u32_le(103u32); b.push_u32_le(102u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 57u32, 1u16, b.view_of())
+            if osmund_wm.wl_wire.peek_header(c.out_buf.view_of(), 0u64) is .Some(mh) {
+                assert mh.object_id == 103u32 && mh.opcode == 0u16
+            } else { assert false }
+            c.out_buf.clear()
+            b.clear(); b.push_u32_le(104u32); b.push_u32_le(9999u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 57u32, 0u16, b.view_of())
+            if osmund_wm.wl_wire.peek_header(c.out_buf.view_of(), 0u64) is .Some(fh) {
+                assert fh.object_id == 104u32 && fh.opcode == 1u16
+            } else { assert false }
+
+            // 5. org_kde_kwin_server_decoration_manager: create(105, 20) -> mode(2); request_mode(1) -> mode(2)
+            c.out_buf.clear()
+            b.clear(); b.push_u32_le(105u32); b.push_u32_le(20u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 58u32, 0u16, b.view_of())
+            b.clear(); b.push_u32_le(1u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 105u32, 1u16, b.view_of())
+            assert c.out_buf.len() >= 24u64
+
+            // 6. wl_drm authenticate(42) -> authenticated(op 2)
+            c.out_buf.clear()
+            b.clear(); b.push_u32_le(42u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 59u32, 0u16, b.view_of())
+            if osmund_wm.wl_wire.peek_header(c.out_buf.view_of(), 0u64) is .Some(dh) {
+                assert dh.object_id == 59u32 && dh.opcode == 2u16
+            } else { assert false }
+
+            // 7. wp_drm_lease_device_v1: create_lease_request(106) -> submit(107) emits finished(op 1); release emits released(op 3)
+            c.out_buf.clear()
+            b.clear(); b.push_u32_le(106u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 60u32, 0u16, b.view_of())
+            b.clear(); b.push_u32_le(107u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 106u32, 1u16, b.view_of())
+            if osmund_wm.wl_wire.peek_header(c.out_buf.view_of(), 0u64) is .Some(dlh) {
+                assert dlh.object_id == 107u32 && dlh.opcode == 1u16
+            } else { assert false }
+
+            // 8. wp_pointer_warp_v1 + 9. xdg_system_bell_v1 + 10. xdg_toplevel_tag_manager_v1
+            actions.clear()
+            b.clear(); b.push_u32_le(20u32); b.push_u32_le(6u32); b.push_u32_le(50u32 << 8u32); b.push_u32_le(75u32 << 8u32); b.push_u32_le(1u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 61u32, 1u16, b.view_of())
+            b.clear(); b.push_u32_le(20u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 62u32, 1u16, b.view_of())
+            b.clear(); b.push_u32_le(22u32); osmund_wm.wl_wire.push_str_wl(mut b, "main-editor")
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 63u32, 1u16, b.view_of())
+            b.clear(); b.push_u32_le(22u32); osmund_wm.wl_wire.push_str_wl(mut b, "Primary Code Window")
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 63u32, 2u16, b.view_of())
+            assert actions.len() == 4u64
+            assert actions[0u64] is .PointerWarp { local_x: 50i32, local_y: 75i32, .. }
+            assert actions[1u64] is .SystemBell { win_id: _ }
+            assert actions[2u64] is .ToplevelTag { .. }
+            assert actions[3u64] is .ToplevelDescription { .. }
+
+            // 11. xwayland_shell_v1: get_xwayland_surface(108, surf=25) -> set_serial(lo=0x22, hi=0x11) + commit
+            b.clear(); b.push_u32_le(25u32); dispatch_compositor(mut c, 0u16, b.view_of())
+            b.clear(); b.push_u32_le(108u32); b.push_u32_le(25u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 64u32, 1u16, b.view_of())
+            b.clear(); b.push_u32_le(0x22u32); b.push_u32_le(0x11u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 108u32, 0u16, b.view_of())
+            actions.clear()
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 25u32, 6u16, b.view_of()[0u64..0u64])
+            assert actions.len() == 1u64 && actions[0u64] is .XWaylandSurfaceSerial { serial: 0x0000_0011_0000_0022u64, .. }
+
+            // 12. zwp_text_input_manager_v1: create_text_input(109) -> activate(6, 20)
+            b.clear(); b.push_u32_le(109u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 65u32, 0u16, b.view_of())
+            actions.clear()
+            b.clear(); b.push_u32_le(6u32); b.push_u32_le(20u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 109u32, 0u16, b.view_of())
+            assert c.text_input_enabled && actions.len() == 1u64 && actions[0u64] is .ImeUpdate { active: true, .. }
+
+            // Layer shell v5 set_exclusive_edge(opcode 9)
+            b.clear(); b.push_u32_le(26u32); dispatch_compositor(mut c, 0u16, b.view_of())
+            b.clear(); b.push_u32_le(110u32); b.push_u32_le(26u32); b.push_u32_le(0u32); b.push_u32_le(2u32); osmund_wm.wl_wire.push_str_wl(mut b, "bar")
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 12u32, 0u16, b.view_of())
+            b.clear(); b.push_u32_le(1u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 110u32, 9u16, b.view_of())
+            let .Some(s26) = find_surface_idx(c, 26u32) else { assert false; return }
+            assert c.surfaces[s26].layer_exclusive_edge == 1u32
 
             close_client_extra_fds(mut c)
         }

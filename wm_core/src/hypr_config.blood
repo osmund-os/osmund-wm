@@ -1011,6 +1011,32 @@ pub fn get_option_json(cfg: HyprConfig, opt: str) -> str {
     "{\"option\":\"$opt\",\"int\":0,\"set\":false}"
 }
 
+/// Returns Hyprland 0.53.3 compatible `j/descriptions` JSON array of core config options.
+pub fn descriptions_json(cfg: HyprConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    let anim_v = if cfg.animations_enabled { "true" } else { "false" }
+    let vfr_v = if cfg.vfr { "true" } else { "false" }
+    let foa_v = if cfg.focus_on_activate { "true" } else { "false" }
+    let nw_v = if cfg.cursor_no_warps { "true" } else { "false" }
+    out.push_str("[")
+    out.push_str("{\"value\":\"general:gaps_in\",\"description\":\"gaps between windows\",\"type\":1,\"flags\":0,\"data\":{\"value\":5,\"min\":0,\"max\":100,\"current\":${cfg.palette.gaps_in},\"explicit\":true}},")
+    out.push_str("{\"value\":\"general:gaps_out\",\"description\":\"gaps between windows and monitor edges\",\"type\":1,\"flags\":0,\"data\":{\"value\":10,\"min\":0,\"max\":100,\"current\":${cfg.palette.gaps_out},\"explicit\":true}},")
+    out.push_str("{\"value\":\"general:border_size\",\"description\":\"size of the border around windows\",\"type\":1,\"flags\":0,\"data\":{\"value\":2,\"min\":0,\"max\":20,\"current\":${cfg.palette.border_size},\"explicit\":true}},")
+    out.push_str("{\"value\":\"general:layout\",\"description\":\"which layout to use [dwindle/master/freedom]\",\"type\":3,\"flags\":0,\"data\":{\"value\":\"dwindle\",\"current\":\"${cfg.layout_name}\",\"explicit\":true}},")
+    out.push_str("{\"value\":\"decoration:rounding\",\"description\":\"rounded corners radius in layout px\",\"type\":1,\"flags\":0,\"data\":{\"value\":8,\"min\":0,\"max\":40,\"current\":${cfg.palette.rounding},\"explicit\":true}},")
+    out.push_str("{\"value\":\"decoration:active_opacity\",\"description\":\"opacity of active windows [0.0 - 1.0]\",\"type\":2,\"flags\":0,\"data\":{\"value\":1.0,\"min\":0.0,\"max\":1.0,\"current\":${cfg.active_opacity},\"explicit\":true}},")
+    out.push_str("{\"value\":\"decoration:inactive_opacity\",\"description\":\"opacity of inactive windows [0.0 - 1.0]\",\"type\":2,\"flags\":0,\"data\":{\"value\":1.0,\"min\":0.0,\"max\":1.0,\"current\":${cfg.inactive_opacity},\"explicit\":true}},")
+    out.push_str("{\"value\":\"animations:enabled\",\"description\":\"enable animations\",\"type\":0,\"flags\":0,\"data\":{\"value\":true,\"current\":$anim_v,\"explicit\":true}},")
+    out.push_str("{\"value\":\"input:kb_layout\",\"description\":\"appropriate XKB keymap parameter\",\"type\":3,\"flags\":0,\"data\":{\"value\":\"us\",\"current\":\"${cfg.kb_layout}\",\"explicit\":true}},")
+    out.push_str("{\"value\":\"input:follow_mouse\",\"description\":\"specify if and how cursor movement should affect window focus\",\"type\":1,\"flags\":0,\"data\":{\"value\":1,\"min\":0,\"max\":3,\"current\":${cfg.follow_mouse},\"explicit\":true}},")
+    out.push_str("{\"value\":\"misc:vfr\",\"description\":\"controls the VFR status of the compositor\",\"type\":0,\"flags\":0,\"data\":{\"value\":true,\"current\":$vfr_v,\"explicit\":true}},")
+    out.push_str("{\"value\":\"misc:vrr\",\"description\":\"controls the VRR (Adaptive Sync) of your monitors\",\"type\":1,\"flags\":0,\"data\":{\"value\":0,\"min\":0,\"max\":3,\"current\":${cfg.vrr},\"explicit\":true}},")
+    out.push_str("{\"value\":\"misc:focus_on_activate\",\"description\":\"whether to focus an app that requests to be activated\",\"type\":0,\"flags\":0,\"data\":{\"value\":false,\"current\":$foa_v,\"explicit\":true}},")
+    out.push_str("{\"value\":\"cursor:no_warps\",\"description\":\"if true, will not warp the cursor in many cases\",\"type\":0,\"flags\":0,\"data\":{\"value\":false,\"current\":$nw_v,\"explicit\":true}}")
+    out.push_str("]")
+    out.to_str() ?? "[]"
+}
+
 test "Hyprland 0.53 config parser handles block windowrule, layerrule, monitors, animations, groupbar, and binds" {
     let cfg = HyprConfig.default_osmund(.AdmiraltyDark)
     let sample = r#"

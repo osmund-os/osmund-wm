@@ -274,6 +274,7 @@ priv fn run_mcp_bench(iters: u64) needs { std.sys.Stdio } fails { std.sys.IoErro
             stay_focused: false, no_focus: false, no_follow_mouse: false, no_anim: true
             opacity: 255u8, rule_opacity_q8: 0u32, rounding: 8i32, group_id: 0u32
             fullscreen_mode: 0u32, force_rgbx: false, tags: Vec.new()
+            xdg_tag: "", xdg_description: "", is_xwayland: false
             float_rect: osmund_wm_core.layout.Rect { x: (wi.to_i32() - 1i32) * 320i32, y: 32i32, w: 310i32, h: 1020i32 }
         })
     }

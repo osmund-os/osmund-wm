@@ -533,14 +533,22 @@ def bench_real_hyprland_ecosystem() -> dict:
                 fz.stdin.flush()
                 time.sleep(0.35)
                 rl = subprocess.run([hyprctl, "-j", "layers"], env=env, capture_output=True, text=True, timeout=3)
-                layers_json = json.loads(rl.stdout) if rl.returncode == 0 else []
+                layers_json = json.loads(rl.stdout) if rl.returncode == 0 else {}
                 fz.terminate()
                 try:
                     fz.wait(timeout=1)
                 except subprocess.TimeoutExpired:
                     fz.kill()
+                total_layers = 0
+                if isinstance(layers_json, dict):
+                    for mon_entry in layers_json.values():
+                        if isinstance(mon_entry, dict) and isinstance(mon_entry.get("levels"), dict):
+                            for lvl_list in mon_entry["levels"].values():
+                                if isinstance(lvl_list, list):
+                                    total_layers += len(lvl_list)
                 out["fuzzel_layer_shell"] = {
-                    "ok": len(layers_json) >= 1,
+                    "ok": isinstance(layers_json, dict) and total_layers >= 1,
+                    "layer_count": total_layers,
                     "layers": layers_json,
                 }
 
@@ -750,9 +758,18 @@ def bench_real_hyprland_ecosystem() -> dict:
                 r_dn = ipc_send(ipc_sock_eco, "dismissnotify")
                 r_se = ipc_send(ipc_sock_eco, "seterror disable")
                 rlog_m18 = ipc_send(ipc_sock_eco, "rollinglog")
-                out["milestones_13_to_18_live"] = {
+                lays_m20 = json.loads(ipc_send(ipc_sock_eco, "j/layouts"))
+                cerr_m20 = json.loads(ipc_send(ipc_sock_eco, "j/configerrors"))
+                lck_m20 = json.loads(ipc_send(ipc_sock_eco, "j/locked"))
+                desc_m20 = json.loads(ipc_send(ipc_sock_eco, "j/descriptions"))
+                out["milestones_13_to_20_live"] = {
                     "ok": (
-                        ver_m18.get("protocols", 0) >= 53
+                        ver_m18.get("protocols", 0) >= 65
+                        and ver_m18.get("abiHash") == "osmund-bloodlang-v2"
+                        and lays_m20 == ["dwindle", "master", "freedom"]
+                        and cerr_m20 == []
+                        and lck_m20 == {"locked": False}
+                        and isinstance(desc_m20, list) and len(desc_m20) >= 10
                         and xw_m18.get("state") == "dormant"
                         and r_pl1 == "ok" and r_pl2 == "ok" and r_pl3 == "ok" and r_ov == "ok" and r_plu == "ok"
                         and len(plugins_loaded) == 3 and len(plugins_after) == 2
