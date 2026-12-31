@@ -284,7 +284,7 @@ pub fn Compositor.new(
         config.kb_layout, config.kb_variant, config.kb_options,
     )
     let rlog: Vec<str> = Vec.with_capacity(64u64)
-    rlog.push("osmund-wm 2.0.0 ready")
+    rlog.push("osmund-wm ${osmund_wm_core.version.VERSION} ready")
     let mon = Monitor {
         id: 0u32
         name: init.mon_name.clone()
@@ -3650,7 +3650,7 @@ priv fn Compositor.handle_single_ipc(
 
     if cmd == "version" {
         let proto_cnt = (if srv.experimental_dmabuf { 64u32 } else { 62u32 }) + (if srv.explicit_sync { 1u32 } else { 0u32 })
-        return "{\"name\":\"osmund-wm\",\"branch\":\"main\",\"commit\":\"2.0.0\",\"version\":\"2.0.0\",\"dirty\":false,\"commit_message\":\"osmund-wm pure Bloodlang\",\"commit_date\":\"2026-12-31\",\"tag\":\"v2.0.0\",\"commits\":\"1\",\"flags\":[],\"abiHash\":\"osmund-bloodlang-v2\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"layout\":\"${c.config.layout_name}\",\"workspaces\":16,\"protocols\":$proto_cnt,\"damage_tracking\":true,\"simd\":\"avx2-u32x8\",\"backends\":[\"headless\",\"wayland\",\"drm\"]}"
+        return "{\"name\":\"osmund-wm\",\"branch\":\"main\",\"commit\":\"${osmund_wm_core.version.VERSION}\",\"version\":\"${osmund_wm_core.version.VERSION}\",\"dirty\":false,\"commit_message\":\"osmund-wm pure Bloodlang\",\"commit_date\":\"2026-12-31\",\"tag\":\"v2.0.0\",\"commits\":\"1\",\"flags\":[],\"abiHash\":\"osmund-bloodlang-v2\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"layout\":\"${c.config.layout_name}\",\"workspaces\":16,\"protocols\":$proto_cnt,\"damage_tracking\":true,\"simd\":\"avx2-u32x8\",\"backends\":[\"headless\",\"wayland\",\"drm\"]}"
     }
 
     if cmd == "mods" { return c.mods.list_json() }
@@ -3680,7 +3680,7 @@ priv fn Compositor.handle_single_ipc(
     if cmd == "systeminfo" {
         let act_kb = c.xkb.active_layout()
         let proto_cnt = (if srv.experimental_dmabuf { 64u32 } else { 62u32 }) + (if srv.explicit_sync { 1u32 } else { 0u32 })
-        return "osmund-wm 2.0.0 (Bloodlang, linux-wayland, 0 unsafe, $proto_cnt Wayland protocols, monitors=${c.monitors.len()}, layout=${c.config.layout_name}, xkb=$act_kb, gamma=${c.color_state.gamma_temp_k}K, plugins=${c.plugins.plugins.len()}, dpms=${c.dpms_on})"
+        return "osmund-wm ${osmund_wm_core.version.VERSION} (Bloodlang, linux-wayland, 0 unsafe, $proto_cnt Wayland protocols, monitors=${c.monitors.len()}, layout=${c.config.layout_name}, xkb=$act_kb, gamma=${c.color_state.gamma_temp_k}K, plugins=${c.plugins.plugins.len()}, dpms=${c.dpms_on})"
     }
 
     if cmd == "cursorpos" {
@@ -5981,7 +5981,7 @@ test "Milestones 13-18 wiring: plugins, switchxkblayout, renameworkspace, floati
 
                     // 6. systeminfo, instances, notify/dismissnotify, seterror, rollinglog, globalshortcuts
                     let sinfo = comp.handle_ipc_command(mut srv, mut ipc, "systeminfo")
-                    assert sinfo.contains("osmund-wm 2.0.0") && sinfo.contains("62 Wayland protocols")
+                    assert sinfo.contains("osmund-wm ${osmund_wm_core.version.VERSION}") && sinfo.contains("62 Wayland protocols")
                     let inst_j = comp.handle_ipc_command(mut srv, mut ipc, "j/instances")
                     assert inst_j.contains("sig_m18") && !inst_j.contains("\"pid\":0")
                     assert osmund_wm.os_unix.PosixScm.getpid() > 0i32
@@ -6015,7 +6015,7 @@ test "Milestones 13-18 wiring: plugins, switchxkblayout, renameworkspace, floati
                     assert comp.last_error.contains("warn")
                     assert comp.handle_ipc_command(mut srv, mut ipc, "seterror disable") == "ok"
                     assert comp.last_error == ""
-                    assert comp.handle_ipc_command(mut srv, mut ipc, "rollinglog").contains("osmund-wm 2.0.0 ready")
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "rollinglog").contains("osmund-wm ${osmund_wm_core.version.VERSION} ready")
                     assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch global app:mute") == "ok"
                     assert comp.handle_ipc_command(mut srv, mut ipc, "j/globalshortcuts").contains("app:mute")
 

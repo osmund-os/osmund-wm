@@ -553,7 +553,7 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
         return if c.plugins.unload(cmd[14u64..cmd.len()].trim()) { "ok" } else { "err" }
     }
     if cmd == "systeminfo" {
-        return "osmund-wm 2.0.0 (Bloodlang, windows-win32, 0 unsafe, WinEventHook + PerMonitorV2 DPI)"
+        return "osmund-wm ${osmund_wm_core.version.VERSION} (Bloodlang, windows-win32, 0 unsafe, WinEventHook + PerMonitorV2 DPI)"
     }
     if cmd == "cursorpos" { return "{\"x\":0,\"y\":0}" }
     if cmd == "instances" {
@@ -563,7 +563,7 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
         return "ok"
     }
     if cmd == "version" {
-        return "{\"name\":\"osmund-wm\",\"branch\":\"main\",\"commit\":\"2.0.0\",\"version\":\"2.0.0\",\"dirty\":false,\"commit_message\":\"osmund-wm pure Bloodlang\",\"commit_date\":\"2026-12-31\",\"tag\":\"v2.0.0\",\"commits\":\"1\",\"flags\":[],\"abiHash\":\"osmund-bloodlang-v2\",\"platform\":\"windows-win32\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"layout\":\"${c.config.layout_name}\",\"workspaces\":16,\"dwm_theming\":true,\"hotkeys_registered\":${c.hotkeys_registered}}"
+        return "{\"name\":\"osmund-wm\",\"branch\":\"main\",\"commit\":\"${osmund_wm_core.version.VERSION}\",\"version\":\"${osmund_wm_core.version.VERSION}\",\"dirty\":false,\"commit_message\":\"osmund-wm pure Bloodlang\",\"commit_date\":\"2026-12-31\",\"tag\":\"v2.0.0\",\"commits\":\"1\",\"flags\":[],\"abiHash\":\"osmund-bloodlang-v2\",\"platform\":\"windows-win32\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"layout\":\"${c.config.layout_name}\",\"workspaces\":16,\"dwm_theming\":true,\"hotkeys_registered\":${c.hotkeys_registered}}"
     }
     if cmd == "submap" {
         return if c.active_submap.is_empty() { "default" } else { c.active_submap.clone() }

@@ -30,7 +30,9 @@ jobs:
         run: |
           make build build-optz build-mcp
           mkdir -p dist
-          tar -czf dist/osmund-wm-linux-x86_64.tar.gz -C build osmund-wm osmund-wm-optz osmund-wm-mcp
+          grep -qx "pub const VERSION: str = \"${GITHUB_REF_NAME#v}\"" wm_core/src/version.blood
+          cp LICENSE THIRD-PARTY-NOTICES.md README.md build/
+          tar -czf dist/osmund-wm-linux-x86_64.tar.gz -C build osmund-wm osmund-wm-optz osmund-wm-mcp LICENSE THIRD-PARTY-NOTICES.md README.md
           cp osmund-wm.desktop dist/
       - name: Attest Linux release provenance
         uses: actions/attest-build-provenance@v2
@@ -72,7 +74,7 @@ jobs:
           blood build osmund_wm_win.main --release --opt 3 -o build/osmund-wm-win.exe
           blood build osmund_wm_win.main --release --opt z -o build/osmund-wm-win-optz.exe
           blood build osmund_wm_mcp.main --release --opt 3 -o build/osmund-wm-mcp.exe
-          Compress-Archive -Force -Path build/osmund-wm-win.exe, build/osmund-wm-win-optz.exe, build/osmund-wm-mcp.exe -DestinationPath dist/osmund-wm-windows-x86_64.zip
+          Compress-Archive -Force -Path build/osmund-wm-win.exe, build/osmund-wm-win-optz.exe, build/osmund-wm-mcp.exe, LICENSE, THIRD-PARTY-NOTICES.md, README.md -DestinationPath dist/osmund-wm-windows-x86_64.zip
       - name: Attest Windows release provenance
         uses: actions/attest-build-provenance@v2
         with:
@@ -101,5 +103,6 @@ jobs:
         run: |
           cd dist
           sha256sum osmund-wm-linux-x86_64.tar.gz osmund-wm-windows-x86_64.zip > SHA256SUMS.txt
-          gh release create "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" --generate-notes --title "osmund-wm ${GITHUB_REF_NAME} (Linux & Windows)" * || \
-          gh release upload "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" --clobber *
+          # Always a draft: these exact files are tested before a person publishes them. Never replaces an existing release.
+          case "$GITHUB_REF_NAME" in *-*) PRE=--prerelease ;; *) PRE= ;; esac
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --draft $PRE --verify-tag --title "osmund-wm $GITHUB_REF_NAME (Linux & Windows)" --notes "Draft: notes and tests still to come." ./*
