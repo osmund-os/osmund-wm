@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""End-to-end input checks against a headless osmund-wm: input regions, released objects and virtual keyboards.
+"""End-to-end checks against a headless osmund-wm: input regions, released objects, virtual keyboards, and a screen
+whose scale changes while apps are open.
 
 Usage: input_e2e.py [path/to/osmund-wm]
 """
@@ -213,6 +214,40 @@ def main() -> int:
             hands.roundtrip()
             mods = app.got(app.keyboard, 4)
             check("removing it releases the modifiers it held", bool(mods) and struct.unpack("<5I", mods[-1])[1] == 0, mods)
+
+            # The scale changes while a bar sits idle: it must hear everything without committing first
+            bar = App(path)
+            bar.setup()
+            out = bar.bind("wl_output", 4)
+            xmgr, xout = bar.bind("zxdg_output_manager_v1", 3), bar.new()
+            bar.req(xmgr, 1, struct.pack("<II", xout, out))
+            surf, ls = bar.new(), bar.new()
+            fmgr = bar.bind("wp_fractional_scale_manager_v1", 1)
+            fs = bar.new()
+            bar.req(bar.comp, 0, struct.pack("<I", surf))
+            bar.req(bar.layer, 0, struct.pack("<IIIII", ls, surf, 0, 2, 4) + b"bar\0")
+            bar.req(ls, 0, struct.pack("<II", 0, 24))
+            bar.req(ls, 1, struct.pack("<I", 1 | 4 | 8))
+            bar.req(fmgr, 1, struct.pack("<II", fs, surf))
+            bar.req(surf, 6)
+            bar.req(ls, 6, bar.configured(ls)[:4])
+            bar.show(surf, bar.shm_buffer(8, 8, 1, lambda x, y: 0), 8, 8, dst=(W, 24))
+            bar.clear()
+            ipc(f"keyword monitor ,{W}x{H}@60,0x0,2")
+            word = lambda obj, op: [struct.unpack(f"<{len(b) // 4}I", b) for b in bar.got(obj, op)]  # noqa: E731
+            check("a new scale is announced on the output", word(out, 3) == [(2,)] and word(out, 2) != [], word(out, 3))
+            check("with its new logical size", word(xout, 1) == [(W // 2, H // 2)], word(xout, 1))
+            order = [(o, p) for o, p, _ in bar.events if o in (out, xout)]
+            check("and `done` last", order[-1:] == [(out, 2)], order)
+            check("an idle bar gets its new width", [c[1:] for c in word(ls, 0)] == [(W // 2, 24)], word(ls, 0))
+            check("and its new scale", word(fs, 0) == [(240,)], word(fs, 0))
+            late = App(path)
+            late.setup()
+            o2 = late.bind("wl_output", 4)
+            check("an app opened afterwards sees the new scale", [struct.unpack("<I", b)[0] for b in late.got(o2, 3)] == [2])
+            bar.clear()
+            ipc(f"keyword monitor ,{W}x{H}@60,0x0,2")
+            check("setting the same scale again announces nothing", not word(out, 3) and not word(ls, 0))
         finally:
             wm.send_signal(signal.SIGTERM)
             wm.wait(5)

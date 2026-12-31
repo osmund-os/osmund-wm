@@ -543,6 +543,7 @@ pub struct WlClient {
     pub surfaces: Vec<SurfaceState>
     pub positioners: Vec<XdgPositionerRecord>
     pub outputs: Vec<u32>
+    pub xdg_outputs: Vec<(u32, u32)>    // (id, version)
     pub keyboards: Vec<u32>
     pub pointers: Vec<u32>
     pub data_devices: Vec<u32>
@@ -589,6 +590,7 @@ pub fn WlClient.new(id: u32, raw_fd: i32, pid: i32) -> WlClient {
         surfaces: Vec.new()
         positioners: Vec.new()
         outputs: Vec.new()
+        xdg_outputs: Vec.new()
         keyboards: Vec.new()
         pointers: Vec.new()
         data_devices: Vec.new()
@@ -1027,6 +1029,13 @@ priv fn send_delete_id(mut c: WlClient, obj_id: u32) {
     drop_id(mut c.pointers, obj_id)
     drop_id(mut c.keyboards, obj_id)
     drop_id(mut c.outputs, obj_id)
+    for i in 0..c.xdg_outputs.len() {
+        let (id, _) = c.xdg_outputs[i]
+        if id == obj_id {
+            let _ = try { let _ = c.xdg_outputs.remove(i)?; true } catch { _ => false }
+            break
+        }
+    }
     drop_id(mut c.data_devices, obj_id)
     drop_id(mut c.ctrl_devices, obj_id)
     drop_id(mut c.relative_pointers, obj_id)
@@ -1791,6 +1800,53 @@ priv fn apply_surface_commit_recursive(mut c: WlClient, si: u64, from_cache: boo
     }
 }
 
+/// Works out a layer surface's size, configures it if that changed, and tells the compositor.
+priv fn update_layer_surface(mut c: WlClient, mut sc: ServerCounters, mut actions: Vec<WlAction>, si: u64) {
+    let ls_id = c.surfaces[si].layer_surface_id
+    let anc = c.surfaces[si].layer_anchor
+    // If anchored left+right (bit 4 | bit 8 = 12) and width==0, span full monitor width
+    let lw = if c.surfaces[si].layer_w > 0u32 {
+        c.surfaces[si].layer_w
+    } else if (anc & 12u32) == 12u32 {
+        sc.logical_w().to_u32()
+    } else {
+        320u32
+    }
+    let lh = if c.surfaces[si].layer_h > 0u32 {
+        c.surfaces[si].layer_h
+    } else if (anc & 3u32) == 3u32 {
+        sc.logical_h().to_u32()
+    } else {
+        36u32
+    }
+    let resized = c.surfaces[si].layer_cfg_w != lw || c.surfaces[si].layer_cfg_h != lh
+    c.surfaces[si].layer_cfg_w = lw
+    c.surfaces[si].layer_cfg_h = lh
+    if resized {
+        let ser = sc.bump_serial()
+        let h = osmund_wm.wl_wire.begin_msg(mut c.out_buf, ls_id, 0u16)
+        c.out_buf.push_u32_le(ser)
+        c.out_buf.push_u32_le(lw)
+        c.out_buf.push_u32_le(lh)
+        osmund_wm.wl_wire.finish_msg(mut c.out_buf, h, 0u16)
+    }
+    actions.push(.LayerSurfaceMap {
+        win_id: c.surfaces[si].win_id
+        pid: c.pid
+        layer: c.surfaces[si].layer_kind
+        ns: c.surfaces[si].app_id.clone()
+        w: lw
+        h: lh
+        anchor: anc
+        exclusive_zone: c.surfaces[si].layer_exclusive_zone
+        m_top: c.surfaces[si].layer_m_top
+        m_right: c.surfaces[si].layer_m_right
+        m_bottom: c.surfaces[si].layer_m_bottom
+        m_left: c.surfaces[si].layer_m_left
+        kb_interactivity: c.surfaces[si].layer_kb_interactivity
+    })
+}
+
 priv fn dispatch_surface(
     mut c: WlClient,
     mut sc: ServerCounters,
@@ -1982,49 +2038,7 @@ priv fn dispatch_surface(
             if !c.surfaces[si].initial_commit_done || c.surfaces[si].layer_dirty {
                 c.surfaces[si].initial_commit_done = true
                 c.surfaces[si].layer_dirty = false
-                let ls_id = c.surfaces[si].layer_surface_id
-                let anc = c.surfaces[si].layer_anchor
-                // If anchored left+right (bit 4 | bit 8 = 12) and width==0, span full monitor width
-                let lw = if c.surfaces[si].layer_w > 0u32 {
-                    c.surfaces[si].layer_w
-                } else if (anc & 12u32) == 12u32 {
-                    sc.logical_w().to_u32()
-                } else {
-                    320u32
-                }
-                let lh = if c.surfaces[si].layer_h > 0u32 {
-                    c.surfaces[si].layer_h
-                } else if (anc & 3u32) == 3u32 {
-                    sc.logical_h().to_u32()
-                } else {
-                    36u32
-                }
-                let resized = c.surfaces[si].layer_cfg_w != lw || c.surfaces[si].layer_cfg_h != lh
-                c.surfaces[si].layer_cfg_w = lw
-                c.surfaces[si].layer_cfg_h = lh
-                if resized {
-                    let ser = sc.bump_serial()
-                    let h = osmund_wm.wl_wire.begin_msg(mut c.out_buf, ls_id, 0u16)
-                    c.out_buf.push_u32_le(ser)
-                    c.out_buf.push_u32_le(lw)
-                    c.out_buf.push_u32_le(lh)
-                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, h, 0u16)
-                }
-                actions.push(.LayerSurfaceMap {
-                    win_id: c.surfaces[si].win_id
-                    pid: c.pid
-                    layer: c.surfaces[si].layer_kind
-                    ns: c.surfaces[si].app_id.clone()
-                    w: lw
-                    h: lh
-                    anchor: anc
-                    exclusive_zone: c.surfaces[si].layer_exclusive_zone
-                    m_top: c.surfaces[si].layer_m_top
-                    m_right: c.surfaces[si].layer_m_right
-                    m_bottom: c.surfaces[si].layer_m_bottom
-                    m_left: c.surfaces[si].layer_m_left
-                    kb_interactivity: c.surfaces[si].layer_kb_interactivity
-                })
+                update_layer_surface(mut c, mut sc, mut actions, si)
             } else {
                 actions.push(.LayerSurfaceCommit { win_id: c.surfaces[si].win_id })
             }
@@ -2672,6 +2686,7 @@ priv fn dispatch_xdg_and_ext(
                 if r.u32(payload) is .Some(xoid) {
                     let out_id = r.u32(payload) ?? 0u32
                     c.objects.insert(xoid, .XdgOutput)
+                    c.xdg_outputs.push((xoid, ver))
                     let hp = osmund_wm.wl_wire.begin_msg(mut c.out_buf, xoid, 0u16)
                     c.out_buf.push_u32_le(0u32)
                     c.out_buf.push_u32_le(0u32)
@@ -2680,12 +2695,14 @@ priv fn dispatch_xdg_and_ext(
                     c.out_buf.push_u32_le(sc.logical_w().to_u32())
                     c.out_buf.push_u32_le(sc.logical_h().to_u32())
                     osmund_wm.wl_wire.finish_msg(mut c.out_buf, hs, 1u16)
-                    let hn = osmund_wm.wl_wire.begin_msg(mut c.out_buf, xoid, 3u16)
-                    osmund_wm.wl_wire.push_str_wl(mut c.out_buf, mon_name)
-                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hn, 3u16)
-                    let hdesc = osmund_wm.wl_wire.begin_msg(mut c.out_buf, xoid, 4u16)
-                    osmund_wm.wl_wire.push_str_wl(mut c.out_buf, mon_desc)
-                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hdesc, 4u16)
+                    if ver >= 2u32 {
+                        let hn = osmund_wm.wl_wire.begin_msg(mut c.out_buf, xoid, 3u16)
+                        osmund_wm.wl_wire.push_str_wl(mut c.out_buf, mon_name)
+                        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hn, 3u16)
+                        let hdesc = osmund_wm.wl_wire.begin_msg(mut c.out_buf, xoid, 4u16)
+                        osmund_wm.wl_wire.push_str_wl(mut c.out_buf, mon_desc)
+                        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hdesc, 4u16)
+                    }
                     // From v3, wl_output.done (v2+) commits these values and xdg_output.done is deprecated.
                     // GTK4 waits for it: without it the monitor scale stays 0 and Ghostty crashes.
                     let out_has_done = if c.objects.lookup(out_id) is .Some(o) {
@@ -4839,6 +4856,83 @@ pub fn WlServer.complete_screencopy(
     flush_client_out(mut s.clients[ci])
 }
 
+priv fn WlServer.counters(s: WlServer) -> ServerCounters {
+    ServerCounters {
+        next_win_id: s.next_win_id
+        next_serial: s.next_serial
+        width: s.width
+        height: s.height
+        scale_120: s.scale_120
+        repeat_rate: s.repeat_rate
+        repeat_delay: s.repeat_delay
+        session_locked: s.session_locked
+        ctm_owner_cid: s.ctm_owner_client_id
+        advertise_dmabuf: s.experimental_dmabuf
+        advertise_syncobj: s.experimental_dmabuf && s.explicit_sync
+    }
+}
+
+/// The screen's size or scale changed while running. Announces it to every client: outputs first, then the new size of
+/// each panel, then the scale of every surface, so an idle bar redraws sharp without having to commit first.
+pub fn WlServer.set_output(mut s: WlServer, width: i32, height: i32, scale_120: u32) needs { osmund_wm.os_unix.PosixScm } {
+    if s.width == width && s.height == height && s.scale_120 == scale_120 { return }
+    s.width = width
+    s.height = height
+    s.scale_120 = scale_120
+    let sc = s.counters()
+    for ci in 0..s.clients.len() {
+        for oi in 0..s.clients[ci].outputs.len() {
+            let id = s.clients[ci].outputs[oi]
+            let hm = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, id, 1u16)
+            s.clients[ci].out_buf.push_u32_le(3u32) // current | preferred
+            s.clients[ci].out_buf.push_u32_le(width.to_u32())
+            s.clients[ci].out_buf.push_u32_le(height.to_u32())
+            s.clients[ci].out_buf.push_u32_le(60000u32)
+            osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hm, 1u16)
+            if output_version(s.clients[ci], id) >= 2u32 {
+                let hs = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, id, 3u16)
+                s.clients[ci].out_buf.push_u32_le(integer_buffer_scale(scale_120))
+                osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hs, 3u16)
+            }
+        }
+        for xi in 0..s.clients[ci].xdg_outputs.len() {
+            let (id, ver) = s.clients[ci].xdg_outputs[xi]
+            let hl = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, id, 1u16)
+            s.clients[ci].out_buf.push_u32_le(sc.logical_w().to_u32())
+            s.clients[ci].out_buf.push_u32_le(sc.logical_h().to_u32())
+            osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hl, 1u16)
+            if ver < 3u32 {
+                let hd = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, id, 2u16)
+                osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hd, 2u16)
+            }
+        }
+        // wl_output.done applies all of the above together
+        for oi in 0..s.clients[ci].outputs.len() {
+            let id = s.clients[ci].outputs[oi]
+            if output_version(s.clients[ci], id) < 2u32 { continue }
+            let hd = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, id, 2u16)
+            osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hd, 2u16)
+        }
+        for si in 0..s.clients[ci].surfaces.len() {
+            if s.clients[ci].surfaces[si].has_layer && s.clients[ci].surfaces[si].initial_commit_done {
+                update_layer_surface(mut s.clients[ci], mut sc, mut s.actions, si)
+            }
+        }
+        for si in 0..s.clients[ci].surfaces.len() {
+            // Subsurfaces follow their parent
+            if s.clients[ci].surfaces[si].is_subsurface { continue }
+            let sid = s.clients[ci].surfaces[si].surface_obj_id
+            let _ = notify_scale_on_client_recursive(mut s.clients[ci], sid, scale_120, 0u32)
+        }
+        flush_client_out(mut s.clients[ci])
+    }
+    s.next_serial = sc.next_serial
+}
+
+priv fn output_version(c: WlClient, id: u32) -> u32 {
+    if c.objects.lookup(id) is .Some(.Output { ver }) { ver } else { 1u32 }
+}
+
 /// Turns explicit sync on when a render node supports it. Returns the eventfd to poll, or -1.
 pub fn WlServer.init_explicit_sync(mut s: WlServer) -> i32 needs { osmund_wm.os_unix.PosixScm } {
     if osmund_wm.os_unix.PosixScm.syncobj_init() == 0u32 { return -1i32 }
@@ -4883,19 +4977,7 @@ pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool nee
     }
 
     let cid = s.clients[c_idx].id
-    let sc = ServerCounters {
-        next_win_id: s.next_win_id
-        next_serial: s.next_serial
-        width: s.width
-        height: s.height
-        scale_120: s.scale_120
-        repeat_rate: s.repeat_rate
-        repeat_delay: s.repeat_delay
-        session_locked: s.session_locked
-        ctm_owner_cid: s.ctm_owner_client_id
-        advertise_dmabuf: s.experimental_dmabuf
-        advertise_syncobj: s.experimental_dmabuf && s.explicit_sync
-    }
+    let sc = s.counters()
 
     let small_buf: [u8; 256] = [0u8; 256]
     let big_buf: Vec<u8> = Vec.new()
