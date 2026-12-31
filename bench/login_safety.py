@@ -114,12 +114,15 @@ def sleeps_and_wakes() -> None:
         before, after = vm.dir / "before.png", vm.dir / "after.png"
         vm.screenshot(before)
         # The serial line is off while asleep and loses what is sent to it, so the machine says when it is back
-        vm.serial_start("systemctl suspend; until /run/busybox dmesg | /run/busybox grep -q 'PM: suspend exit'; do /run/busybox sleep 0.1; done")
+        # A long line can lose characters on its way into a busy machine, so only a short name is sent.
+        vm.run("cat >/run/nap <<'E'\necho asking; systemctl suspend 2>&1; echo asked $?\nuntil /run/busybox dmesg | /run/busybox grep -q 'PM: suspend exit'; do /run/busybox sleep 0.1; done\nE")
+        vm.serial_start(". /run/nap")
         status = lambda: vm.cmd("query-status")["return"]["status"]  # noqa: E731
         asleep = eventually(lambda: status() == "suspended", 45)
         check("suspends", asleep, status())
         if not asleep:
-            print(vm.run("systemctl list-jobs --no-pager; systemctl status systemd-suspend --no-pager | tail -12; dmesg | tail -25; ps -eo pid,stat,wchan:30,args | awk '$2 ~ /D/'", 40))
+            print("serial line:", repr(vm.serial_so_far()))
+            print(vm.run("systemctl list-jobs --no-pager; systemctl status systemd-suspend --no-pager | tail -12; journalctl -b -u systemd-logind --no-pager | tail -5; dmesg | tail -12", 40))
             return
         vm.cmd("system_wakeup")
         vm.serial_result()
