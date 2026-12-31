@@ -75,6 +75,7 @@ jobs:
           python3 bench/run_benchmark.py
           python3 bench/soak_1000.py
           python3 bench/input_e2e.py
+          python3 bench/panels_e2e.py
           python3 bench/gpu_parity.py build/osmund-wm software # Mesa's CPU rasteriser: must not be skipped
           python3 bench/explicit_sync_e2e.py || [ $? -eq 77 ] # 77 = skipped: runners have no GPU
           python3 bench/run_windows_benchmark.py
@@ -149,10 +150,11 @@ jobs:
       - name: Test and build
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang
+          sudo apt-get install -y --no-install-recommends clang grim
           mkdir -p build
           blood test wm wm_core --release
           blood build osmund_wm.main --release --opt 3 -o build/osmund-wm
+          python3 bench/panels_e2e.py build/osmund-wm
           python3 bench/input_e2e.py build/osmund-wm
       - uses: actions/upload-artifact@v4
         with:
