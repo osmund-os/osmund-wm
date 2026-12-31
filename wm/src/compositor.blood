@@ -215,6 +215,8 @@ pub struct Compositor {
     pub focused_layer: u32          // on-demand layer surface the user clicked (0 = none)
     wheel_steps: i32                // part of a wheel step, in 120ths
     pub drm_handle: i32
+    /// Scale of a screen without a `monitor` rule.
+    pub default_scale_120: u32
     pub direct_scanout_active: bool
     pub color_state: osmund_wm_core.dmabuf.OutputColorState
     pub xwayland: osmund_wm_core.xwayland.XWaylandManager
@@ -367,6 +369,7 @@ pub fn Compositor.new(
         focused_layer: 0u32
         wheel_steps: 0i32
         drm_handle: -1i32
+        default_scale_120: 120u32
         direct_scanout_active: false
         color_state: osmund_wm_core.dmabuf.OutputColorState.sdr_default()
         xwayland: osmund_wm_core.xwayland.XWaylandManager.new(xw_cfg)
@@ -484,6 +487,71 @@ priv fn Compositor.notify_user_activity(
         }
     }
     let _ = c.idle_mgr.notify_activity(now_ns)
+}
+
+/// Scale for the screen `name`: its own `monitor` rule, then the rule for any screen, then `fallback`.
+pub fn scale_for(rules: [osmund_wm_core.hypr_config.MonitorConfig], name: str, fallback: u32) -> u32 {
+    let any = fallback
+    for i in 0..rules.len() {
+        if rules[i].name == name { return rules[i].scale_120 }
+        if rules[i].name.is_empty() { any = rules[i].scale_120 }
+    }
+    any
+}
+
+/// The picture now goes to another screen, or the screen changed size: everything moves over and is laid out again.
+pub fn Compositor.set_screen(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+    mut ipc: osmund_wm.hypr_ipc.IpcServer,
+    name: str,
+    width: i32,
+    height: i32,
+    refresh_mhz: i32,
+) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    let old = c.monitors[0u64].name.clone()
+    let (lw, lh) = (c.logical_width(), c.logical_height())
+    let scale = scale_for(c.config.monitors, name, c.default_scale_120)
+    c.width = width
+    c.height = height
+    c.monitors[0u64].name = name.clone()
+    c.monitors[0u64].width = width
+    c.monitors[0u64].height = height
+    c.monitors[0u64].refresh_mhz = refresh_mhz
+    c.monitors[0u64].scale_120 = scale
+    srv.monitor_name = name.clone()
+    srv.set_output(width, height, scale)
+    let (nw, nh) = (c.logical_width(), c.logical_height())
+    // Floating windows keep their place relative to the screen, and stay reachable on a smaller one
+    for i in 0..c.windows.len() {
+        let r = c.windows[i].float_rect
+        if r.w <= 0i32 || r.h <= 0i32 { continue }
+        let w = std.num.min(r.w, nw)
+        let h = std.num.min(r.h, nh)
+        let x = moved_along(r.x, r.w, lw, w, nw)
+        let y = moved_along(r.y, r.h, lh, h, nh)
+        c.windows[i].float_rect = osmund_wm_core.layout.Rect { x: x, y: y, w: w, h: h }
+    }
+    c.input.cursor_x = std.num.clamp(c.input.cursor_x, 0i32, nw - 1i32)
+    c.input.cursor_y = std.num.clamp(c.input.cursor_y, 0i32, nh - 1i32)
+    c.recompute_layers()
+    c.ensure_fb()
+    c.apply_layout_to_clients(mut srv)
+    c.bg_dirty = true
+    c.damage_dirty = true
+    if old != name {
+        ipc.broadcast_event("monitorremoved>>$old")
+        ipc.broadcast_event("monitoradded>>$name")
+        ipc.broadcast_event("monitoraddedv2>>${c.monitors[0u64].id},$name,${c.monitors[0u64].desc}")
+        ipc.broadcast_event("focusedmon>>$name,${c.active_workspace}")
+    }
+}
+
+/// Where something at `pos`, `len` long, goes when its screen changes from `from` to `to` long and it to `new_len`.
+priv fn moved_along(pos: i32, len: i32, from: i32, new_len: i32, to: i32) -> i32 {
+    let spare = from - len
+    let at = if spare > 0i32 { (pos.to_i64() * (to - new_len).to_i64() / spare.to_i64()).to_i32() } else { 0i32 }
+    std.num.clamp(at, 0i32, std.num.max(to - new_len, 0i32))
 }
 
 /// Switches the screen on or off. The main loop then switches the hardware. Whatever was being touched or held is let go
@@ -6433,4 +6501,26 @@ test "a mapped layer surface follows later size changes, and exclusive or clicke
             srv.destroy()
         }
     }
+}
+
+priv fn test_rule(name: str, scale: u32) -> osmund_wm_core.hypr_config.MonitorConfig {
+    osmund_wm_core.hypr_config.MonitorConfig {
+        name: name.clone(), desc: "", width: 0i32, height: 0i32, refresh_mhz: 0i32, x: 0i32, y: 0i32, scale_120: scale, transform: 0i32, disabled: false
+    }
+}
+
+test "moving to another screen: its own scale rule, and floating windows keep their place and stay reachable" {
+    let rule = osmund_wm_core.dmabuf.parse_monitor_rule("eDP-1, preferred, auto, 1.25")
+    assert rule.name == "eDP-1"
+    let rules = [test_rule("eDP-1", 150u32), test_rule("", 180u32), test_rule("HDMI-A-1", 120u32)]
+    // The last rule used to win whatever the screen was called
+    assert scale_for(rules, "eDP-1", 120u32) == 150u32 && scale_for(rules, "HDMI-A-1", 240u32) == 120u32
+    assert scale_for(rules, "DP-3", 120u32) == 180u32 && scale_for(rules[0u64..1u64], "DP-3", 240u32) == 240u32
+
+    // Edges stay edges, the middle stays the middle, and what no longer fits starts at the corner
+    assert moved_along(0i32, 400i32, 1920i32, 400i32, 1280i32) == 0i32
+    assert moved_along(1520i32, 400i32, 1920i32, 400i32, 1280i32) == 880i32
+    assert moved_along(760i32, 400i32, 1920i32, 400i32, 1280i32) == 440i32
+    assert moved_along(100i32, 1500i32, 1920i32, 1280i32, 1280i32) == 0i32
+    assert moved_along(-50i32, 400i32, 1920i32, 400i32, 1280i32) == 0i32 && moved_along(3000i32, 400i32, 1920i32, 400i32, 1280i32) == 880i32
 }

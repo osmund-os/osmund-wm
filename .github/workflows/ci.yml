@@ -187,6 +187,9 @@ jobs:
           python3 bench/login_safety.py /tmp/vmlinuz build/osmund-wm login-screens
       - name: Plug in a touchpad, a mouse and a touchscreen while it runs
         run: python3 bench/input_devices_vm.py /tmp/vmlinuz build/osmund-wm
+      - name: Plug and unplug its screens
+        run: |
+          python3 bench/monitor_hotplug_vm.py /tmp/vmlinuz build/osmund-wm || { rc=$?; [ $rc -eq 77 ] && echo "::warning::monitor hotplug test SKIPPED: kernel $(uname -r) is too old for it"; [ $rc -eq 77 ]; }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
