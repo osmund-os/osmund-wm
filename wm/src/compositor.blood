@@ -6007,12 +6007,12 @@ test "a mapped layer surface follows later size changes, and exclusive or clicke
 
             // A panel opens 8px tall, then grows once its content has loaded
             comp.handle_wl_action(mut srv, mut ipc, .LayerSurfaceMap {
-                win_id: 9u32, pid: 2i32, layer: 3u32, ns: "obuntu-panel", w: 400u32, h: 8u32, anchor: 9u32, exclusive_zone: 0i32
+                win_id: 9u32, pid: 2i32, layer: 3u32, ns: "osmund-panel", w: 400u32, h: 8u32, anchor: 9u32, exclusive_zone: 0i32
                 m_top: 10i32, m_right: 10i32, m_bottom: 0i32, m_left: 0i32, kb_interactivity: 0u32
             })
             assert comp.layers.len() == 1u64 && comp.layers[0u64].rect.h == 8i32 && comp.keyboard_target() == 1u32
             comp.handle_wl_action(mut srv, mut ipc, .LayerSurfaceMap {
-                win_id: 9u32, pid: 2i32, layer: 3u32, ns: "obuntu-panel", w: 400u32, h: 600u32, anchor: 9u32, exclusive_zone: 0i32
+                win_id: 9u32, pid: 2i32, layer: 3u32, ns: "osmund-panel", w: 400u32, h: 600u32, anchor: 9u32, exclusive_zone: 0i32
                 m_top: 10i32, m_right: 10i32, m_bottom: 0i32, m_left: 0i32, kb_interactivity: 1u32
             })
             assert comp.layers.len() == 1u64
