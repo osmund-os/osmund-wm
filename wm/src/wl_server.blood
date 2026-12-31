@@ -589,6 +589,8 @@ pub struct WlClient {
     pub data_sources: Vec<DataSourceRecord>
     pub dmabuf_params: Vec<DmabufParamsPending>
     pub dmabuf_buffers: Vec<DmabufBufferRecord>
+    /// Buffers the client deleted while a surface still shows them: kept, number included, until that ends.
+    doomed_buffers: Vec<u32>
     pub sync_timelines: Vec<osmund_wm_core.dmabuf.SyncTimeline>
     pub sync_releases: Vec<osmund_wm_core.dmabuf.SyncPoint> // to signal and drop once this batch is applied
     pub sync_waiting: bool          // parsing is paused at a commit whose acquire point has not signalled
@@ -644,6 +646,7 @@ pub fn WlClient.new(id: u32, raw_fd: i32, pid: i32) -> WlClient {
         data_sources: Vec.new()
         dmabuf_params: Vec.new()
         dmabuf_buffers: Vec.new()
+        doomed_buffers: Vec.new()
         sync_timelines: Vec.new()
         sync_releases: Vec.new()
         sync_waiting: false
@@ -1212,6 +1215,30 @@ priv fn sync_commit_ready(mut c: WlClient, si: u64, efd: i32) -> bool needs { os
 priv fn send_buffer_release(mut c: WlClient, buf_id: u32) {
     let h = osmund_wm.wl_wire.begin_msg(mut c.out_buf, buf_id, 0u16)
     osmund_wm.wl_wire.finish_msg(mut c.out_buf, h, 0u16)
+}
+
+/// Deletes a buffer of any kind and tells the client its number is free. Returns what is left for the server to do.
+priv fn free_buffer(mut c: WlClient, id: u32) -> PoolOp needs { std.os.Libc } {
+    let op: PoolOp = if c.objects.lookup(id) is .Some(.Buffer { pool_id, .. }) { .BufferRemoved { pool_id: pool_id } } else { .None }
+    if find_dmabuf_buf_idx(c, id) is .Some(bi) {
+        if c.dmabuf_buffers[bi].plane0_fd >= 0i32 { osmund_wm.os_unix.close_raw_fd(c.dmabuf_buffers[bi].plane0_fd) }
+        for fi in 0..c.dmabuf_buffers[bi].extra_fds.len() { osmund_wm.os_unix.close_raw_fd(c.dmabuf_buffers[bi].extra_fds[fi]) }
+        let _ = try { let _ = c.dmabuf_buffers.remove(bi)?; true } catch { _ => false }
+    }
+    let _ = c.objects.remove(id)
+    send_delete_id(mut c, id)
+    op
+}
+
+priv fn is_buffer(c: WlClient, id: u32) -> bool {
+    c.objects.lookup(id) is .Some(.Buffer { .. }) || c.objects.lookup(id) is .Some(.DmabufBuffer) || c.objects.lookup(id) is .Some(.SinglePixelBuffer { .. })
+}
+
+priv fn buffer_in_use(c: WlClient, id: u32) -> bool {
+    for i in 0..c.surfaces.len() {
+        if c.surfaces[i].current_buf_id == id || c.surfaces[i].pending_buf_id == id || c.surfaces[i].cached_buf_id == id { return true }
+    }
+    false
 }
 
 @inline
@@ -3321,17 +3348,7 @@ priv fn dispatch_m13_to_m16(
         }
         .DmabufBuffer => {
             if opcode == 0u16 {
-                if find_dmabuf_buf_idx(c, obj_id) is .Some(bi) {
-                    if c.dmabuf_buffers[bi].plane0_fd >= 0i32 {
-                        osmund_wm.os_unix.close_raw_fd(c.dmabuf_buffers[bi].plane0_fd)
-                    }
-                    for fi in 0..c.dmabuf_buffers[bi].extra_fds.len() {
-                        osmund_wm.os_unix.close_raw_fd(c.dmabuf_buffers[bi].extra_fds[fi])
-                    }
-                    let _ = try { let _ = c.dmabuf_buffers.remove(bi)?; true } catch { _ => false }
-                }
-                let _ = c.objects.remove(obj_id)
-                send_delete_id(mut c, obj_id)
+                let _ = free_buffer(mut c, obj_id)
             }
             .None
         }
@@ -4428,12 +4445,8 @@ priv fn dispatch_one_on_client(
             }
             .None
         }
-        .Buffer { pool_id, .. } => {
-            if opcode == 0u16 {
-                let _ = c.objects.remove(obj_id)
-                send_delete_id(mut c, obj_id)
-                return .BufferRemoved { pool_id: pool_id }
-            }
+        .Buffer { .. } => {
+            if opcode == 0u16 { return free_buffer(mut c, obj_id) }
             .None
         }
         .Region => {
@@ -5188,6 +5201,13 @@ pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool nee
             small_buf[0u64..0u64]
         }
         s.clients[c_idx].in_pos = pos + mlen
+        if hdr.opcode == 0u16 && is_buffer(s.clients[c_idx], hdr.object_id) && buffer_in_use(s.clients[c_idx], hdr.object_id) {
+            // Deleting a buffer does not take its picture off the screen
+            let twice = false
+            for i in 0..s.clients[c_idx].doomed_buffers.len() { if s.clients[c_idx].doomed_buffers[i] == hdr.object_id { twice = true } }
+            if !twice { s.clients[c_idx].doomed_buffers.push(hdr.object_id) }
+            continue()
+        }
         let new_win: u32 = 0u32
         let was_surface = hdr.opcode == 0u16 && find_surface_idx(s.clients[c_idx], hdr.object_id) is .Some(_)
         let pool_op = dispatch_one_on_client(
@@ -5259,6 +5279,16 @@ pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool nee
                     s.actions.push(.CtmReset)
                 }
             }
+        }
+        let di = 0u64
+        while di < s.clients[c_idx].doomed_buffers.len() {
+            let id = s.clients[c_idx].doomed_buffers[di]
+            if buffer_in_use(s.clients[c_idx], id) {
+                di += 1u64
+                continue
+            }
+            let _ = try { let _ = s.clients[c_idx].doomed_buffers.remove(di)?; true } catch { _ => false }
+            if free_buffer(mut s.clients[c_idx], id) is .BufferRemoved { pool_id } { s.pool_dec_buffers(cid, pool_id) }
         }
         continue()
     }
