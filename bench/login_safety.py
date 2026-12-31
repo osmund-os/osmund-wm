@@ -111,8 +111,16 @@ def sleeps_and_wakes() -> None:
             return after.read_bytes() == before.read_bytes()
 
         check("after waking, the picture is back", eventually(same, 15))
-        vm.type("awake\n")
-        check("and typing works", eventually(lambda: typed().endswith("awake")), repr(typed()))
+
+        # The kernel reconnects the keyboard in the background after waking and drops what is typed before that, so type
+        # again, as a person would
+        def arrives() -> bool:
+            vm.type("awake\n")
+            time.sleep(0.3)
+            return typed().endswith("awake")
+
+        ok = eventually(arrives, 20)
+        check("and typing works", ok, "" if ok else [typed(), vm.serial("/run/busybox dmesg | /run/busybox tail -15; /run/busybox ps | /run/busybox grep osmund; cat /proc/bus/input/devices | /run/busybox grep -A5 -i keyboard")])
         check("and shows", eventually(lambda: not same()))
         shot(vm, "5-awake")
     except (TimeoutError, OSError) as e:
