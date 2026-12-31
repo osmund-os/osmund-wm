@@ -70,6 +70,15 @@ def client(vm: VM, name: str) -> None:
     eventually(answers, 60)
 
 
+def hyprctl(vm: VM, command: str) -> str:
+    code = (
+        "import re,socket;s=socket.socket(socket.AF_UNIX);s.settimeout(5);"
+        "s.connect(re.search(r'ipc=(\\S*)',open('/share/wm.log').read())[1]);"
+        f"s.sendall({command!r}.encode());print(s.recv(65536).decode())"
+    )
+    return vm.run(f'python3 -c "{code}"')
+
+
 def without_screen() -> None:
     vm = VM(KERNEL, SESSION, {"osmund-wm": WM}, [])
     (vm.share / "hypr.conf").write_text(CONF)
@@ -181,6 +190,25 @@ def main() -> int:
         check("typing works again", eventually(lambda: read("typed").lstrip() == "secret one\nagain\n"), repr(read("typed")))
         check("with the console keyboard off", vm.run(KBMODE % 1) == K_OFF)
         shot(vm, "3-back")
+
+        # The kernel's own view of the screen, not what osmund-wm says about it
+        lit = lambda: vm.run("grep -h . /sys/class/drm/card*-*/enabled")  # noqa: E731
+        check("dpms off is accepted", hyprctl(vm, "dispatch dpms off") == "ok")
+        check("and the screen really goes off", eventually(lambda: lit() == "disabled"), lit())
+        shot(vm, "4-screen-off")
+        a = cpu()
+        vm.type("dark\n")
+        time.sleep(1)
+        check("it stays off while typing, without drawing", lit() == "disabled" and cpu() - a <= 4, (lit(), cpu() - a))
+        vm.keys("ctrl", "alt", "f2")
+        eventually(lambda: active() == "tty2")
+        vm.keys("ctrl", "alt", "f1")
+        eventually(lambda: active() == "tty1")
+        time.sleep(1)
+        check("and stays off when coming back from another console", lit() == "disabled", lit())
+        hyprctl(vm, "dispatch dpms on")
+        check("dpms on lights it again", eventually(lambda: lit() == "enabled"), lit())
+        shot(vm, "4-screen-on")
 
         vm.run("kill -9 $(pidof osmund-wm)")
         check("kill -9: the login falls back", eventually(lambda: read("wm.rc").strip() == "137"), read("wm.rc"))

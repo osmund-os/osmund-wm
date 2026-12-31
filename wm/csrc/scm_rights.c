@@ -660,6 +660,16 @@ uint32_t osw_sys_drm_restore(int32_t handle) {
     return ioctl(o->fd, DRM_IOCTL_MODE_SETCRTC, &set) == 0 ? 1u : 0u;
 }
 
+/* Switches the screen off: nothing drives it any more, so the panel and its backlight go off. osw_sys_drm_restore
+ * switches it back on with the frame it last showed. */
+uint32_t osw_sys_drm_off(int32_t handle) {
+    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use) return 0u;
+    struct drm_mode_crtc set;
+    memset(&set, 0, sizeof(set));
+    set.crtc_id = g_drm[handle].crtc_id;
+    return ioctl(g_drm[handle].fd, DRM_IOCTL_MODE_SETCRTC, &set) == 0 ? 1u : 0u;
+}
+
 uint32_t osw_sys_drm_present(int32_t handle, const uint32_t *pixels, size_t pixels_len,
                              uint32_t w, uint32_t h) {
     if (handle < 0 || handle >= 4 || !g_drm[handle].in_use || !pixels) return 0u;

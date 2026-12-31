@@ -205,6 +205,7 @@ pub enum WlAction {
     VirtualKey { keycode: u32, pressed: bool, keymap: u64, standard: bool }
     VirtualModifiers { depressed: u32, latched: u32, locked: u32, keymap: u64 }
     VirtualPointerMotion { dx: i32, dy: i32, abs: bool, x: i32, y: i32 }
+    SetOutputPower { on: bool }
     VirtualPointerButton { button: u32, pressed: bool }
     VirtualPointerScroll { axis: u32, value_q8: i32, v120: i32, source: u32, stop: bool }
     ActivateWindow { win_id: u32 }
@@ -290,6 +291,7 @@ priv enum ObjKind {
     IdleInhibitMgr
     WlrOutputMgr
     WlrOutputPowerMgr
+    WlrOutputPower
     ForeignToplevelMgr
     ExtWorkspaceMgr
     VirtualPointerMgr
@@ -549,6 +551,7 @@ pub struct WlClient {
     pub pointers: Vec<u32>
     pub touches: Vec<u32>
     pub seats: Vec<u32>
+    pub output_powers: Vec<u32>
     pub seat_ver: u32               // decides which wl_pointer events it understands
     pub data_devices: Vec<u32>
     pub ctrl_devices: Vec<u32>
@@ -601,6 +604,7 @@ pub fn WlClient.new(id: u32, raw_fd: i32, pid: i32) -> WlClient {
         pointers: Vec.new()
         touches: Vec.new()
         seats: Vec.new()
+        output_powers: Vec.new()
         seat_ver: 9u32
         data_devices: Vec.new()
         ctrl_devices: Vec.new()
@@ -702,6 +706,7 @@ priv struct ServerCounters {
     advertise_dmabuf: bool
     advertise_syncobj: bool
     has_touch: bool
+    screen_on: bool
 }
 
 priv fn ServerCounters.bump_serial(mut sc: ServerCounters) -> u32 {
@@ -781,6 +786,7 @@ pub struct WlServer {
     pub focused_win: u32
     pub focused_client_id: u32
     pub has_touch: bool
+    pub screen_on: bool
     pub kbd_depressed: u32          // current modifiers, sent to whichever client gains focus
     pub kbd_locked: u32
     pub keymap: u64                 // keymap of the keys being sent (0 = the hardware keyboard's)
@@ -879,6 +885,7 @@ pub fn WlServer.create(
         focused_client_id: 0u32
         keymap: 0u64
         has_touch: false
+        screen_on: true
         kbd_depressed: 0u32
         kbd_locked: 0u32
         focused_surface_id: 0u32
@@ -927,6 +934,7 @@ pub fn WlServer.dummy_for_test(width: i32, height: i32) -> WlServer {
         focused_client_id: 0u32
         keymap: 0u64
         has_touch: false
+        screen_on: true
         kbd_depressed: 0u32
         kbd_locked: 0u32
         focused_surface_id: 0u32
@@ -1044,6 +1052,7 @@ priv fn send_delete_id(mut c: WlClient, obj_id: u32) {
     drop_id(mut c.keyboards, obj_id)
     drop_id(mut c.touches, obj_id)
     drop_id(mut c.seats, obj_id)
+    drop_id(mut c.output_powers, obj_id)
     drop_id(mut c.outputs, obj_id)
     for i in 0..c.xdg_outputs.len() {
         let (id, _) = c.xdg_outputs[i]
@@ -2835,7 +2844,30 @@ priv fn dispatch_xdg_and_ext(
                 c.objects.insert(bid, .SinglePixelBuffer { argb: argb })
             }
         }
-        .AlphaModMgr | .CursorShapeMgr | .WlrOutputPowerMgr => {
+        .WlrOutputPowerMgr => {
+            if opcode == 0u16 {
+                // get_output_power(new_id, output): the current mode follows at once
+                let .Some(nid) = r.u32(payload) else { return }
+                c.objects.insert(nid, .WlrOutputPower)
+                c.output_powers.push(nid)
+                let h = osmund_wm.wl_wire.begin_msg(mut c.out_buf, nid, 0u16)
+                c.out_buf.push_u32_le(if sc.screen_on { 1u32 } else { 0u32 })
+                osmund_wm.wl_wire.finish_msg(mut c.out_buf, h, 0u16)
+            } else if opcode == 1u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+        }
+        .WlrOutputPower => {
+            if opcode == 0u16 {
+                let mode = r.u32(payload) ?? 2u32
+                if mode < 2u32 { actions.push(.SetOutputPower { on: mode == 1u32 }) }
+            } else if opcode == 1u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+        }
+        .AlphaModMgr | .CursorShapeMgr => {
             if opcode == 0u16 {
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
@@ -4904,6 +4936,7 @@ priv fn WlServer.counters(s: WlServer) -> ServerCounters {
         advertise_dmabuf: s.experimental_dmabuf
         advertise_syncobj: s.experimental_dmabuf && s.explicit_sync
         has_touch: s.has_touch
+        screen_on: s.screen_on
     }
 }
 
@@ -5702,6 +5735,18 @@ pub fn WlServer.send_scroll(mut s: WlServer, time_ms: u32, axis: u32, value_q8: 
     flush_client_out(mut s.clients[ci])
 }
 
+/// Tells `zwlr_output_power_v1` clients that the screen went on or off.
+pub fn WlServer.send_output_power(mut s: WlServer, on: bool) {
+    s.screen_on = on
+    for ci in 0..s.clients.len() {
+        for i in 0..s.clients[ci].output_powers.len() {
+            let h = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, s.clients[ci].output_powers[i], 0u16)
+            s.clients[ci].out_buf.push_u32_le(if on { 1u32 } else { 0u32 })
+            osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h, 0u16)
+        }
+    }
+}
+
 /// Announces whether there is a touchscreen, to clients that are already running too.
 pub fn WlServer.set_touch_capability(mut s: WlServer, on: bool) {
     if s.has_touch == on { return }
@@ -6088,7 +6133,7 @@ test "wl_subsurface synced vs desynced commit semantics, place_above/below, and 
     let sc = ServerCounters {
         next_win_id: 1u32, next_serial: 1u32, width: 1920i32, height: 1080i32
         scale_120: 180u32, repeat_rate: 25i32, repeat_delay: 600i32
-        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: false, advertise_syncobj: false, has_touch: false
+        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: false, advertise_syncobj: false, has_touch: false, screen_on: true
     }
     let actions: Vec<WlAction> = Vec.new()
     let empty_mimes: [str; 0] = []
@@ -6192,7 +6237,7 @@ test "xdg_positioner, xdg_popup, and wl_data_device start_drag wire protocol sta
     let sc = ServerCounters {
         next_win_id: 1u32, next_serial: 10u32, width: 1920i32, height: 1080i32
         scale_120: 120u32, repeat_rate: 25i32, repeat_delay: 600i32
-        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: false, advertise_syncobj: false, has_touch: false
+        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: false, advertise_syncobj: false, has_touch: false, screen_on: true
     }
     let actions: Vec<WlAction> = Vec.new()
     let empty_mimes: [str; 0] = []
@@ -6286,7 +6331,7 @@ test "Milestones 13-20 protocols: 64 globals, zwp_linux_dmabuf_v1, syncobj, tear
     let sc = ServerCounters {
         next_win_id: 1u32, next_serial: 1u32, width: 1920i32, height: 1080i32
         scale_120: 120u32, repeat_rate: 40i32, repeat_delay: 250i32
-        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: true, advertise_syncobj: false, has_touch: false
+        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: true, advertise_syncobj: false, has_touch: false, screen_on: true
     }
     let actions: Vec<WlAction> = Vec.new()
     let empty_mimes: [str; 0] = []
@@ -6402,7 +6447,7 @@ test "Milestone 20: all 12 new Wayland protocols & 4 bumped versions (64 globals
     let sc = ServerCounters {
         next_win_id: 1u32, next_serial: 1u32, width: 1920i32, height: 1080i32
         scale_120: 120u32, repeat_rate: 40i32, repeat_delay: 250i32
-        session_locked: true, ctm_owner_cid: 0u32, advertise_dmabuf: true, advertise_syncobj: false, has_touch: false
+        session_locked: true, ctm_owner_cid: 0u32, advertise_dmabuf: true, advertise_syncobj: false, has_touch: false, screen_on: true
     }
     let actions: Vec<WlAction> = Vec.new()
     let empty_mimes: [str; 0] = []
@@ -6615,7 +6660,7 @@ test "a released keyboard or pointer id is forgotten, and a destroyed surface le
     let empty: [u8; 0] = []
     let sc = ServerCounters {
         next_win_id: 1u32, next_serial: 1u32, width: 100i32, height: 100i32, scale_120: 120u32, repeat_rate: 25i32, repeat_delay: 600i32
-        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: false, advertise_syncobj: false, has_touch: false
+        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: false, advertise_syncobj: false, has_touch: false, screen_on: true
     }
     let actions: Vec<WlAction> = Vec.new()
     dispatch_compositor(mut c, 0u16, id)

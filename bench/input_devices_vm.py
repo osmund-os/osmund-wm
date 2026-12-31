@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from login_safety import CONF, SESSION, check, eventually, failures  # noqa: E402
+from login_safety import CONF, SESSION, check, eventually, failures, hyprctl  # noqa: E402
 from vm import UID, VM  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -188,6 +188,26 @@ def main() -> int:
         check("movement and frames follow", [e[2] for e in got if e[0] == "touch_motion"] == [0] and len([e for e in got if e[0] == "touch_frame"]) == 3, got)
         got = during("screen", lift(2))
         check("and both fingers lift", sorted(e[3] for e in got if e[0] == "up") == [0, 1], got)
+
+        do("screen", finger(0, 500, 1000, 7) + SYN)
+        settle()
+        a = len(events())
+        hyprctl(vm, "dispatch dpms off")
+        settle()
+        check("switching the screen off cancels a touch", [e[0] for e in events()[a:]] == ["cancel"], events()[a:])
+        got = during("screen", finger(0, 600, 1000) + SYN + lift(1) + finger(0, 500, 900, 8) + SYN + [20] + finger(0, 550, 900) + SYN + lift(1))
+        got += during("pad", slide([(300, 300)], 100, 0) + lift(1) + [250] + slide([(300, 300)], 0, 0, 2) + lift(1))
+        got += during("mouse", [[2, 8, -1], *SYN, [1, 272, 1], *SYN, [1, 272, 0], *SYN])
+        check("with the screen off, nothing touched reaches an app", not [e for e in got if e[0] not in ("frame", "touch_frame")] and not [e for e in got if e[0] == "button"], got)
+        hyprctl(vm, "dispatch dpms on")
+        got = during("screen", finger(0, 500, 1000, 9) + SYN + [20] + lift(1))
+        a = len(events())
+        do("mouse", [[1, 273, 1], *SYN])
+        hyprctl(vm, "dispatch dpms off")
+        got2 = during("mouse", [[1, 273, 0], *SYN])
+        hyprctl(vm, "dispatch dpms on")
+        check("a button held when it goes off is let go, once", [e[3:] for e in events()[a:] if e[0] == "button"] == [[273, 1], [273, 0]] and not got2, events()[a:])
+        check("and touch works once it is on", [e[0] for e in got] == ["down", "touch_frame", "up", "touch_frame"], got)
 
         start("mouse-only", "log2")
         got = during("screen", finger(0, 750, 1000, 5) + SYN + [30] + lift(1), "log2")

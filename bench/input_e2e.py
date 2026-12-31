@@ -255,6 +255,18 @@ def main() -> int:
             check("and `done` last", order[-1:] == [(out, 2)], order)
             check("an idle bar gets its new width", [c[1:] for c in word(ls, 0)] == [(W // 2, 24)], word(ls, 0))
             check("and its new scale", word(fs, 0) == [(240,)], word(fs, 0))
+            # Screen power, by protocol and by hyprctl: both say the same
+            pm, power = bar.bind("zwlr_output_power_manager_v1", 1), bar.new()
+            bar.req(pm, 0, struct.pack("<II", power, out))
+            check("the output power starts as on", word(power, 0) == [(1,)], word(power, 0))
+            bar.clear()
+            bar.req(power, 0, struct.pack("<I", 0))
+            check("a client can switch the screen off, and is told", word(power, 0) == [(0,)] and json.loads(ipc("j/monitors"))[0]["dpmsStatus"] is False, word(power, 0))
+            bar.clear()
+            ipc("dispatch dpms on")
+            check("and hears when something else switches it on", word(power, 0) == [(1,)] and json.loads(ipc("j/monitors"))[0]["dpmsStatus"] is True, word(power, 0))
+            check("an unknown monitor is an error", ipc("dispatch dpms off NOPE-1") != "ok" and json.loads(ipc("j/monitors"))[0]["dpmsStatus"] is True)
+
             # Scrolling through an osmund-wm running in a window of this one
             os.mkdir(f"{rt}/in", 0o700)
             nest = subprocess.Popen([WM, "--backend", "wayland"], env={**env, "XDG_RUNTIME_DIR": f"{rt}/in", "WAYLAND_DISPLAY": path}, stdout=subprocess.PIPE, text=True)
