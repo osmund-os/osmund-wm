@@ -54,7 +54,7 @@ priv fn default_cli() -> CliConfig {
         bench_mcp_iters: 0u64
         virtual_outputs: 1u32
         enable_mcp: false
-        experimental_dmabuf: false
+        experimental_dmabuf: true
         render_fb: true
         enable_ipc: true
         run_exec_once: false
@@ -114,6 +114,8 @@ priv fn parse_args(args: [str]) -> CliConfig {
             cfg.enable_mcp = true
         } else if a == "--experimental-dmabuf" {
             cfg.experimental_dmabuf = true
+        } else if a == "--no-dmabuf" {
+            cfg.experimental_dmabuf = false
         } else if a == "--no-fb" {
             cfg.render_fb = false
         } else if a == "--no-ipc" {
@@ -340,6 +342,17 @@ priv fn open_selected_backend(cli: CliConfig, runtime_dir: str) -> osmund_wm.bac
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll } {
     let start_ns = std.perf.now_ns()
     let args = std.os.args()
+    // Answer before any socket or DRM setup, so asking for the version never starts a compositor
+    for i in 0..args.len() {
+        if args[i] == "--version" || args[i] == "-V" {
+            let _ = try { std.sys.Stdio.write_out("osmund-wm 2.0.0\n")?; true } catch { _ => false }
+            return 0u8
+        }
+        if args[i] == "--help" || args[i] == "-h" {
+            let _ = try { std.sys.Stdio.write_out("usage: osmund-wm [--backend auto|drm|wayland|headless] [--config auto|PATH] [--width N] [--height N] [--scale F] [--no-dmabuf] [--no-ipc] [--run-exec-once] [--version]\n")?; true } catch { _ => false }
+            return 0u8
+        }
+    }
     if args.len() >= 1u64 && (args[0u64] == "mcp" || args[0u64] == "--mcp") {
         let rc: i32 = 0i32
         provide { osmund_wm.os_unix.PosixScm } {
@@ -424,6 +437,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
             srv.experimental_dmabuf = cli.experimental_dmabuf
 
             let sig = "osmund_wm_${start_ns & 0xFFFF_FFFFu64}"
+            let sig_b: [u8] = sig
+            osmund_wm.os_unix.PosixScm.publish_session_identity(sig_b)
             let ipc = if cli.enable_ipc {
                 osmund_wm.hypr_ipc.IpcServer.create(runtime_dir, sig) ?? osmund_wm.hypr_ipc.IpcServer.disabled()
             } else {

@@ -12,7 +12,7 @@ Measured on **Ubuntu 26.04 LTS (`x86_64` AVX2)** against live system **Hyprland 
 | **Binary size** | **9.97 MiB** | **1.10 MiB (`1.15 MB`, `--opt z`)** / **1.69 MiB (`1.77 MB`, `--opt 3`)** | **5.9× – 9.1× smaller** |
 | **MCP server binary** | N/A | **790.4 KB (`0.77 MiB`)** (`osmund-wm-mcp`, 37 tools / 11 resources) | Opt-in default OFF (`osmund-wm mcp` exec handoff) |
 | **Shared libraries (`ldd`)** | **135** libs | **2** (`libc.so.6` + `ld-linux-x86-64.so.2`) | **67× fewer deps** |
-| **Wayland globals** | **63** | **63 default (`wl_shm`)** / **65 (`--experimental-dmabuf`)** | `0` missing / `0` older versions vs Hyprland 0.53.3 |
+| **Wayland globals** | **63** | **64 default (linear dmabuf + `wl_shm`)** / **62 (`--no-dmabuf`)** | `1` missing (`wp_linux_drm_syncobj_manager_v1`, explicit sync) / `0` older versions vs Hyprland 0.53.3 |
 | **`hyprctl` IPC parity & median speedup** | 17/18 (`j/instances` CLI-side) | **18/18** (`11/11` schema checks PASS, **~1.10×–1.65×** comparable-payload median) | Same `--config auto` (12 files, 224 binds) |
 | **Cold startup (1080p lazy-FB, 10 runs)** | ~400–1,200+ ms | **3.11 ms wall median** / **813 µs internal** | Sub-millisecond internal boot |
 | **Idle CPU / Active CPU (5-client burst)** | — | **0.00% idle** (1s VFR sleep) / **~10–16% active** | True zero-wakeup idle |
@@ -32,7 +32,7 @@ Every test executed live against `build/osmund-wm` in an isolated `XDG_RUNTIME_D
 
 | Real Application / Subsystem | Protocol / Interface Exercised | Result |
 | --- | --- | --- |
-| **`/usr/bin/hyprctl`** | `.socket.sock` (`18/18` JSON queries, `11/11` schema parity checks vs live Hyprland 0.53.3, real `getpid()` in `j/instances`, honest `j/devices`, `[[BATCH]]`) | **PASS** (`version: 2.0.0`, `63` default / `65` opt-in globals) |
+| **`/usr/bin/hyprctl`** | `.socket.sock` (`18/18` JSON queries, `11/11` schema parity checks vs live Hyprland 0.53.3, real `getpid()` in `j/instances`, honest `j/devices`, `[[BATCH]]`) | **PASS** (`version: 2.0.0`, `64` default / `62` with `--no-dmabuf` globals) |
 | **`/usr/bin/grim`** | `zwlr_screencopy_manager_v1` + `zxdg_output_manager_v1` + ref-counted `ShmPool` | **PASS** (valid 1920×1080 PNG) |
 | **`/usr/bin/wl-copy` + `/usr/bin/wl-paste`** | `zwlr_data_control_manager_v1` + zero-copy `SCM_RIGHTS` kernel pipe transfer | **PASS** |
 | **`/usr/bin/fuzzel --dmenu`** | `zwlr_layer_shell_v1` v5 overlay (`j/layers` per-monitor levels dict) | **PASS** |
@@ -72,7 +72,7 @@ Measured natively on **Windows 11 (`10.0.26300`, AMD64, `DESKTOP-C3CGFUR`)** usi
 make check lint test build build-optz build-mcp
 python3 bench/run_benchmark.py
 python3 bench/compare_hyprland.py
-python3 bench/compare_hyprland.py --experimental-dmabuf
+python3 bench/compare_hyprland.py --no-dmabuf
 python3 bench/soak_1000.py
 
 # Windows (PowerShell)

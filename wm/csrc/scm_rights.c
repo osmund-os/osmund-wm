@@ -4,7 +4,7 @@
  *   - recvmsg / sendmsg with SCM_RIGHTS fd passing + SO_PEERCRED client PID
  *   - memfd_create + SHM pool pixel copy (for zwlr_screencopy & nested Wayland client)
  *   - AF_UNIX client connect (for nested Wayland backend)
- *   - Detached /bin/sh process spawn with Wayland/Hyprland env (for exec / exec-once)
+ *   - Detached /bin/sh process spawn with OSmund Wayland env (for exec / exec-once)
  *   - Direct Linux DRM/KMS dumb-buffer double-buffered scanout (zero libdrm!)
  *   - Direct Linux evdev /dev/input/event* reader (zero libinput!)
  *   - SIGINT / SIGTERM / SIGCHLD / SIGPIPE handling
@@ -49,6 +49,22 @@ static void on_sigchld(int sig) {
     int saved = errno;
     while (waitpid(-1, NULL, WNOHANG) > 0) {}
     errno = saved;
+}
+
+/* Publish OSmund session identity. HYPRLAND_INSTANCE_SIGNATURE stays as the
+ * IPC socket key that hyprctl and Quickshell already use. */
+void osw_sys_publish_session_identity(const uint8_t *sig, size_t sig_len) {
+    setenv("XDG_CURRENT_DESKTOP", "OSmund", 1);
+    setenv("XDG_SESSION_DESKTOP", "OSmund", 1);
+    setenv("XDG_SESSION_TYPE", "wayland", 1);
+    if (sig && sig_len > 0) {
+        char sig_buf[256];
+        size_t n = sig_len < 255 ? sig_len : 255;
+        memcpy(sig_buf, sig, n);
+        sig_buf[n] = '\0';
+        setenv("OSMUND_WM_INSTANCE_SIGNATURE", sig_buf, 1);
+        setenv("HYPRLAND_INSTANCE_SIGNATURE", sig_buf, 1);
+    }
 }
 
 void osw_sys_install_signals(void) {
@@ -248,7 +264,7 @@ int32_t osw_sys_connect_unix(const uint8_t *path, size_t len) {
     return fd;
 }
 
-/* Spawns `/bin/sh -c <cmd>` detached with Wayland/Hyprland environment variables. */
+/* Spawns `/bin/sh -c <cmd>` detached with OSmund Wayland session environment. */
 int32_t osw_sys_spawn_sh(const uint8_t *cmd, size_t cmd_len,
                          const uint8_t *wl_disp, size_t wl_len,
                          const uint8_t *hypr_sig, size_t sig_len,
@@ -276,9 +292,7 @@ int32_t osw_sys_spawn_sh(const uint8_t *cmd, size_t cmd_len,
         signal(SIGINT, SIG_DFL);
         signal(SIGTERM, SIG_DFL);
         if (wcl > 0) setenv("WAYLAND_DISPLAY", wl_buf, 1);
-        if (scl > 0) setenv("HYPRLAND_INSTANCE_SIGNATURE", sig_buf, 1);
-        setenv("XDG_CURRENT_DESKTOP", "Hyprland", 1);
-        setenv("XDG_SESSION_TYPE", "wayland", 1);
+        osw_sys_publish_session_identity((const uint8_t *)sig_buf, scl);
         if (env_lines && env_len > 0) {
             size_t pos = 0;
             while (pos < env_len) {
@@ -394,6 +408,36 @@ static int drm_create_dumb_fb(int fd, uint32_t w, uint32_t h,
     *size_out = creq.size;
     *fb_out = fb.fb_id;
     *map_out = (uint8_t *)m;
+    return 0;
+}
+
+uint64_t osw_sys_drm_render_rdev(void) {
+    /* Prefer a render node on a KMS card that actually has connectors. */
+    for (int card = 0; card < 8; card++) {
+        char card_path[32];
+        snprintf(card_path, sizeof(card_path), "/dev/dri/card%d", card);
+        int fd = open(card_path, O_RDWR | O_CLOEXEC);
+        if (fd < 0) continue;
+        struct drm_mode_card_res res;
+        memset(&res, 0, sizeof(res));
+        int ok = ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) == 0 && res.count_connectors > 0;
+        close(fd);
+        if (!ok) continue;
+        for (int n = 128; n < 144; n++) {
+            char render_path[32];
+            snprintf(render_path, sizeof(render_path), "/dev/dri/renderD%d", n);
+            struct stat st;
+            if (stat(render_path, &st) == 0) return (uint64_t)st.st_rdev;
+        }
+        struct stat cst;
+        if (stat(card_path, &cst) == 0) return (uint64_t)cst.st_rdev;
+    }
+    for (int n = 128; n < 144; n++) {
+        char render_path[32];
+        snprintf(render_path, sizeof(render_path), "/dev/dri/renderD%d", n);
+        struct stat st;
+        if (stat(render_path, &st) == 0) return (uint64_t)st.st_rdev;
+    }
     return 0;
 }
 
@@ -768,51 +812,67 @@ uint32_t osw_sys_blit_linear_dmabuf(int32_t dmabuf_fd,
     struct dma_buf_sync sync_start = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
     (void)ioctl(dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_start);
 
-    int32_t eff_w = (dst_w > 0 && (uint32_t)dst_w < src_w) ? dst_w : (int32_t)src_w;
-    int32_t eff_h = (dst_h > 0 && (uint32_t)dst_h < src_h) ? dst_h : (int32_t)src_h;
+    int32_t out_w = dst_w > 0 ? dst_w : (int32_t)src_w;
+    int32_t out_h = dst_h > 0 ? dst_h : (int32_t)src_h;
     int32_t x0 = dst_x < 0 ? 0 : dst_x;
     int32_t y0 = dst_y < 0 ? 0 : dst_y;
-    int32_t x1 = dst_x + eff_w;
-    int32_t y1 = dst_y + eff_h;
+    int32_t x1 = dst_x + out_w;
+    int32_t y1 = dst_y + out_h;
     if (x1 > fb_w) x1 = fb_w;
     if (y1 > fb_h) y1 = fb_h;
 
+    /* Pixel-centre bilinear when scaling, exact texel copy at 1:1. Wayland
+     * buffers are premultiplied, so blend as src + dst * (1 - alpha). */
     const uint8_t *src_base = (const uint8_t *)ptr + src_off;
+    const int scaled = out_w != (int32_t)src_w || out_h != (int32_t)src_h;
+    const int64_t step_x = ((int64_t)src_w << 16) / out_w;
+    const int64_t step_y = ((int64_t)src_h << 16) / out_h;
+    const int64_t max_u = ((int64_t)src_w - 1) << 16;
+    const int64_t max_v = ((int64_t)src_h - 1) << 16;
     for (int32_t dy = y0; dy < y1; dy++) {
-        int32_t sy = dy - dst_y;
-        const uint8_t *srow = src_base + (size_t)sy * (size_t)src_stride;
+        int64_t v = (int64_t)(dy - dst_y) * step_y + (scaled ? step_y / 2 - 32768 : 0);
+        v = v < 0 ? 0 : (v > max_v ? max_v : v);
+        uint32_t sy = (uint32_t)(v >> 16);
+        uint32_t fy = (uint32_t)(v >> 8) & 0xFFu;
+        const uint8_t *row0 = src_base + (size_t)sy * src_stride;
+        const uint8_t *row1 = sy + 1u < src_h ? row0 + src_stride : row0;
         uint32_t *drow = dst_fb + (size_t)dy * (size_t)fb_w;
         for (int32_t dx = x0; dx < x1; dx++) {
-            int32_t sx = dx - dst_x;
+            int64_t u = (int64_t)(dx - dst_x) * step_x + (scaled ? step_x / 2 - 32768 : 0);
+            u = u < 0 ? 0 : (u > max_u ? max_u : u);
+            uint32_t sx = (uint32_t)(u >> 16);
+            uint32_t fx = (uint32_t)(u >> 8) & 0xFFu;
             uint32_t px;
-            memcpy(&px, srow + (size_t)sx * 4u, 4u);
+            memcpy(&px, row0 + (size_t)sx * 4u, 4u);
+            if (fx | fy) {
+                uint32_t sx1 = sx + 1u < src_w ? sx + 1u : sx;
+                uint32_t p10, p01, p11, mixed = 0u;
+                memcpy(&p10, row0 + (size_t)sx1 * 4u, 4u);
+                memcpy(&p01, row1 + (size_t)sx * 4u, 4u);
+                memcpy(&p11, row1 + (size_t)sx1 * 4u, 4u);
+                for (uint32_t sh = 0u; sh < 32u; sh += 8u) {
+                    uint32_t top = ((px >> sh) & 0xFFu) * (256u - fx) + ((p10 >> sh) & 0xFFu) * fx;
+                    uint32_t bot = ((p01 >> sh) & 0xFFu) * (256u - fx) + ((p11 >> sh) & 0xFFu) * fx;
+                    mixed |= ((top * (256u - fy) + bot * fy + 32768u) >> 16) << sh;
+                }
+                px = mixed;
+            }
             if (swap_rb) {
-                uint32_t r = px & 0xFFu;
-                uint32_t g = (px >> 8u) & 0xFFu;
-                uint32_t b = (px >> 16u) & 0xFFu;
-                uint32_t a = (px >> 24u) & 0xFFu;
-                px = (a << 24u) | (r << 16u) | (g << 8u) | b;
+                px = (px & 0xFF00FF00u) | ((px & 0xFFu) << 16u) | ((px >> 16u) & 0xFFu);
             }
-            uint32_t sa = has_alpha ? ((px >> 24u) & 0xFFu) : 255u;
-            if (opa < 255u) {
-                sa = (sa * (uint32_t)opa) / 255u;
+            if (!has_alpha) px |= 0xFF000000u;
+            if (opa == 255u && (px >> 24u) == 255u) {
+                drow[dx] = px;
+                continue;
             }
-            if (sa >= 255u) {
-                drow[dx] = 0xFF000000u | (px & 0x00FFFFFFu);
-            } else if (sa > 0u) {
-                uint32_t bg = drow[dx];
-                uint32_t inv = 255u - sa;
-                uint32_t sr = (px >> 16u) & 0xFFu;
-                uint32_t sg = (px >> 8u) & 0xFFu;
-                uint32_t sb = px & 0xFFu;
-                uint32_t br = (bg >> 16u) & 0xFFu;
-                uint32_t bg_g = (bg >> 8u) & 0xFFu;
-                uint32_t bb = bg & 0xFFu;
-                uint32_t nr = (sr * sa + br * inv) / 255u;
-                uint32_t ng = (sg * sa + bg_g * inv) / 255u;
-                uint32_t nb = (sb * sa + bb * inv) / 255u;
-                drow[dx] = 0xFF000000u | (nr << 16u) | (ng << 8u) | nb;
+            uint32_t inv = 255u - ((px >> 24u) * opa + 127u) / 255u;
+            uint32_t bg = drow[dx];
+            uint32_t out = 0xFF000000u;
+            for (uint32_t sh = 0u; sh < 24u; sh += 8u) {
+                uint32_t ch = (((px >> sh) & 0xFFu) * opa + ((bg >> sh) & 0xFFu) * inv + 127u) / 255u;
+                out |= (ch > 255u ? 255u : ch) << sh;
             }
+            drow[dx] = out;
         }
     }
 

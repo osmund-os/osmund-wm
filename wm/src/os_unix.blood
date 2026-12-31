@@ -7,6 +7,7 @@ namespace osmund_wm.os_unix
 
 pub extern service PosixScm {
     fn install_signals() = "osw_sys_install_signals"
+    fn publish_session_identity(sig: [u8]) = "osw_sys_publish_session_identity"
     fn quit_requested() -> u32 = "osw_sys_quit_requested"
     fn getpid() -> i32 = "osw_sys_getpid"
     fn recv_with_fds(
@@ -42,6 +43,7 @@ pub extern service PosixScm {
         hypr_sig: [u8],
         env_lines: [u8],
     ) -> i32 = "osw_sys_spawn_sh"
+    fn drm_render_rdev() -> u64 = "osw_sys_drm_render_rdev"
     fn drm_open(
         mut out_w: i32,
         mut out_h: i32,

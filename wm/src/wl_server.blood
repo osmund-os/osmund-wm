@@ -256,8 +256,8 @@ priv enum ObjKind {
     Seat
     Keyboard
     Pointer
-    Output
-    XdgOutputMgr
+    Output { ver: u32 }
+    XdgOutputMgr { ver: u32 }
     XdgOutput
     XdgWmBase
     XdgPositioner
@@ -637,6 +637,27 @@ priv fn ServerCounters.alloc_win_id(mut sc: ServerCounters) -> u32 {
     v
 }
 
+/// Integer scale for clients without `wp_fractional_scale_v1` (`wl_output.scale`, `preferred_buffer_scale`).
+/// Rounds up, as Hyprland does: a 1.25x output asks for 2x buffers and downsamples. Rounding down stretches 1x text.
+@inline
+pub fn integer_buffer_scale(scale_120: u32) -> u32 {
+    std.num.max((scale_120 + 119u32) / 120u32, 1u32)
+}
+
+priv fn ServerCounters.eff_scale_120(sc: ServerCounters) -> u32 {
+    if sc.scale_120 >= 60u32 { sc.scale_120 } else { 120u32 }
+}
+
+priv fn ServerCounters.logical_w(sc: ServerCounters) -> i32 {
+    let s = sc.eff_scale_120().to_i32()
+    std.num.max((sc.width * 120i32 + s / 2i32) / s, 1i32)
+}
+
+priv fn ServerCounters.logical_h(sc: ServerCounters) -> i32 {
+    let s = sc.eff_scale_120().to_i32()
+    std.num.max((sc.height * 120i32 + s / 2i32) / s, 1i32)
+}
+
 priv enum PoolOp {
     None
     Create { pool_id: u32, raw_fd: i32, size: u64 }
@@ -774,7 +795,7 @@ pub fn WlServer.create(
         pointer_client_id: 0u32
         pointer_surface_id: 0u32
         session_locked: false
-        experimental_dmabuf: false
+        experimental_dmabuf: true
         ctm_owner_client_id: 0u32
         output_ctms: Vec.new()
         pres_seq: 0u64
@@ -1040,7 +1061,9 @@ priv fn dispatch_display(mut c: WlClient, mut sc: ServerCounters, opcode: u16, p
             if sc.advertise_dmabuf {
                 send_global(mut c, reg_id, GLOBAL_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 5u32)
             }
-            send_global(mut c, reg_id, GLOBAL_DRM_SYNCOBJ, "wp_linux_drm_syncobj_manager_v1", 1u32)
+            // wp_linux_drm_syncobj_manager_v1 stays hidden until release points are signalled on the DRM timeline.
+            // Advertising it makes Mesa's Vulkan swapchain wait on them forever, which freezes the client.
+            // Without it, clients use wl_buffer.release and implicit dmabuf fences.
             send_global(mut c, reg_id, GLOBAL_TEARING_CTRL, "wp_tearing_control_manager_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_COLOR_MGMT, "wp_color_manager_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_COLOR_REPR, "wp_color_representation_manager_v1", 1u32)
@@ -1114,7 +1137,7 @@ priv fn dispatch_registry(
         }
     }
     else if name == GLOBAL_OUTPUT {
-        c.objects.insert(new_id, .Output)
+        c.objects.insert(new_id, .Output { ver: ver })
         c.outputs.push(new_id)
         let hg = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 0u16)
         c.out_buf.push_u32_le(0u32)
@@ -1135,7 +1158,7 @@ priv fn dispatch_registry(
         osmund_wm.wl_wire.finish_msg(mut c.out_buf, hm, 1u16)
 
         if ver >= 2u32 {
-            let int_scale = std.num.max((sc.scale_120 + 60u32) / 120u32, 1u32)
+            let int_scale = integer_buffer_scale(sc.scale_120)
             let hs = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 3u16)
             c.out_buf.push_u32_le(int_scale)
             osmund_wm.wl_wire.finish_msg(mut c.out_buf, hs, 3u16)
@@ -1156,7 +1179,7 @@ priv fn dispatch_registry(
     else if name == GLOBAL_XDG_DECORATION { c.objects.insert(new_id, .XdgDecorationMgr) }
     else if name == GLOBAL_LAYER_SHELL { c.objects.insert(new_id, .LayerShell) }
     else if name == GLOBAL_SCREENCOPY { c.objects.insert(new_id, .ScreencopyMgr { ver: ver }) }
-    else if name == GLOBAL_XDG_OUTPUT { c.objects.insert(new_id, .XdgOutputMgr) }
+    else if name == GLOBAL_XDG_OUTPUT { c.objects.insert(new_id, .XdgOutputMgr { ver: ver }) }
     else if name == GLOBAL_WLR_DATA_CONTROL || name == GLOBAL_EXT_DATA_CONTROL { c.objects.insert(new_id, .WlrDataCtrlMgr) }
     else if name == GLOBAL_PRIMARY_SEL { c.objects.insert(new_id, .PrimarySelMgr) }
     else if name == GLOBAL_FRACTIONAL_SCALE { c.objects.insert(new_id, .FractionalScaleMgr) }
@@ -1712,14 +1735,14 @@ priv fn dispatch_surface(
                 let lw = if c.surfaces[si].layer_w > 0u32 {
                     c.surfaces[si].layer_w
                 } else if (anc & 12u32) == 12u32 {
-                    sc.width.to_u32()
+                    sc.logical_w().to_u32()
                 } else {
                     320u32
                 }
                 let lh = if c.surfaces[si].layer_h > 0u32 {
                     c.surfaces[si].layer_h
                 } else if (anc & 3u32) == 3u32 {
-                    sc.height.to_u32()
+                    sc.logical_h().to_u32()
                 } else {
                     36u32
                 }
@@ -2377,21 +2400,22 @@ priv fn dispatch_xdg_and_ext(
                 send_delete_id(mut c, obj_id)
             }
         }
-        .XdgOutputMgr => {
+        .XdgOutputMgr { ver } => {
             if opcode == 0u16 {
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
             } else if opcode == 1u16 {
                 // get_xdg_output(new_id id, object output)
                 if r.u32(payload) is .Some(xoid) {
+                    let out_id = r.u32(payload) ?? 0u32
                     c.objects.insert(xoid, .XdgOutput)
                     let hp = osmund_wm.wl_wire.begin_msg(mut c.out_buf, xoid, 0u16)
                     c.out_buf.push_u32_le(0u32)
                     c.out_buf.push_u32_le(0u32)
                     osmund_wm.wl_wire.finish_msg(mut c.out_buf, hp, 0u16)
                     let hs = osmund_wm.wl_wire.begin_msg(mut c.out_buf, xoid, 1u16)
-                    c.out_buf.push_u32_le(sc.width.to_u32())
-                    c.out_buf.push_u32_le(sc.height.to_u32())
+                    c.out_buf.push_u32_le(sc.logical_w().to_u32())
+                    c.out_buf.push_u32_le(sc.logical_h().to_u32())
                     osmund_wm.wl_wire.finish_msg(mut c.out_buf, hs, 1u16)
                     let hn = osmund_wm.wl_wire.begin_msg(mut c.out_buf, xoid, 3u16)
                     osmund_wm.wl_wire.push_str_wl(mut c.out_buf, mon_name)
@@ -2399,7 +2423,13 @@ priv fn dispatch_xdg_and_ext(
                     let hdesc = osmund_wm.wl_wire.begin_msg(mut c.out_buf, xoid, 4u16)
                     osmund_wm.wl_wire.push_str_wl(mut c.out_buf, mon_desc)
                     osmund_wm.wl_wire.finish_msg(mut c.out_buf, hdesc, 4u16)
-                    let hd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, xoid, 2u16)
+                    // From v3, wl_output.done (v2+) commits these values and xdg_output.done is deprecated.
+                    // GTK4 waits for it: without it the monitor scale stays 0 and Ghostty crashes.
+                    let out_has_done = if c.objects.lookup(out_id) is .Some(o) {
+                        if o is .Output { ver: over } { over >= 2u32 } else { false }
+                    } else { false }
+                    let done_obj = if ver >= 3u32 && out_has_done { out_id } else { xoid }
+                    let hd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, done_obj, 2u16)
                     osmund_wm.wl_wire.finish_msg(mut c.out_buf, hd, 2u16)
                 }
             }
@@ -2570,8 +2600,8 @@ priv fn dispatch_xdg_and_ext(
                 c.objects.insert(lsid, .SessionLockSurface)
                 let hc = osmund_wm.wl_wire.begin_msg(mut c.out_buf, lsid, 0u16)
                 c.out_buf.push_u32_le(sc.bump_serial())
-                c.out_buf.push_u32_le(sc.width.to_u32())
-                c.out_buf.push_u32_le(sc.height.to_u32())
+                c.out_buf.push_u32_le(sc.logical_w().to_u32())
+                c.out_buf.push_u32_le(sc.logical_h().to_u32())
                 osmund_wm.wl_wire.finish_msg(mut c.out_buf, hc, 0u16)
                 if surf_id != 0u32 {
                     actions.push(.SessionLockSurface { client_id: c.id, surface_id: surf_id })
@@ -2599,8 +2629,8 @@ priv fn dispatch_xdg_and_ext(
                 let y = r.u32(payload) ?? 0u32
                 let xe = std.num.max(r.u32(payload) ?? 1u32, 1u32)
                 let ye = std.num.max(r.u32(payload) ?? 1u32, 1u32)
-                let px = ((x.to_u64() * sc.width.to_u64()) / xe.to_u64()).to_i32()
-                let py = ((y.to_u64() * sc.height.to_u64()) / ye.to_u64()).to_i32()
+                let px = ((x.to_u64() * sc.logical_w().to_u64()) / xe.to_u64()).to_i32()
+                let py = ((y.to_u64() * sc.logical_h().to_u64()) / ye.to_u64()).to_i32()
                 actions.push(.VirtualPointerMotion { dx: 0i32, dy: 0i32, abs: true, x: px, y: py })
             } else if opcode == 2u16 {
                 let _ = r.u32(payload)
@@ -2699,16 +2729,30 @@ priv fn send_dmabuf_feedback(mut c: WlClient, fb_id: u32) needs { osmund_wm.os_u
             osmund_wm.os_unix.close_raw_fd(mfd)
         }
     }
-    // tranche_formats (u16 indices 0..4 packed into 10 bytes + 2 pad), tranche_flags(0), tranche_done, done
+    // zwp_linux_dmabuf_feedback_v1: main_device, tranche_target_device,
+    // tranche_flags, tranche_formats, tranche_done, done.
+    let rdev = osmund_wm.os_unix.PosixScm.drm_render_rdev()
+    let dev_lo = (rdev & 0xFFFF_FFFFu64).to_u32()
+    let dev_hi = (rdev >> 32u64).to_u32()
+    let hmd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, fb_id, 2u16)
+    c.out_buf.push_u32_le(8u32)
+    c.out_buf.push_u32_le(dev_lo)
+    c.out_buf.push_u32_le(dev_hi)
+    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hmd, 2u16)
+    let htdev = osmund_wm.wl_wire.begin_msg(mut c.out_buf, fb_id, 4u16)
+    c.out_buf.push_u32_le(8u32)
+    c.out_buf.push_u32_le(dev_lo)
+    c.out_buf.push_u32_le(dev_hi)
+    osmund_wm.wl_wire.finish_msg(mut c.out_buf, htdev, 4u16)
+    let hfl = osmund_wm.wl_wire.begin_msg(mut c.out_buf, fb_id, 6u16)
+    c.out_buf.push_u32_le(0u32)
+    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hfl, 6u16)
     let htf = osmund_wm.wl_wire.begin_msg(mut c.out_buf, fb_id, 5u16)
     c.out_buf.push_u32_le(10u32)
     c.out_buf.push_u32_le(0x0001_0000u32)
     c.out_buf.push_u32_le(0x0003_0002u32)
     c.out_buf.push_u32_le(0x0000_0004u32)
     osmund_wm.wl_wire.finish_msg(mut c.out_buf, htf, 5u16)
-    let hfl = osmund_wm.wl_wire.begin_msg(mut c.out_buf, fb_id, 6u16)
-    c.out_buf.push_u32_le(0u32)
-    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hfl, 6u16)
     let htd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, fb_id, 3u16)
     osmund_wm.wl_wire.finish_msg(mut c.out_buf, htd, 3u16)
     let hd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, fb_id, 0u16)
@@ -3870,7 +3914,7 @@ priv fn dispatch_one_on_client(
             }
             .None
         }
-        .SinglePixelBuffer { .. } | .Region | .Keyboard | .Output => {
+        .SinglePixelBuffer { .. } | .Region | .Keyboard | .Output { .. } => {
             if opcode == 0u16 {
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
@@ -4721,7 +4765,7 @@ priv fn notify_scale_on_client_recursive(mut c: WlClient, surf_obj_id: u32, scal
         }
         if c.compositor_ver >= 6u32 {
             // wl_surface.preferred_buffer_scale(int factor) = opcode 2 (wl_compositor v6)
-            let int_scale = std.num.max((eff_scale + 119u32) / 120u32, 1u32)
+            let int_scale = integer_buffer_scale(eff_scale)
             let hp = osmund_wm.wl_wire.begin_msg(mut c.out_buf, surf_obj_id, 2u16)
             c.out_buf.push_u32_le(int_scale)
             osmund_wm.wl_wire.finish_msg(mut c.out_buf, hp, 2u16)
@@ -5341,6 +5385,15 @@ pub fn WlServer.find_pool_index(s: WlServer, client_id: u32, pool_obj_id: u32) -
 // Colocated Unit Tests (Subsurface Sync/Desync + Z-Order, Viewporter, Positioner)
 // =========================================================================
 
+test "integer_buffer_scale rounds fractional outputs up so legacy clients render sharp" {
+    assert integer_buffer_scale(0u32) == 1u32
+    assert integer_buffer_scale(120u32) == 1u32
+    assert integer_buffer_scale(150u32) == 2u32
+    assert integer_buffer_scale(180u32) == 2u32
+    assert integer_buffer_scale(240u32) == 2u32
+    assert integer_buffer_scale(300u32) == 3u32
+}
+
 test "wl_subsurface synced vs desynced commit semantics, place_above/below, and wp_viewporter double-buffering" {
     let c = WlClient.new(1u32, -1i32, 1234i32)
     let sc = ServerCounters {
@@ -5535,7 +5588,7 @@ test "xdg_positioner, xdg_popup, and wl_data_device start_drag wire protocol sta
     }
 }
 
-test "Milestones 13-20 protocols: 65 globals, zwp_linux_dmabuf_v1, syncobj, tearing, content_type, session_lock & idle" {
+test "Milestones 13-20 protocols: 64 globals, zwp_linux_dmabuf_v1, syncobj, tearing, content_type, session_lock & idle" {
     let c = WlClient.new(5u32, -1i32, 2025i32)
     let sc = ServerCounters {
         next_win_id: 1u32, next_serial: 1u32, width: 1920i32, height: 1080i32
@@ -5548,7 +5601,7 @@ test "Milestones 13-20 protocols: 65 globals, zwp_linux_dmabuf_v1, syncobj, tear
 
     provide { std.os.Libc } {
         provide { osmund_wm.os_unix.PosixScm } {
-            // 1. wl_display.get_registry(2) advertises all 65 globals (100% superset of Hyprland 0.53.3)!
+            // 1. wl_display.get_registry(2) advertises 64 globals (Hyprland 0.53.3 minus explicit sync)
             let b = std.bytes.Bytes.new()
             b.push_u32_le(2u32)
             let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 1u32, 1u16, b.view_of())
@@ -5561,9 +5614,9 @@ test "Milestones 13-20 protocols: 65 globals, zwp_linux_dmabuf_v1, syncobj, tear
                     pos += hdr.size.to_u64()
                 } else { break }
             }
-            assert global_count == 65u32
+            assert global_count == 64u32
 
-            // 2. Bind compositor(10), dmabuf(40->11), syncobj(41->12), tearing(42->13), content_type(45->14), session_lock(21->15), idle_notifier(22->16)
+            // 2. Bind compositor(10), dmabuf(40->11), syncobj(12, not advertised), tearing(42->13), content_type(45->14), session_lock(21->15), idle_notifier(22->16)
             c.objects.insert(10u32, .Compositor)
             c.objects.insert(11u32, .DmabufMgr { ver: 4u32 })
             c.objects.insert(12u32, .SyncobjMgr)
@@ -5647,7 +5700,7 @@ priv fn test_bind_global(
     let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 2u32, 0u16, pb.view_of())
 }
 
-test "Milestone 20: all 12 new Wayland protocols & 4 bumped versions (65 globals superset of Hyprland 0.53.3)" {
+test "Milestone 20: all 12 new Wayland protocols & 4 bumped versions (64 globals, explicit sync hidden)" {
     let c = WlClient.new(7u32, -1i32, 3030i32)
     let sc = ServerCounters {
         next_win_id: 1u32, next_serial: 1u32, width: 1920i32, height: 1080i32
@@ -5668,6 +5721,7 @@ test "Milestone 20: all 12 new Wayland protocols & 4 bumped versions (65 globals
             let saw_layer_v5 = false
             let saw_dma_v5 = false
             let saw_pres_v2 = false
+            let saw_syncobj = false
             let g_cnt = 0u32
             let reg_out = c.out_buf.view_of()
             let pos = 0u64
@@ -5684,11 +5738,32 @@ test "Milestone 20: all 12 new Wayland protocols & 4 bumped versions (65 globals
                         if iface == "zwlr_layer_shell_v1" && ver == 5u32 { saw_layer_v5 = true }
                         if iface == "zwp_linux_dmabuf_v1" && ver == 5u32 { saw_dma_v5 = true }
                         if iface == "wp_presentation" && ver == 2u32 { saw_pres_v2 = true }
+                        if iface == "wp_linux_drm_syncobj_manager_v1" { saw_syncobj = true }
                     }
                     pos += hdr.size.to_u64()
                 } else { break }
             }
-            assert g_cnt == 65u32 && saw_xdg_v7 && saw_layer_v5 && saw_dma_v5 && saw_pres_v2
+            assert g_cnt == 64u32 && saw_xdg_v7 && saw_layer_v5 && saw_dma_v5 && saw_pres_v2 && !saw_syncobj
+            c.out_buf.clear()
+
+            // xdg_output v3: the last event must be wl_output.done on the output itself (GTK4 reads its scale then)
+            test_bind_global(mut c, mut sc, mut actions, mut new_win, GLOBAL_OUTPUT, "wl_output", 4u32, 80u32)
+            test_bind_global(mut c, mut sc, mut actions, mut new_win, GLOBAL_XDG_OUTPUT, "zxdg_output_manager_v1", 3u32, 81u32)
+            c.out_buf.clear()
+            b.clear(); b.push_u32_le(82u32); b.push_u32_le(80u32)
+            let _ = dispatch_one_on_client(mut c, mut sc, "eDP-1", "desc", empty_mimes, mut actions, mut new_win, 81u32, 1u16, b.view_of())
+            let xo_out = c.out_buf.view_of()
+            let last_obj = 0u32
+            let last_op = 0u16
+            let xpos = 0u64
+            while xpos + 8u64 <= xo_out.len() {
+                if osmund_wm.wl_wire.peek_header(xo_out, xpos) is .Some(hdr) {
+                    last_obj = hdr.object_id
+                    last_op = hdr.opcode
+                    xpos += hdr.size.to_u64()
+                } else { break }
+            }
+            assert last_obj == 80u32 && last_op == 2u16
             c.out_buf.clear()
 
             // Bind all 12 new globals via wl_registry.bind(name, iface, ver, new_id)

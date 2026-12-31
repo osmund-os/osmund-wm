@@ -367,10 +367,10 @@ def main():
     if hpids:
         hypr_mem = read_proc_mem(hpids[0])
 
-    opt_in_dmabuf = "--experimental-dmabuf" in sys.argv
+    no_dmabuf = "--no-dmabuf" in sys.argv
     wm_args = [str(WM_BIN), "--no-fb", "--config", "auto"]
-    if opt_in_dmabuf:
-        wm_args.append("--experimental-dmabuf")
+    if no_dmabuf:
+        wm_args.append("--no-dmabuf")
 
     # 2. Launch isolated osmund-wm and run identical probes
     with tempfile.TemporaryDirectory(prefix="owm-cmp-") as rt:
@@ -574,10 +574,11 @@ def main():
     else:
         print(f"RAM (RSS/PSS/PD): osmund-wm idle={osm_idle_mem.get('rss_mb')} / {osm_idle_mem.get('pss_mb')} / {osm_idle_mem.get('private_dirty_mb')} MB")
 
-    expected_opt_in = set() if opt_in_dmabuf else {"wl_drm", "zwp_linux_dmabuf_v1"}
-    unexpected_missing = sorted(set(missing_globals) - expected_opt_in)
-    if not opt_in_dmabuf and set(missing_globals) <= expected_opt_in:
-        print(f"Opt-in DMABUF   : {sorted(missing_globals)} gated behind --experimental-dmabuf (default wl_shm mode: {len(osm_globals)} globals)")
+    # Explicit sync is not implemented, so it must not be advertised: Mesa would wait forever on release points
+    known_missing = {"wp_linux_drm_syncobj_manager_v1"} | ({"wl_drm", "zwp_linux_dmabuf_v1"} if no_dmabuf else set())
+    assert "wp_linux_drm_syncobj_manager_v1" not in osm_globals, "explicit sync advertised without release-point signalling"
+    unexpected_missing = sorted(set(missing_globals) - known_missing)
+    print(f"Known missing   : {sorted(set(missing_globals) & known_missing)}")
     assert len(unexpected_missing) == 0, f"Unexpected missing Wayland globals: {unexpected_missing}"
     assert len(older_versions) == 0, f"Older Wayland protocol versions: {older_versions}"
     assert osm_supported == len(IPC_QUERIES_18), f"Only {osm_supported}/{len(IPC_QUERIES_18)} IPC queries supported"

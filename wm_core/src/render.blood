@@ -709,38 +709,38 @@ pub fn blit_surface_transformed(
     if p.src_w <= 0i32 || p.src_h <= 0i32 || p.opa == 0u8 || fb_w <= 0i32 || fb_h <= 0i32 { return }
 
     // Identity fast-path: preserve 100% of 4x-unrolled AVX2 SIMD speed!
+    // When the destination is a different size (fractional HiDPI physical FB),
+    // fall through to the scaled sampler so 1x buffers still fill the output.
     if p.tf.is_identity() {
         let dw = if p.dst_w > 0i32 { p.dst_w } else { p.src_w }
         let dh = if p.dst_h > 0i32 { p.dst_h } else { p.src_h }
-        if p.format == 1u32 && p.opa == 255u8 {
-            simd_blit_readmap_rect(
-                src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride,
-                mut fb, fb_w, fb_h, p.dst_x, p.dst_y, dw, dh,
-                p.dmg_x, p.dmg_y, p.dmg_w, p.dmg_h, p.partial,
-            )
-        } else if p.format == 1u32 && p.over_solid_bg {
-            blit_const_alpha_over_bg_readmap_rect(
-                src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride,
-                mut fb, fb_w, fb_h, p.dst_x, p.dst_y, dw, dh, p.opa, p.solid_bg,
-            )
-        } else if p.format == 1u32 {
-            blit_const_alpha_readmap_rect(
-                src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride,
-                mut fb, fb_w, fb_h, p.dst_x, p.dst_y, dw, dh, p.opa,
-            )
-        } else if p.partial && p.opa == 255u8 && p.format == 0u32 {
-            simd_blit_readmap_rect(
-                src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride,
-                mut fb, fb_w, fb_h, p.dst_x, p.dst_y, dw, dh,
-                p.dmg_x, p.dmg_y, p.dmg_w, p.dmg_h, true,
-            )
-        } else {
-            blit_alpha_readmap_rect(
-                src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride,
-                mut fb, fb_w, fb_h, p.dst_x, p.dst_y, dw, dh, p.opa,
-            )
+        if dw == p.src_w && dh == p.src_h {
+            if p.format == 1u32 && p.opa == 255u8 {
+                simd_blit_readmap_rect(
+                    src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride,
+                    mut fb, fb_w, fb_h, p.dst_x, p.dst_y, dw, dh,
+                    p.dmg_x, p.dmg_y, p.dmg_w, p.dmg_h, p.partial,
+                )
+            } else if p.format == 1u32 && p.over_solid_bg {
+                blit_const_alpha_over_bg_readmap_rect(
+                    src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride,
+                    mut fb, fb_w, fb_h, p.dst_x, p.dst_y, dw, dh, p.opa, p.solid_bg,
+                )
+            } else if p.format == 1u32 {
+                blit_const_alpha_readmap_rect(
+                    src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride,
+                    mut fb, fb_w, fb_h, p.dst_x, p.dst_y, dw, dh, p.opa,
+                )
+            } else {
+                // ARGB8888 always SrcOver-blends. A partial SIMD copy would paste
+                // straight/premultiplied icon texels onto the bar and wash colour.
+                blit_alpha_readmap_rect(
+                    src_bytes, p.src_off, p.src_w, p.src_h, p.src_stride,
+                    mut fb, fb_w, fb_h, p.dst_x, p.dst_y, dw, dh, p.opa,
+                )
+            }
+            return
         }
-        return
     }
 
     let tf = p.tf
@@ -764,8 +764,10 @@ pub fn blit_surface_transformed(
     }
 
     let (surf_w, surf_h) = surface_logical_size(p.src_w, p.src_h, tf)
-    let max_w = if p.dst_w > 0i32 { std.num.min(surf_w, p.dst_w) } else { surf_w }
-    let max_h = if p.dst_h > 0i32 { std.num.min(surf_h, p.dst_h) } else { surf_h }
+    // Destination size is the output rectangle. Stretch the surface into it so
+    // logical client buffers fill a physical HiDPI framebuffer.
+    let max_w = if p.dst_w > 0i32 { p.dst_w } else { surf_w }
+    let max_h = if p.dst_h > 0i32 { p.dst_h } else { surf_h }
     if max_w <= 0i32 || max_h <= 0i32 { return }
 
     let clip_left = if p.dst_x < 0i32 { -p.dst_x } else { 0i32 }
@@ -776,8 +778,8 @@ pub fn blit_surface_transformed(
     let ch = std.num.min(max_h - clip_top, fb_h - eff_y)
     if cw <= 0i32 || ch <= 0i32 { return }
 
-    let step_x = (src_w_256 << 8i64) / std.num.max(surf_w, 1i32).to_i64()
-    let step_y = (src_h_256 << 8i64) / std.num.max(surf_h, 1i32).to_i64()
+    let step_x = (src_w_256 << 8i64) / std.num.max(max_w, 1i32).to_i64()
+    let step_y = (src_h_256 << 8i64) / std.num.max(max_h, 1i32).to_i64()
     let exact_one_to_one = step_x == 65536i64 && step_y == 65536i64 && (src_x_256 & 255i64) == 0i64 && (src_y_256 & 255i64) == 0i64
     let use_bilinear = p.bilinear && !exact_one_to_one
 
@@ -1235,4 +1237,25 @@ test "blit_surface_transformed handles 90/180/270/flipped transforms, 2x HiDPI s
     transformed_blit_zero_alloc_probe(b4, mut fb, tf2x)
     transformed_blit_zero_alloc_probe(b4, mut fb, tfvp)
     transformed_blit_zero_alloc_probe(b4, mut fb, SurfaceTransform.identity())
+
+    // 8. Partial ARGB updates must SrcOver-blend, not copy washed icon texels.
+    let cream = 0xFFF7F5F0u32
+    let icon = 0x80C8102Eu32
+    let argb: Vec<u8> = Vec.filled(16u64, 0u8)
+    put_px(mut argb, 8u64, 0i32, 0i32, icon)
+    put_px(mut argb, 8u64, 1i32, 0i32, 0x00000000u32)
+    put_px(mut argb, 8u64, 0i32, 1i32, 0xFFC8102Eu32)
+    put_px(mut argb, 8u64, 1i32, 1i32, 0x00000000u32)
+    for i in 0..fb.len() { fb[i] = cream }
+    blit_surface_transformed(argb, mut fb, 16i32, 16i32, TransformBlitParams {
+        src_off: 0u64, src_w: 2i32, src_h: 2i32, src_stride: 8u64, format: 0u32
+        dst_x: 2i32, dst_y: 2i32, dst_w: 2i32, dst_h: 2i32
+        dmg_x: 0i32, dmg_y: 0i32, dmg_w: 2i32, dmg_h: 2i32, partial: true
+        opa: 255u8, over_solid_bg: false, solid_bg: 0u32, bilinear: false, tf: SurfaceTransform.identity()
+    })
+    assert fb[2u64 * 16u64 + 3u64] == cream
+    assert fb[3u64 * 16u64 + 2u64] == 0xFFC8102Eu32
+    let blended = blend_src_over(cream, icon, 255u32)
+    assert fb[2u64 * 16u64 + 2u64] == blended
+    assert ((fb[2u64 * 16u64 + 2u64] >> 16u32) & 0xFFu32) > 160u32
 }

@@ -84,7 +84,8 @@
 - [x] **Full `wp_viewporter`, `wl_surface.set_buffer_transform` / `set_buffer_scale` & `wp_fractional_scale_v1`**: real crop/scale & 90°/180°/270°/flipped buffer transforms in the renderer and damage tracker, crisp HiDPI fractional scaling.
 
 ## Milestone 13 — Hardware GPU Compositing, Zero-Copy DMABUF, Atomic DRM/KMS, VRR & HDR
-- [x] **`zwp_linux_dmabuf_v1` (v4/v5) & `wp_linux_drm_syncobj_v1`**: zero-copy GPU buffer import, format/modifier feedback tables, explicit sync timelines (critical for NVIDIA, AMD, Intel, Vulkan/OpenGL games & browsers).
+- [x] **`zwp_linux_dmabuf_v1` (v4/v5)**: GPU buffer import and format/modifier feedback tables.
+- [ ] **`wp_linux_drm_syncobj_v1`**: explicit sync timelines (critical for NVIDIA, AMD, Intel, Vulkan/OpenGL games & browsers). Requests are parsed, but release points are not signalled, so the global stays hidden.
 - [x] **GPU Compositor Backend (EGL/GLES3 / Vulkan via thin safe C shim) + DRM Atomic Modesetting**:
   - Zero-copy **Direct Scanout** for fullscreen windows/games (`<0.05 ms` compositor overhead).
   - **Hardware Cursor Plane** (zero-latency cursor movement independent of scene repaints).
