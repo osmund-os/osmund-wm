@@ -171,6 +171,9 @@ pub struct HyprConfig {
     pub sensitivity: f64
     pub natural_scroll: bool
     pub tap_to_click: bool
+    pub mouse_natural_scroll: bool
+    pub clickfinger: bool
+    pub disable_while_typing: bool
     pub resize_on_border: bool
     pub allow_tearing: bool
     // Decoration
@@ -259,6 +262,9 @@ pub fn HyprConfig.default_osmund(kind: osmund_wm_core.theme.ThemeKind) -> HyprCo
         sensitivity: 0.0
         natural_scroll: true
         tap_to_click: true
+        mouse_natural_scroll: false
+        clickfinger: false
+        disable_while_typing: true
         resize_on_border: true
         allow_tearing: false
         active_opacity: 1.0
@@ -844,8 +850,14 @@ priv fn apply_scoped_setting(mut cfg: HyprConfig, full_key: str, val: str) {
         cfg.sensitivity = std.num.parse_f64(val) ?? cfg.sensitivity
     } else if full_key == "input:touchpad:natural_scroll" {
         cfg.natural_scroll = parse_bool(val)
-    } else if full_key == "input:touchpad:tap-to-click" {
+    } else if full_key == "input:touchpad:tap-to-click" || full_key == "input:touchpad:tap_to_click" {
         cfg.tap_to_click = parse_bool(val)
+    } else if full_key == "input:natural_scroll" {
+        cfg.mouse_natural_scroll = parse_bool(val)
+    } else if full_key == "input:touchpad:clickfinger_behavior" {
+        cfg.clickfinger = parse_bool(val)
+    } else if full_key == "input:touchpad:disable_while_typing" {
+        cfg.disable_while_typing = parse_bool(val)
     } else if full_key == "dwindle:pseudotile" {
         cfg.dwindle_pseudotile = parse_bool(val)
     } else if full_key == "dwindle:preserve_split" {

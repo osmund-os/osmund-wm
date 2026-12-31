@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <linux/netlink.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -722,6 +723,48 @@ void osw_sys_drm_close(int32_t handle) {
 /* ============================================================================
  * Direct Linux evdev Input (/dev/input/event*) — Zero libinput!
  * ============================================================================ */
+
+/* Range and resolution (units per millimetre, 0 = unknown) of one axis. */
+uint32_t osw_sys_evdev_axis(int32_t fd, uint32_t axis, int32_t *min, int32_t *max, int32_t *per_mm) {
+    struct input_absinfo a;
+    memset(&a, 0, sizeof(a));
+    if (axis > 63u || ioctl(fd, EVIOCGABS(axis), &a) < 0) return 0u;
+    *min = a.minimum;
+    *max = a.maximum;
+    *per_mm = a.resolution;
+    return 1u;
+}
+
+/* A multitouch value (ABS_MT_*) of one slot, or the slot events currently refer to when code is ABS_MT_SLOT. */
+int32_t osw_sys_evdev_slot(int32_t fd, uint32_t code, uint32_t slot) {
+    if (code == ABS_MT_SLOT) {
+        struct input_absinfo a;
+        memset(&a, 0, sizeof(a));
+        return ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &a) < 0 ? 0 : a.value;
+    }
+    int32_t v[17] = {(int32_t)code};
+    if (slot > 15u || ioctl(fd, EVIOCGMTSLOTS(sizeof(v)), v) < 0) return 0;
+    return v[1 + slot];
+}
+
+/* A socket that becomes readable when udev has finished with a device that came or went. */
+int32_t osw_sys_udev_monitor(void) {
+    struct sockaddr_nl addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.nl_family = AF_NETLINK;
+    addr.nl_groups = 2; /* events as sent on by udev, once permissions and seat are set */
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT);
+    if (fd >= 0 && bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+void osw_sys_drain(int32_t fd) {
+    char buf[8192];
+    while (fd >= 0 && recv(fd, buf, sizeof(buf), MSG_DONTWAIT) > 0) {}
+}
 
 /* 1 = `fd` is an input device with keys, motion or switches. */
 uint32_t osw_sys_evdev_usable(int32_t fd) {

@@ -71,6 +71,17 @@ pub struct Monitor {
     pub focused: bool
 }
 
+@derive(Copy)
+priv struct TouchPoint {
+    client: u32
+    origin_x: i32
+    origin_y: i32
+    pointer: bool                   // the client has no wl_touch: this finger acts as the mouse
+    dirty: bool                     // touched since the last frame event
+}
+
+priv const NO_TOUCH: TouchPoint = TouchPoint { client: 0u32, origin_x: 0i32, origin_y: 0i32, pointer: false, dirty: false }
+
 pub struct WindowMeta {
     pub win_id: u32
     pub pid: i32
@@ -198,8 +209,11 @@ pub struct Compositor {
     pub morphglass_on_freedom: bool // `enabled` in morphglass.json; the `morphglass` layout is always on
     pub applied_layout: str
     pub gpu: osmund_wm.gpu.Gpu      // inactive = everything is drawn by the CPU
+    /// Each finger on a touchscreen, by slot: the client and surface it went down on, and where that surface was.
+    touch: [TouchPoint; 10]
     pub vt_request: u32             // console to switch to (0 = none); the main loop asks logind
     pub focused_layer: u32          // on-demand layer surface the user clicked (0 = none)
+    wheel_steps: i32                // part of a wheel step, in 120ths
     pub drm_handle: i32
     pub direct_scanout_active: bool
     pub color_state: osmund_wm_core.dmabuf.OutputColorState
@@ -347,8 +361,10 @@ pub fn Compositor.new(
         morphglass_on_freedom: true
         applied_layout: ""
         gpu: osmund_wm.gpu.Gpu.none()
+        touch: [NO_TOUCH; 10]
         vt_request: 0u32
         focused_layer: 0u32
+        wheel_steps: 0i32
         drm_handle: -1i32
         direct_scanout_active: false
         color_state: osmund_wm_core.dmabuf.OutputColorState.sdr_default()
@@ -1465,6 +1481,79 @@ pub fn Compositor.handle_backend_event(
         .PointerMotionAbs { x, y } => {
             c.pointer_to_logical(mut srv, mut ipc, unscale_pos(x, c.output_scale_120()), unscale_pos(y, c.output_scale_120()), now_ms)
         }
+        .PointerMotionNorm { x, y } => {
+            let (lx, ly) = c.norm_to_logical(x, y)
+            c.pointer_to_logical(mut srv, mut ipc, lx, ly, now_ms)
+        }
+        .PointerScroll { axis, value_q8, v120, source, stop } => {
+            c.notify_user_activity(mut srv, std.perf.now_ns())
+            // High-resolution wheels report a fraction of a step at a time: a binding runs once per whole step
+            if axis == 0u32 && v120 != 0i32 {
+                c.wheel_steps = if (c.wheel_steps < 0i32) == (v120 < 0i32) { c.wheel_steps + v120 } else { v120 }
+            }
+            let whole = c.wheel_steps / 120i32 != 0i32
+            if whole { c.wheel_steps = c.wheel_steps % 120i32 }
+            if !stop && axis == 0u32 && v120 != 0i32 && !c.session_lock.is_locked() {
+                // Wheel bindings (`bind = SUPER, mouse_down, workspace, e+1`): mouse_down is the wheel turned away from you
+                let key = if v120 < 0i32 { "mouse_down" } else { "mouse_up" }
+                for i in 0..c.config.binds.len() {
+                    if c.config.binds[i].key == key && c.config.binds[i].mods == c.input.mods && c.config.binds[i].submap == c.input.active_submap {
+                        if !whole { return }
+                        let d = c.config.binds[i].dispatcher.clone()
+                        let a = c.config.binds[i].arg.clone()
+                        let _ = c.run_dispatcher(mut srv, mut ipc, d, a)
+                        return
+                    }
+                }
+            }
+            srv.send_scroll(now_ms, axis, value_q8, v120, source, stop)
+        }
+        .TouchDown { slot, x, y } => {
+            c.notify_user_activity(mut srv, std.perf.now_ns())
+            let (lx, ly) = c.norm_to_logical(x, y)
+            c.touch_down(mut srv, mut ipc, slot.to_u64(), lx, ly, now_ms)
+        }
+        .TouchMotion { slot, x, y } => {
+            if slot >= 10u32 { return }
+            let t = c.touch[slot.to_u64()]
+            let (lx, ly) = c.norm_to_logical(x, y)
+            if t.pointer {
+                c.pointer_to_logical(mut srv, mut ipc, lx, ly, now_ms)
+            } else if t.client != 0u32 {
+                srv.send_touch_motion(t.client, now_ms, slot, (lx - t.origin_x) << 8i32, (ly - t.origin_y) << 8i32)
+                c.touch[slot.to_u64()].dirty = true
+            }
+        }
+        .TouchUp { slot } => {
+            if slot >= 10u32 { return }
+            let t = c.touch[slot.to_u64()]
+            c.touch[slot.to_u64()] = NO_TOUCH
+            if t.pointer {
+                c.handle_backend_event(mut srv, mut ipc, .PointerButton { button: 272u32, pressed: false })
+            } else if t.client != 0u32 {
+                srv.send_touch_up(t.client, now_ms, slot)
+                srv.send_touch_end(t.client, false)
+            }
+        }
+        .TouchFrame => {
+            for i in 0..10u64 {
+                if !c.touch[i].dirty { continue }
+                let cid = c.touch[i].client
+                for k in 0..10u64 { if c.touch[k].client == cid { c.touch[k].dirty = false } }
+                srv.send_touch_end(cid, false)
+            }
+        }
+        .TouchCancel => {
+            for i in 0..10u64 {
+                let t = c.touch[i]
+                if t.pointer { c.handle_backend_event(mut srv, mut ipc, .PointerButton { button: 272u32, pressed: false }) }
+                else if t.client != 0u32 {
+                    for k in 0..10u64 { if c.touch[k].client == t.client { c.touch[k] = NO_TOUCH } }
+                    srv.send_touch_end(t.client, true)
+                }
+                c.touch[i] = NO_TOUCH
+            }
+        }
         .PointerMotionRel { dx, dy } => {
             let now_ns = std.perf.now_ns()
             c.notify_user_activity(mut srv, now_ns)
@@ -1583,19 +1672,7 @@ pub fn Compositor.handle_backend_event(
                 }
                 if button == 272u32 && c.input.mods == 0u32 && c.try_begin_divider_drag(srv) { return }
                 let hit = c.hit_test_surface(srv, c.input.cursor_x, c.input.cursor_y)
-                if !hit.is_popup {
-                    let on_layer = 0u32
-                    for li in 0..c.layers.len() {
-                        if c.layers[li].win_id == hit.win_id && c.layers[li].kb_interactivity == 2u32 { on_layer = hit.win_id }
-                    }
-                    if on_layer != c.focused_layer {
-                        c.focused_layer = on_layer
-                        srv.set_keyboard_focus(c.keyboard_target())
-                    }
-                }
-                if !hit.is_popup && c.find_window_meta(hit.win_id) is .Some(_) && hit.win_id != c.focused_win {
-                    c.focus_window_id(mut srv, mut ipc, hit.win_id)
-                }
+                c.focus_pressed(mut srv, mut ipc, hit)
             }
             let hit = c.hit_test_surface(srv, c.input.cursor_x, c.input.cursor_y)
             if hit.client_id != 0u32 {
@@ -1658,6 +1735,77 @@ pub fn Compositor.handle_backend_event(
             }
         }
     }
+}
+
+/// A press gives the keyboard to what is under it: a window, or a panel that takes the keyboard on demand.
+priv fn Compositor.focus_pressed(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+    mut ipc: osmund_wm.hypr_ipc.IpcServer,
+    hit: SurfaceHit,
+) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    if !hit.is_popup {
+        let on_layer = 0u32
+        for li in 0..c.layers.len() {
+            if c.layers[li].win_id == hit.win_id && c.layers[li].kb_interactivity == 2u32 { on_layer = hit.win_id }
+        }
+        if on_layer != c.focused_layer {
+            c.focused_layer = on_layer
+            srv.set_keyboard_focus(c.keyboard_target())
+        }
+    }
+    if !hit.is_popup && c.find_window_meta(hit.win_id) is .Some(_) && hit.win_id != c.focused_win {
+        c.focus_window_id(mut srv, mut ipc, hit.win_id)
+    }
+}
+
+priv fn Compositor.norm_to_logical(c: Compositor, x: i32, y: i32) -> (i32, i32) {
+    let w = c.logical_width()
+    let h = c.logical_height()
+    (std.num.min(x * w / 65535i32, w - 1i32), std.num.min(y * h / 65535i32, h - 1i32))
+}
+
+pub fn Compositor.input_settings(c: Compositor) -> osmund_wm_core.input_devices.InputSettings {
+    osmund_wm_core.input_devices.InputSettings {
+        sensitivity: c.config.sensitivity, touchpad_natural: c.config.natural_scroll, mouse_natural: c.config.mouse_natural_scroll
+        tap_to_click: c.config.tap_to_click, clickfinger: c.config.clickfinger, disable_while_typing: c.config.disable_while_typing
+    }
+}
+
+priv fn Compositor.touch_down(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+    mut ipc: osmund_wm.hypr_ipc.IpcServer,
+    slot: u64,
+    x: i32,
+    y: i32,
+    now_ms: u32,
+) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    if slot >= 10u64 { return }
+    let hit = if c.session_lock.is_locked() {
+        // Only the lock screen, never what is behind it
+        if c.session_lock.state != .LockedActive || c.session_lock.lock_surface_id == 0u32 { return }
+        SurfaceHit { win_id: 0u32, client_id: c.session_lock.lock_client_id, surface_id: c.session_lock.lock_surface_id, local_x: x, local_y: y, is_popup: false }
+    } else {
+        c.hit_test_surface(srv, x, y)
+    }
+    if hit.client_id == 0u32 || !srv.client_has_touch(hit.client_id) {
+        // An app without touch support: the first finger is its mouse
+        for i in 0..10u64 { if c.touch[i].pointer { return } }
+        c.touch[slot] = TouchPoint { client: 0u32, origin_x: 0i32, origin_y: 0i32, pointer: true, dirty: false }
+        c.pointer_to_logical(mut srv, mut ipc, x, y, now_ms)
+        c.handle_backend_event(mut srv, mut ipc, .PointerButton { button: 272u32, pressed: true })
+        return
+    }
+    if !c.session_lock.is_locked() {
+        if c.top_grabbed_popup_idx() is .Some(_) && !hit.is_popup {
+            let _ = c.dismiss_all_grabbed_popups(mut srv)
+            return
+        }
+        c.focus_pressed(mut srv, mut ipc, hit)
+    }
+    c.touch[slot] = TouchPoint { client: hit.client_id, origin_x: x - hit.local_x, origin_y: y - hit.local_y, pointer: false, dirty: true }
+    srv.send_touch_down(hit.client_id, hit.surface_id, now_ms, slot.to_u32(), hit.local_x << 8i32, hit.local_y << 8i32)
 }
 
 /// The client typing goes to right now: the lock screen, a popup holding the keyboard, or the keyboard target.
@@ -2202,6 +2350,7 @@ pub fn Compositor.handle_wl_action(
             }
         }
         .ClientDisconnected { client_id } => {
+            for i in 0..10u64 { if c.touch[i].client == client_id { c.touch[i] = NO_TOUCH } }
             // Fail-closed: if the active lock client dies, stay locked in `LockedClientDead` (solid black)!
             c.session_lock.on_client_disconnect(client_id)
             c.sync_session_lock_flags(mut srv)
@@ -2322,6 +2471,9 @@ pub fn Compositor.handle_wl_action(
         }
         .VirtualPointerButton { button, pressed } => {
             c.handle_backend_event(mut srv, mut ipc, .PointerButton { button: button, pressed: pressed })
+        }
+        .VirtualPointerScroll { axis, value_q8, v120, source, stop } => {
+            c.handle_backend_event(mut srv, mut ipc, .PointerScroll { axis: axis, value_q8: value_q8, v120: v120, source: source, stop: stop })
         }
         .ActivateWindow { win_id } => {
             if c.config.focus_on_activate { c.focus_window_id(mut srv, mut ipc, win_id) }

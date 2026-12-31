@@ -206,6 +206,7 @@ pub enum WlAction {
     VirtualModifiers { depressed: u32, latched: u32, locked: u32, keymap: u64 }
     VirtualPointerMotion { dx: i32, dy: i32, abs: bool, x: i32, y: i32 }
     VirtualPointerButton { button: u32, pressed: bool }
+    VirtualPointerScroll { axis: u32, value_q8: i32, v120: i32, source: u32, stop: bool }
     ActivateWindow { win_id: u32 }
     SubsurfaceCommit { client_id: u32, root_win_id: u32 }
     PopupCreate {
@@ -546,6 +547,9 @@ pub struct WlClient {
     pub xdg_outputs: Vec<(u32, u32)>    // (id, version)
     pub keyboards: Vec<u32>
     pub pointers: Vec<u32>
+    pub touches: Vec<u32>
+    pub seats: Vec<u32>
+    pub seat_ver: u32               // decides which wl_pointer events it understands
     pub data_devices: Vec<u32>
     pub ctrl_devices: Vec<u32>
     pub data_sources: Vec<DataSourceRecord>
@@ -569,6 +573,8 @@ pub struct WlClient {
     pub regions: Vec<RegionRecord>
     pub virtual_keyboards: Vec<VirtualKeyboardRecord>
     pub keymap_uploads: u32
+    /// `axis_source` of the virtual pointer frame being received.
+    pub vptr_source: u32
     pub keymap: u64                 // which keymap its keyboards last received (KEYMAP_UNKNOWN = send it again)
     pub dmabuf_formats: Vec<(u32, u64)>
 }
@@ -593,6 +599,9 @@ pub fn WlClient.new(id: u32, raw_fd: i32, pid: i32) -> WlClient {
         xdg_outputs: Vec.new()
         keyboards: Vec.new()
         pointers: Vec.new()
+        touches: Vec.new()
+        seats: Vec.new()
+        seat_ver: 9u32
         data_devices: Vec.new()
         ctrl_devices: Vec.new()
         data_sources: Vec.new()
@@ -618,6 +627,7 @@ pub fn WlClient.new(id: u32, raw_fd: i32, pid: i32) -> WlClient {
         regions: Vec.new()
         virtual_keyboards: Vec.new()
         keymap_uploads: 0u32
+        vptr_source: 0u32
         keymap: 0u64
         dmabuf_formats: cpu_dmabuf_formats()
     }
@@ -691,6 +701,7 @@ priv struct ServerCounters {
     ctm_owner_cid: u32
     advertise_dmabuf: bool
     advertise_syncobj: bool
+    has_touch: bool
 }
 
 priv fn ServerCounters.bump_serial(mut sc: ServerCounters) -> u32 {
@@ -769,6 +780,7 @@ pub struct WlServer {
     pub next_serial: u32
     pub focused_win: u32
     pub focused_client_id: u32
+    pub has_touch: bool
     pub kbd_depressed: u32          // current modifiers, sent to whichever client gains focus
     pub kbd_locked: u32
     pub keymap: u64                 // keymap of the keys being sent (0 = the hardware keyboard's)
@@ -866,6 +878,7 @@ pub fn WlServer.create(
         focused_win: 0u32
         focused_client_id: 0u32
         keymap: 0u64
+        has_touch: false
         kbd_depressed: 0u32
         kbd_locked: 0u32
         focused_surface_id: 0u32
@@ -913,6 +926,7 @@ pub fn WlServer.dummy_for_test(width: i32, height: i32) -> WlServer {
         focused_win: 0u32
         focused_client_id: 0u32
         keymap: 0u64
+        has_touch: false
         kbd_depressed: 0u32
         kbd_locked: 0u32
         focused_surface_id: 0u32
@@ -1028,6 +1042,8 @@ priv fn drop_id(mut ids: Vec<u32>, id: u32) {
 priv fn send_delete_id(mut c: WlClient, obj_id: u32) {
     drop_id(mut c.pointers, obj_id)
     drop_id(mut c.keyboards, obj_id)
+    drop_id(mut c.touches, obj_id)
+    drop_id(mut c.seats, obj_id)
     drop_id(mut c.outputs, obj_id)
     for i in 0..c.xdg_outputs.len() {
         let (id, _) = c.xdg_outputs[i]
@@ -1336,8 +1352,10 @@ priv fn dispatch_registry(
     else if name == GLOBAL_XDG_WM_BASE { c.objects.insert(new_id, .XdgWmBase) }
     else if name == GLOBAL_SEAT {
         c.objects.insert(new_id, .Seat)
+        c.seats.push(new_id)
+        c.seat_ver = ver
         let hc = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 0u16)
-        c.out_buf.push_u32_le(3u32) // pointer | keyboard
+        c.out_buf.push_u32_le(if sc.has_touch { 7u32 } else { 3u32 }) // pointer | keyboard | touch
         osmund_wm.wl_wire.finish_msg(mut c.out_buf, hc, 0u16)
         if ver >= 2u32 {
             let hn = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 1u16)
@@ -2079,7 +2097,10 @@ priv fn dispatch_seat(mut c: WlClient, sc: ServerCounters, obj_id: u32, opcode: 
             osmund_wm.wl_wire.finish_msg(mut c.out_buf, hr, 5u16)
         }
     } else if opcode == 2u16 {
-        if r.u32(payload) is .Some(tid) { c.objects.insert(tid, .GenericObj) }
+        if r.u32(payload) is .Some(tid) {
+            c.objects.insert(tid, .GenericObj)
+            c.touches.push(tid)
+        }
     } else if opcode == 3u16 {
         let _ = c.objects.remove(obj_id)
         send_delete_id(mut c, obj_id)
@@ -2917,7 +2938,20 @@ priv fn dispatch_xdg_and_ext(
                 let btn = r.u32(payload) ?? 272u32
                 let st = r.u32(payload) ?? 0u32
                 actions.push(.VirtualPointerButton { button: btn, pressed: st != 0u32 })
+            } else if opcode == 3u16 || opcode == 6u16 || opcode == 7u16 {
+                // axis(time, axis, value), axis_stop(time, axis), axis_discrete(time, axis, value, steps)
+                let _ = r.u32(payload)
+                let axis = r.u32(payload) ?? 0u32
+                let value = r.i32(payload) ?? 0i32
+                let steps = r.i32(payload) ?? 0i32
+                if axis > 1u32 { return }
+                let v120 = if opcode == 7u16 { std.num.clamp(steps, -1000i32, 1000i32) * 120i32 } else { 0i32 }
+                actions.push(.VirtualPointerScroll { axis: axis, value_q8: value, v120: v120, source: c.vptr_source, stop: opcode == 6u16 })
+            } else if opcode == 4u16 {
+                c.vptr_source = 0u32
             } else if opcode == 5u16 {
+                c.vptr_source = std.num.min(r.u32(payload) ?? 0u32, 3u32)
+            } else if opcode == 8u16 {
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
             }
@@ -4869,6 +4903,7 @@ priv fn WlServer.counters(s: WlServer) -> ServerCounters {
         ctm_owner_cid: s.ctm_owner_client_id
         advertise_dmabuf: s.experimental_dmabuf
         advertise_syncobj: s.experimental_dmabuf && s.explicit_sync
+        has_touch: s.has_touch
     }
 }
 
@@ -5554,8 +5589,7 @@ pub fn WlServer.send_pointer_motion_surface(
                     s.clients[ci].out_buf.push_u32_le(ser)
                     s.clients[ci].out_buf.push_u32_le(prev_sid)
                     osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hl, 1u16)
-                    let hf = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, pid, 5u16)
-                    osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hf, 5u16)
+                    pointer_frame(mut s.clients[ci], pid)
                 }
                 flush_client_out(mut s.clients[ci])
             }
@@ -5570,8 +5604,7 @@ pub fn WlServer.send_pointer_motion_surface(
                     s.clients[ci].out_buf.push_u32_le(fx)
                     s.clients[ci].out_buf.push_u32_le(fy)
                     osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, he, 0u16)
-                    let hf = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, pid, 5u16)
-                    osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hf, 5u16)
+                    pointer_frame(mut s.clients[ci], pid)
                 }
                 flush_client_out(mut s.clients[ci])
             }
@@ -5587,8 +5620,7 @@ pub fn WlServer.send_pointer_motion_surface(
         s.clients[ci].out_buf.push_u32_le(fx)
         s.clients[ci].out_buf.push_u32_le(fy)
         osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hm, 2u16)
-        let hf = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, pid, 5u16)
-        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hf, 5u16)
+        pointer_frame(mut s.clients[ci], pid)
     }
     flush_client_out(mut s.clients[ci])
 }
@@ -5617,8 +5649,7 @@ pub fn WlServer.send_pointer_button_client(mut s: WlServer, client_id: u32, time
         s.clients[ci].out_buf.push_u32_le(button)
         s.clients[ci].out_buf.push_u32_le(st)
         osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hb, 3u16)
-        let hf = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, pid, 5u16)
-        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hf, 5u16)
+        pointer_frame(mut s.clients[ci], pid)
     }
     flush_client_out(mut s.clients[ci])
 }
@@ -5627,6 +5658,116 @@ pub fn WlServer.send_pointer_button(mut s: WlServer, win_id: u32, time_ms: u32, 
     if win_id == 0u32 { return }
     if s.win_to_client.lookup(win_id) is .Some(cid) {
         s.send_pointer_button_client(cid, time_ms, button, pressed)
+    }
+}
+
+/// `wl_pointer.frame`. Clients that bound an older seat do not know it, and libwayland would end their connection.
+priv fn pointer_frame(mut c: WlClient, pid: u32) {
+    if c.seat_ver < 5u32 { return }
+    let h = osmund_wm.wl_wire.begin_msg(mut c.out_buf, pid, 5u16)
+    osmund_wm.wl_wire.finish_msg(mut c.out_buf, h, 5u16)
+}
+
+priv fn pointer_msg2(mut c: WlClient, pid: u32, opcode: u16, a: u32, b: u32) {
+    let h = osmund_wm.wl_wire.begin_msg(mut c.out_buf, pid, opcode)
+    c.out_buf.push_u32_le(a)
+    c.out_buf.push_u32_le(b)
+    osmund_wm.wl_wire.finish_msg(mut c.out_buf, h, opcode)
+}
+
+/// Scrolls whatever the pointer is over. `v120`: wheel steps in 120ths; `stop`: the fingers left the touchpad.
+pub fn WlServer.send_scroll(mut s: WlServer, time_ms: u32, axis: u32, value_q8: i32, v120: i32, source: u32, stop: bool) needs { osmund_wm.os_unix.PosixScm } {
+    let .Some(ci) = s.find_client_idx_by_id(s.pointer_client_id) else { return }
+    let ver = s.clients[ci].seat_ver
+    for pi in 0..s.clients[ci].pointers.len() {
+        let pid = s.clients[ci].pointers[pi]
+        if ver >= 5u32 {
+            let hs = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, pid, 6u16)
+            s.clients[ci].out_buf.push_u32_le(source)
+            osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hs, 6u16)
+        }
+        if stop {
+            if ver >= 5u32 { pointer_msg2(mut s.clients[ci], pid, 7u16, time_ms, axis) }
+        } else {
+            if v120 != 0i32 && ver >= 8u32 { pointer_msg2(mut s.clients[ci], pid, 9u16, axis, v120.to_u32()) }
+            else if v120 / 120i32 != 0i32 && ver >= 5u32 { pointer_msg2(mut s.clients[ci], pid, 8u16, axis, (v120 / 120i32).to_u32()) }
+            let ha = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, pid, 4u16)
+            s.clients[ci].out_buf.push_u32_le(time_ms)
+            s.clients[ci].out_buf.push_u32_le(axis)
+            s.clients[ci].out_buf.push_u32_le(value_q8.to_u32())
+            osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, ha, 4u16)
+        }
+        pointer_frame(mut s.clients[ci], pid)
+    }
+    flush_client_out(mut s.clients[ci])
+}
+
+/// Announces whether there is a touchscreen, to clients that are already running too.
+pub fn WlServer.set_touch_capability(mut s: WlServer, on: bool) {
+    if s.has_touch == on { return }
+    s.has_touch = on
+    for ci in 0..s.clients.len() {
+        for si in 0..s.clients[ci].seats.len() {
+            let h = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, s.clients[ci].seats[si], 0u16)
+            s.clients[ci].out_buf.push_u32_le(if on { 7u32 } else { 3u32 })
+            osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h, 0u16)
+        }
+    }
+}
+
+pub fn WlServer.client_has_touch(s: WlServer, client_id: u32) -> bool {
+    if s.find_client_idx_by_id(client_id) is .Some(ci) { s.clients[ci].touches.len() > 0u64 } else { false }
+}
+
+/// `wl_touch.down`; coordinates are surface-local 24.8.
+pub fn WlServer.send_touch_down(mut s: WlServer, client_id: u32, surface_id: u32, time_ms: u32, slot: u32, x_q8: i32, y_q8: i32) {
+    let .Some(ci) = s.find_client_idx_by_id(client_id) else { return }
+    let ser = s.next_serial
+    s.next_serial += 1u32
+    for i in 0..s.clients[ci].touches.len() {
+        let h = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, s.clients[ci].touches[i], 0u16)
+        s.clients[ci].out_buf.push_u32_le(ser)
+        s.clients[ci].out_buf.push_u32_le(time_ms)
+        s.clients[ci].out_buf.push_u32_le(surface_id)
+        s.clients[ci].out_buf.push_u32_le(slot)
+        s.clients[ci].out_buf.push_u32_le(x_q8.to_u32())
+        s.clients[ci].out_buf.push_u32_le(y_q8.to_u32())
+        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h, 0u16)
+    }
+}
+
+pub fn WlServer.send_touch_motion(mut s: WlServer, client_id: u32, time_ms: u32, slot: u32, x_q8: i32, y_q8: i32) {
+    let .Some(ci) = s.find_client_idx_by_id(client_id) else { return }
+    for i in 0..s.clients[ci].touches.len() {
+        let h = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, s.clients[ci].touches[i], 2u16)
+        s.clients[ci].out_buf.push_u32_le(time_ms)
+        s.clients[ci].out_buf.push_u32_le(slot)
+        s.clients[ci].out_buf.push_u32_le(x_q8.to_u32())
+        s.clients[ci].out_buf.push_u32_le(y_q8.to_u32())
+        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h, 2u16)
+    }
+}
+
+pub fn WlServer.send_touch_up(mut s: WlServer, client_id: u32, time_ms: u32, slot: u32) {
+    let .Some(ci) = s.find_client_idx_by_id(client_id) else { return }
+    let ser = s.next_serial
+    s.next_serial += 1u32
+    for i in 0..s.clients[ci].touches.len() {
+        let h = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, s.clients[ci].touches[i], 1u16)
+        s.clients[ci].out_buf.push_u32_le(ser)
+        s.clients[ci].out_buf.push_u32_le(time_ms)
+        s.clients[ci].out_buf.push_u32_le(slot)
+        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h, 1u16)
+    }
+}
+
+/// `frame` (3) after a group of touch events, or `cancel` (4).
+pub fn WlServer.send_touch_end(mut s: WlServer, client_id: u32, cancel: bool) {
+    let .Some(ci) = s.find_client_idx_by_id(client_id) else { return }
+    let op = if cancel { 4u16 } else { 3u16 }
+    for i in 0..s.clients[ci].touches.len() {
+        let h = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, s.clients[ci].touches[i], op)
+        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h, op)
     }
 }
 
@@ -5640,8 +5781,7 @@ pub fn WlServer.send_pointer_axis(mut s: WlServer, win_id: u32, time_ms: u32, ax
         s.clients[ci].out_buf.push_u32_le(axis)
         s.clients[ci].out_buf.push_u32_le(value_256.to_u32())
         osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, ha, 4u16)
-        let hf = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, pid, 5u16)
-        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hf, 5u16)
+        pointer_frame(mut s.clients[ci], pid)
     }
     flush_client_out(mut s.clients[ci])
 }
@@ -5948,7 +6088,7 @@ test "wl_subsurface synced vs desynced commit semantics, place_above/below, and 
     let sc = ServerCounters {
         next_win_id: 1u32, next_serial: 1u32, width: 1920i32, height: 1080i32
         scale_120: 180u32, repeat_rate: 25i32, repeat_delay: 600i32
-        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: false, advertise_syncobj: false
+        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: false, advertise_syncobj: false, has_touch: false
     }
     let actions: Vec<WlAction> = Vec.new()
     let empty_mimes: [str; 0] = []
@@ -6052,7 +6192,7 @@ test "xdg_positioner, xdg_popup, and wl_data_device start_drag wire protocol sta
     let sc = ServerCounters {
         next_win_id: 1u32, next_serial: 10u32, width: 1920i32, height: 1080i32
         scale_120: 120u32, repeat_rate: 25i32, repeat_delay: 600i32
-        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: false, advertise_syncobj: false
+        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: false, advertise_syncobj: false, has_touch: false
     }
     let actions: Vec<WlAction> = Vec.new()
     let empty_mimes: [str; 0] = []
@@ -6146,7 +6286,7 @@ test "Milestones 13-20 protocols: 64 globals, zwp_linux_dmabuf_v1, syncobj, tear
     let sc = ServerCounters {
         next_win_id: 1u32, next_serial: 1u32, width: 1920i32, height: 1080i32
         scale_120: 120u32, repeat_rate: 40i32, repeat_delay: 250i32
-        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: true, advertise_syncobj: false
+        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: true, advertise_syncobj: false, has_touch: false
     }
     let actions: Vec<WlAction> = Vec.new()
     let empty_mimes: [str; 0] = []
@@ -6262,7 +6402,7 @@ test "Milestone 20: all 12 new Wayland protocols & 4 bumped versions (64 globals
     let sc = ServerCounters {
         next_win_id: 1u32, next_serial: 1u32, width: 1920i32, height: 1080i32
         scale_120: 120u32, repeat_rate: 40i32, repeat_delay: 250i32
-        session_locked: true, ctm_owner_cid: 0u32, advertise_dmabuf: true, advertise_syncobj: false
+        session_locked: true, ctm_owner_cid: 0u32, advertise_dmabuf: true, advertise_syncobj: false, has_touch: false
     }
     let actions: Vec<WlAction> = Vec.new()
     let empty_mimes: [str; 0] = []
@@ -6475,7 +6615,7 @@ test "a released keyboard or pointer id is forgotten, and a destroyed surface le
     let empty: [u8; 0] = []
     let sc = ServerCounters {
         next_win_id: 1u32, next_serial: 1u32, width: 100i32, height: 100i32, scale_120: 120u32, repeat_rate: 25i32, repeat_delay: 600i32
-        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: false, advertise_syncobj: false
+        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: false, advertise_syncobj: false, has_touch: false
     }
     let actions: Vec<WlAction> = Vec.new()
     dispatch_compositor(mut c, 0u16, id)
