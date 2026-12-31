@@ -181,6 +181,18 @@ class VM:
         # The shell echoes the line: the quotes keep the echo from looking like the markers
         self.tty.sendall(f"echo 'BE''GIN{self.n}'; {script}; echo 'E''ND{self.n}'\n".encode())
 
+    def serial_so_far(self) -> str:
+        """What the machine has answered, finished or not."""
+        self.tty.settimeout(1)
+        out = b""
+        try:
+            while chunk := self.tty.recv(65536):
+                out += chunk
+        except TimeoutError:
+            pass
+        self.tty.settimeout(20)
+        return out.decode(errors="replace")
+
     def serial_result(self) -> str:
         out = b""
         while f"END{self.n}".encode() not in out:
