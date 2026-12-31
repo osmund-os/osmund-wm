@@ -42,6 +42,7 @@ uint32_t osw_win_get_visual_rect(uint64_t hwnd_raw, int32_t *out, size_t out_len
     (void)hwnd_raw; (void)out; (void)out_len; return 0u;
 }
 void osw_win_unmaximize(uint64_t hwnd_raw) { (void)hwnd_raw; }
+void osw_win_set_overlay_pipe(const uint8_t *name, size_t len) { (void)name; (void)len; }
 void osw_win_qs_post(uint32_t slot, const uint8_t *data, size_t len) { (void)slot; (void)data; (void)len; }
 uint32_t osw_win_get_dpi_for_window(uint64_t hwnd_raw) { (void)hwnd_raw; return 96u; }
 

@@ -55,6 +55,7 @@ pub extern service Win32Platform {
     fn poll_drag(mut hwnd_out: u64, mut out: [i32]) -> u32 = "osw_win_poll_drag"
     fn get_visual_rect(hwnd: u64, mut out: [i32]) -> u32 = "osw_win_get_visual_rect"
     fn unmaximize(hwnd: u64) = "osw_win_unmaximize"
+    fn set_overlay_pipe(name: [u8]) = "osw_win_set_overlay_pipe"
     fn qs_post(slot: u32, data: [u8]) = "osw_win_qs_post"
     fn get_dpi_for_window(hwnd: u64) -> u32 = "osw_win_get_dpi_for_window"
 }
@@ -424,21 +425,12 @@ priv fn WinCompositor.reconcile_layout(mut c: WinCompositor) needs { Win32Platfo
 
 /// Reads what the user picked in the OSmund menu: edge snapping and the window layout.
 priv fn WinCompositor.load_window_prefs(mut c: WinCompositor) needs { std.sys.Fs } {
-    let dirs: [str; 2] = ["${c.home_dir}/.config/osmund", "${c.home_dir}/.config/obuntu"]
-    for i in 0..dirs.len() {
-        if read_text_or_empty("${dirs[i]}/window-gestures.json") is .Some(t) {
-            let flat = t.replace(" ", "")
-            if flat.contains("\"edge_snap\":false") { c.config.aero_snap_enabled = false }
-            break
-        }
+    let dir = "${c.home_dir}/.config/osmund"
+    if read_text_or_empty("$dir/window-gestures.json") is .Some(g) {
+        if g.replace(" ", "").contains("\"edge_snap\":false") { c.config.aero_snap_enabled = false }
     }
-    for i in 0..dirs.len() {
-        if read_text_or_empty("${dirs[i]}/window-layout.conf") is .Some(t) {
-            if menu_layout(t) is .Some(name) {
-                c.config.layout_name = name
-                break
-            }
-        }
+    if read_text_or_empty("$dir/window-layout.conf") is .Some(t) {
+        if menu_layout(t) is .Some(name) { c.config.layout_name = name }
     }
 }
 
@@ -448,13 +440,13 @@ priv fn read_text_or_empty(p: str) -> Option<str> needs { std.sys.Fs } {
     try { .Some(std.sys.Fs.read_text(p)?) } catch { _ => .None }
 }
 
-/// `# obuntu-layout: <name>` is written by the menu. Layout packages rewrite the file without it,
+/// `# osmund-layout: <name>` is written by the menu. Layout packages rewrite the file without it,
 /// so an older menu pick never overrides a package chosen later.
 priv fn menu_layout(text: str) -> Option<str> {
     let lines = text.split("\n")
     for i in 0..lines.len() {
         let l = lines[i].trim()
-        if !l.starts_with("# obuntu-layout:") { continue }
+        if !l.starts_with("# osmund-layout:") { continue }
         let v = l[16u64..l.len()].trim()
         if v == "tiling" { return .Some("dwindle") }
         if v == "stacked" { return .Some("master") }
@@ -1443,6 +1435,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let theme = osmund_wm_core.theme.ThemeKind.AdmiraltyDark
     let cfg_path = ""
     let port: u16 = 0u16
+    let overlay_pipe = ""
     let dry_run = false
     let oneshot = false
     let enable_mcp = false
@@ -1462,6 +1455,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         } else if a == "--port" && i + 1u64 < args.len() {
             i += 1u64
             port = (std.num.parse_u64(args[i]) ?? 0u64).to_u16()
+        } else if a == "--overlay-pipe" && i + 1u64 < args.len() {
+            i += 1u64
+            overlay_pipe = args[i].clone()
         } else if a == "--dry-run" {
             dry_run = true
         } else if a == "--oneshot" {
@@ -1502,6 +1498,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
 
     provide { Win32Platform } {
         Win32Platform.install_ctrl_handler()
+        if !overlay_pipe.is_empty() {
+            let pipe_raw: [u8] = overlay_pipe
+            Win32Platform.set_overlay_pipe(pipe_raw)
+        }
         let comp = WinCompositor.new(move hcfg, cfg_path, home, dry_run)
         comp.refresh_monitors()
         comp.load_window_prefs()
@@ -2178,8 +2178,8 @@ priv fn write_test_pref(name: str, text: str) -> bool needs { std.sys.Fs } {
     let b: Vec<u8> = Vec.with_capacity(raw.len())
     for i in 0..raw.len() { b.push(raw[i]) }
     try {
-        std.sys.Fs.make_dir_all("/home/winprefs/.config/obuntu")?
-        std.sys.Fs.write("/home/winprefs/.config/obuntu/$name", b)?
+        std.sys.Fs.make_dir_all("/home/winprefs/.config/osmund")?
+        std.sys.Fs.write("/home/winprefs/.config/osmund/$name", b)?
         true
     } catch { _ => false }
 }
@@ -2213,7 +2213,7 @@ test "Changing layout applies to open windows, and the menu's choice survives a 
             assert !comp.windows[0u64].floating && comp.ws_trees[ws].window_count == 1u32
             assert comp.windows[1u64].floating
 
-            assert write_test_pref("window-layout.conf", "# obuntu-layout: morphglass\ngeneral {\n    layout = floating\n}\n")
+            assert write_test_pref("window-layout.conf", "# osmund-layout: morphglass\ngeneral {\n    layout = floating\n}\n")
             assert write_test_pref("window-gestures.json", "{\n  \"shake_minimize\": true,\n  \"edge_snap\": false\n}")
             assert comp.handle_ipc("reload") == "ok"
             assert comp.config.layout_name == "morphglass" && !comp.config.aero_snap_enabled

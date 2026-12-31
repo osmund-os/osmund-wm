@@ -159,18 +159,19 @@ void osw_win_unmaximize(uint64_t hwnd_raw) {
     if (IsWindow(hwnd) && IsZoomed(hwnd)) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 }
 
-/* ---------------- Overlay updates to the shell (`\\.\pipe\obuntu-qs-ipc`) ----------------
+/* ---------------- Overlay updates to the shell (named pipe, see `--overlay-pipe`) ----------------
  * Sent from a worker so a slow shell can never stall window management. One slot per overlay,
  * latest message wins. */
 #define OSW_QS_SLOTS 2u
 #define OSW_QS_CAP 8192u
 static SRWLOCK g_qs_lock = SRWLOCK_INIT;
 static HANDLE g_qs_event = NULL;
+static wchar_t g_qs_pipe[96] = L"\\\\.\\pipe\\osmund-qs-ipc";
 static char g_qs_msg[OSW_QS_SLOTS][OSW_QS_CAP];
 static DWORD g_qs_len[OSW_QS_SLOTS];
 
 static void qs_send(const char *msg, DWORD len) {
-    HANDLE h = CreateFileW(L"\\\\.\\pipe\\obuntu-qs-ipc", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE h = CreateFileW(g_qs_pipe, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) return;
     DWORD n = 0;
     char reply[512];
@@ -192,6 +193,21 @@ static DWORD WINAPI qs_worker(LPVOID arg) {
             if (len) qs_send(local, len);
         }
     }
+}
+
+/* Call before the first post. Letters, digits, '-', '_' and '.' only, so it can only name a local pipe. */
+void osw_win_set_overlay_pipe(const uint8_t *name, size_t len) {
+    static const wchar_t prefix[] = L"\\\\.\\pipe\\";
+    size_t base = sizeof(prefix) / sizeof(prefix[0]) - 1u;
+    if (!name || len == 0u || len > 64u) return;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '-' || c == '_' || c == '.')) return;
+    }
+    memcpy(g_qs_pipe, prefix, base * sizeof(wchar_t));
+    for (size_t i = 0; i < len; i++) g_qs_pipe[base + i] = (wchar_t)name[i];
+    g_qs_pipe[base + len] = L'\0';
 }
 
 void osw_win_qs_post(uint32_t slot, const uint8_t *data, size_t len) {
