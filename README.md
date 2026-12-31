@@ -1,12 +1,12 @@
 # `osmund-wm` — Hyprland 0.53 Port in Zero-Unsafe Bloodlang + Thin C OS Shims (Linux & Windows)
 
-**`osmund-wm`** is the official window manager of **[OSmund](https://osmund.uk)** ([`osmund-os/osmund`](https://github.com/osmund-os/osmund)) — a standalone Hyprland 0.53.x port built with a **pure zero-`unsafe` Bloodlang (`v0.0.26`) core** (`wm_core`, `wm`, `wm_win`, `wm_mcp`, `25,663` LOC) paired with **thin C OS/kernel-UAPI shims** (`1,645` LOC C total for Linux POSIX/DRM/evdev/DMABUF, Win32/DWM, and MCP AF_UNIX/TCP), running natively on **BOTH Linux AND Windows 10/11** from a single shared pure-Bloodlang engine (`wm_core`) with **zero third-party shared libraries**.
+**`osmund-wm`** is the official window manager of **[OSmund](https://osmund.uk)** ([`osmund-os/osmund`](https://github.com/osmund-os/osmund)) — a standalone Hyprland 0.53.x port built with a **pure zero-`unsafe` Bloodlang (`v0.0.26`) core** (`wm_core`, `wm`, `wm_win`, `wm_mcp`, `28,227` LOC including tests) paired with **thin C OS/kernel-UAPI shims** (`1,705` LOC C total for Linux POSIX/DRM/evdev/DMABUF, Win32/DWM, and MCP AF_UNIX/TCP), running natively on **BOTH Linux AND Windows 10/11** from a single shared pure-Bloodlang engine (`wm_core`) with **zero third-party shared libraries**.
 
 - **Website:** <https://osmund.uk>
 - **Standalone Repository:** <https://github.com/osmund-os/osmund-wm>
 - **Canonical Config Paths (`--config auto`):** `~/.config/osmund/wm.conf` → `~/.config/osmund/hyprland.conf` → `/usr/share/osmund/hypr/hyprland.conf` → `~/.config/hypr/hyprland.conf` (1-to-1 Hyprland fallback)
 
-> **Low footprint ≠ slow:** By eliminating third-party C++ runtime stacks, hidden GC pauses, and redundant memory copies, `osmund-wm` ships as a **1.10 MiB (`1.15 MB`, `--opt z`) / 1.69 MiB (`1.77 MB`, `--opt 3`)** Linux binary (`libc.so.6` + `ld-linux` only) and **515 KB (`--opt z`) / 735 KB (`--opt 3`)** Windows binary, with **0.00% idle CPU**, **1.57–1.93 MiB idle PSS** (`1.82–1.93 MiB` with full 12-file / 224-bind `--config auto`), **~3.11 ms wall (`813 µs` internal) cold start**, **~1.10× comparable-payload median IPC speedup** vs live Hyprland 0.53.3, **63 default Wayland globals (`65` with `--experimental-dmabuf`)**, and **37 opt-in MCP tools / 11 resources**.
+> **Low footprint ≠ slow:** By eliminating third-party C++ runtime stacks, hidden GC pauses, and redundant memory copies, `osmund-wm` ships as a **1.10 MiB (`1.15 MB`, `--opt z`) / 1.69 MiB (`1.77 MB`, `--opt 3`)** Linux binary (`libc.so.6` + `ld-linux` only) and **515 KB (`--opt z`) / 735 KB (`--opt 3`)** Windows binary, with **0.00% idle CPU**, **1.57–1.93 MiB idle PSS** (`1.82–1.93 MiB` with full 12-file / 224-bind `--config auto`), **~3.11 ms wall (`813 µs` internal) cold start**, **1.08×–1.30× comparable-payload median IPC speedup (3 runs)** vs live Hyprland 0.53.3, **64 default Wayland globals (`62` with `--no-dmabuf`)**, and **37 opt-in MCP tools / 11 resources**.
 
 ---
 
@@ -16,7 +16,7 @@ Measured on **Ubuntu 26.04 LTS (`x86_64` AVX2)** against live system **Hyprland 
 
 | Metric | Live Hyprland 0.53.3 (Linux C++) | `osmund-wm` (Linux, Bloodlang + C UAPI) | `osmund-wm-win.exe` (Windows 11, Bloodlang + Win32 C) | Why It Matters |
 | --- | ---: | ---: | ---: | --- |
-| **Unsafe Bloodlang (`std.Unsafe`)** | C++ manual pointers | **0** (CI-enforced; thin ~863 LOC C UAPI shim) | **0** (CI-enforced; thin ~492 LOC Win32 C shim) | Memory & FD safety in all WM/protocol logic |
+| **Unsafe Bloodlang (`std.Unsafe`)** | C++ manual pointers | **0** (CI-enforced; thin ~923 LOC C UAPI shim) | **0** (CI-enforced; thin ~492 LOC Win32 C shim) | Memory & FD safety in all WM/protocol logic |
 | **Third-party shared libs / DLLs** | **135** libs | **0** (`libc.so.6` + `ld-linux` only) | **0** (Windows OS + CRT DLLs only) | Zero dependency bloat / instant load |
 | **WM binary (`--opt z` / `--opt 3`)** | **9.97 MiB** | **1.10 MiB (`1.15 MB`, `--opt z`)** / **1.69 MiB (`1.77 MB`, `--opt 3`)** | **515 KB** / **735 KB** | **5.9× – 9.1× smaller (Linux)** |
 | **MCP server binary (37 tools / 11 res)** | N/A | **790.4 KB** (`0.77 MiB`) | **680.5 KB** | Native Bloodlang `mcp.stdio` + C IPC shim |
@@ -75,12 +75,12 @@ Every push and pull request runs a full **Dual-OS CI/CD pipeline**:
 
 ## Architecture
 
-**Pure zero-`unsafe` Bloodlang core (`~25.6K LOC` across `wm_core`, `wm`, `wm_win`, `wm_mcp`) + thin C OS/kernel-UAPI shims (`~1.6K LOC` C total, zero third-party libraries):**
+**Pure zero-`unsafe` Bloodlang core (`~28.2K LOC` across `wm_core`, `wm`, `wm_win`, `wm_mcp`) + thin C OS/kernel-UAPI shims (`~1.7K LOC` C total, zero third-party libraries):**
 
 | Package | Bloodlang Core (0 `std.Unsafe`) | Thin C OS / Kernel-UAPI Shim |
 | --- | --- | --- |
 | [`wm_core`](wm_core/package.blood) | 100% OS-agnostic pure safe Bloodlang engine (`layout`, `layout_preset`, `morphglass`, `safe_area`, `semantic`, `ai_diagnostics`, `backdrop_blur`, `pipeline`, `headless_harness`, `regex`, `hypr_config`, `mods`, `theme`, `anim`, `input`, `input_stack`, `dmabuf`, `surface_tree`, `protocols_live`, `effects`, `plugin_host`, `xwayland`, `render`). | None (pure Bloodlang) |
-| [`wm`](wm/package.blood) | Linux Wayland/DRM/evdev compositor (`osmund-wm`), **64 default (`62` with `--no-dmabuf`)** Wayland globals (full live protocols + lightweight compatibility globals), `/usr/bin/hyprctl` (18/18 JSON queries) & `.socket2.sock`, nested Wayland backend. | [`wm/csrc/scm_rights.c`](wm/csrc/scm_rights.c) (~863 LOC): POSIX `SCM_RIGHTS` / `SO_PEERCRED` / `memfd` / `getpid`, Linux DRM/KMS & linear DMABUF `mmap` ioctls, `/dev/input/event*` evdev, detached `fork`/`exec` (`libc.so.6` only). |
+| [`wm`](wm/package.blood) | Linux Wayland/DRM/evdev compositor (`osmund-wm`), **64 default (`62` with `--no-dmabuf`)** Wayland globals (full live protocols + lightweight compatibility globals), `/usr/bin/hyprctl` (18/18 JSON queries) & `.socket2.sock`, nested Wayland backend. | [`wm/csrc/scm_rights.c`](wm/csrc/scm_rights.c) (~923 LOC): POSIX `SCM_RIGHTS` / `SO_PEERCRED` / `memfd` / `getpid`, Linux DRM/KMS & linear DMABUF `mmap` ioctls, `/dev/input/event*` evdev, detached `fork`/`exec` (`libc.so.6` only). |
 | [`wm_win`](wm_win/package.blood) | Windows 10/11 native Win32 + DWM + Winsock2 compositor (`osmund-wm-win.exe`), Super-key hotkeys, TCP IPC. | [`wm_win/csrc/win32_wm.c`](wm_win/csrc/win32_wm.c) (~492 LOC) + Linux test stub [`win32_stub.c`](wm_win/csrc/win32_stub.c) (~163 LOC): Win32 `EnumWindows`/`SetWindowPos`/`RegisterHotKey`, DWM borders, Winsock2 loopback. |
 | [`wm_mcp`](wm_mcp/package.blood) | Cross-platform first-party Bloodlang MCP server (`osmund-wm-mcp` / `osmund-wm-mcp.exe`, **37** tools, **11** resources, strictly opt-in). | [`wm_mcp/csrc/ipc_client.c`](wm_mcp/csrc/ipc_client.c) (~127 LOC): POSIX `AF_UNIX` & Windows Winsock2 TCP IPC client transport. |
 

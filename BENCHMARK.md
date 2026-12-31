@@ -8,12 +8,12 @@ Measured on **Ubuntu 26.04 LTS (`x86_64` AVX2)** against live system **Hyprland 
 
 | Metric | Live Hyprland 0.53.3 (C++ / Aquamarine) | `osmund-wm` v2.0.0 (Bloodlang `v0.0.26` + C UAPI) | Notes |
 | --- | ---: | ---: | --- |
-| **Unsafe Bloodlang (`std.Unsafe`)** | C++ manual pointers | **0** (CI-enforced; `25,663` Blood LOC + `1,645` C shim LOC) | Pure safe Bloodlang core + thin OS shims |
+| **Unsafe Bloodlang (`std.Unsafe`)** | C++ manual pointers | **0** (CI-enforced; `28,227` Blood LOC including tests + `1,705` C shim LOC) | Pure safe Bloodlang core + thin OS shims |
 | **Binary size** | **9.97 MiB** | **1.10 MiB (`1.15 MB`, `--opt z`)** / **1.69 MiB (`1.77 MB`, `--opt 3`)** | **5.9× – 9.1× smaller** |
 | **MCP server binary** | N/A | **790.4 KB (`0.77 MiB`)** (`osmund-wm-mcp`, 37 tools / 11 resources) | Opt-in default OFF (`osmund-wm mcp` exec handoff) |
 | **Shared libraries (`ldd`)** | **135** libs | **2** (`libc.so.6` + `ld-linux-x86-64.so.2`) | **67× fewer deps** |
 | **Wayland globals** | **63** | **64 default (linear dmabuf + `wl_shm`)** / **62 (`--no-dmabuf`)** | `1` missing (`wp_linux_drm_syncobj_manager_v1`, explicit sync) / `0` older versions vs Hyprland 0.53.3 |
-| **`hyprctl` IPC parity & median speedup** | 17/18 (`j/instances` CLI-side) | **18/18** (`11/11` schema checks PASS, **~1.10×–1.65×** comparable-payload median) | Same `--config auto` (12 files, 224 binds) |
+| **`hyprctl` IPC parity & median speedup** | 17/18 (`j/instances` CLI-side) | **18/18** (`11/11` schema checks PASS, **1.08×–1.30×** comparable-payload median) | Same `--config auto` (12 files, 224 binds) |
 | **Cold startup (1080p lazy-FB, 10 runs)** | ~400–1,200+ ms | **3.11 ms wall median** / **813 µs internal** | Sub-millisecond internal boot |
 | **Idle CPU / Active CPU (5-client burst)** | — | **0.00% idle** (1s VFR sleep) / **~10–16% active** | True zero-wakeup idle |
 | **Idle PSS / Private Dirty** | **24.5–140 MiB PSS / 10–94 MiB Dirty** | **1.57–1.93 MiB PSS / 270–367 KB Dirty** (`1.82–1.93 MiB` w/ `--config auto`) | **13× – 75× lower PSS** |
