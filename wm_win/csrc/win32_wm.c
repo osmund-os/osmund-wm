@@ -153,6 +153,19 @@ uint32_t osw_win_get_visual_rect(uint64_t hwnd_raw, int32_t *out, size_t out_len
     return 1u;
 }
 
+/* 0 = closed, 1 = hidden, 2 = on screen, 3 = minimized. */
+uint32_t osw_win_window_state(uint64_t hwnd_raw) {
+    HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
+    if (!IsWindow(hwnd)) return 0u;
+    if (!IsWindowVisible(hwnd)) return 1u;
+    return IsIconic(hwnd) ? 3u : 2u;
+}
+
+void osw_win_set_minimized(uint64_t hwnd_raw, uint32_t minimized) {
+    HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
+    if (IsWindow(hwnd)) ShowWindow(hwnd, minimized ? SW_SHOWMINNOACTIVE : SW_SHOWNOACTIVATE);
+}
+
 /* Windows' own Aero Snap may have maximized the window on drop; a sized rect needs it restored. */
 void osw_win_unmaximize(uint64_t hwnd_raw) {
     HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
