@@ -6683,3 +6683,27 @@ test "keymaps with evdev keycodes are told apart from ones that number their own
     assert !evdev_keycodes("xkb_keycodes { <K1> = 9; }") && !evdev_keycodes("<AE01> = 12;") && !evdev_keycodes("<AE01>")
     assert evdev_keycodes(XKB_KEYMAP_GB)
 }
+
+test "an app gets no keys or modifiers once the keyboard has left it" {
+    provide { std.os.Libc } {
+        provide { osmund_wm.os_unix.PosixScm } {
+            let s = WlServer.dummy_for_test(100i32, 100i32)
+            let c = WlClient.new(3u32, -1i32, 1i32)
+            c.keyboards.push(22u32)
+            s.clients.push(move c)
+            s.set_keyboard_focus_surface(3u32, 30u32, 0u32)
+            let serial = s.next_serial
+            s.send_keyboard_key_client(3u32, 1u32, 30u32, true)
+            s.send_keyboard_modifiers_client(3u32, 4u32, 0u32, 0u32)
+            let while_focused = s.next_serial - serial
+            // The release of Ctrl+Alt+F2 can arrive after another console took the screen
+            s.set_keyboard_focus_surface(0u32, 0u32, 0u32)
+            serial = s.next_serial
+            s.send_keyboard_key_client(3u32, 2u32, 30u32, false)
+            s.send_keyboard_modifiers_client(3u32, 0u32, 0u32, 0u32)
+            let after = s.next_serial - serial
+            s.destroy()
+            assert while_focused == 2u32 && after == 0u32
+        }
+    }
+}
