@@ -123,7 +123,7 @@ class VM:
         if serial:
             self.tty = socket.socket(socket.AF_UNIX)
             self.tty.connect(f"{self.dir}/serial")
-            self.tty.settimeout(10)
+            self.tty.settimeout(20)
         self.qf.readline()
         self.cmd("qmp_capabilities")
         self.wait(lambda: (self.share / "cmd/up").exists(), 180, "the machine to boot")
@@ -175,15 +175,21 @@ class VM:
         self.wait(rc.exists, secs, f"`{script[:60]}`")
         return (self.share / "cmd" / f"{stem}.out").read_text().strip()
 
-    def serial(self, script: str) -> str:
-        """Runs `script` in a shell the test started on /dev/ttyS1."""
+    def serial_start(self, script: str) -> None:
+        """Starts `script` in a shell the test keeps on /dev/ttyS1; `serial_result` waits for it to finish."""
         self.n += 1
         # The shell echoes the line: the quotes keep the echo from looking like the markers
         self.tty.sendall(f"echo 'BE''GIN{self.n}'; {script}; echo 'E''ND{self.n}'\n".encode())
+
+    def serial_result(self) -> str:
         out = b""
         while f"END{self.n}".encode() not in out:
             out += self.tty.recv(65536)
         return out.decode(errors="replace").split(f"BEGIN{self.n}")[-1].split(f"END{self.n}")[0].replace("\r", "").strip()
+
+    def serial(self, script: str) -> str:
+        self.serial_start(script)
+        return self.serial_result()
 
     def keys(self, *chord: str) -> None:
         """Presses a chord on the virtual keyboard, then releases it."""

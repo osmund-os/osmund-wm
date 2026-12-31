@@ -99,11 +99,12 @@ def sleeps_and_wakes() -> None:
         time.sleep(0.5)
         before, after = vm.dir / "before.png", vm.dir / "after.png"
         vm.screenshot(before)
-        vm.run("(sleep 0.3; systemctl suspend) >/dev/null 2>&1 &")
+        # The serial line is off while asleep and loses what is sent to it, so the machine says when it is back
+        vm.serial_start("systemctl suspend; until /run/busybox dmesg | /run/busybox grep -q 'PM: suspend exit'; do /run/busybox sleep 0.1; done")
         status = lambda: vm.cmd("query-status")["return"]["status"]  # noqa: E731
         check("suspends", eventually(lambda: status() == "suspended", 20), status())
         vm.cmd("system_wakeup")
-        vm.serial("true")  # answers once programs run again
+        vm.serial_result()
 
         def same() -> bool:
             vm.screenshot(after)
