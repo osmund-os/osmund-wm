@@ -132,6 +132,34 @@ jobs:
             build/osmund-wm-mcp
           if-no-files-found: error
 
+  arm64:
+    name: Linux arm64 (phone)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Bloodlang v0.0.26 for arm64 (SHA-256 verified)
+        run: |
+          mkdir -p "$HOME/.local/opt/blood-0.0.26"
+          cd "$HOME/.local/opt/blood-0.0.26"
+          curl -fsSL -O https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-arm64.tar.gz
+          curl -fsSL -O https://github.com/anomalyco/blood/releases/download/v0.0.26/SHA256SUMS.txt
+          grep blood-0.0.26-linux-arm64.tar.gz SHA256SUMS.txt | sha256sum -c -
+          tar -xzf blood-0.0.26-linux-arm64.tar.gz
+          echo "$HOME/.local/opt/blood-0.0.26" >> "$GITHUB_PATH"
+      - name: Test and build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+          mkdir -p build
+          blood test wm wm_core --release
+          blood build osmund_wm.main --release --opt 3 -o build/osmund-wm
+          python3 bench/input_e2e.py build/osmund-wm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osmund-wm-linux-arm64
+          path: build/osmund-wm
+          if-no-files-found: error
+
   login:
     name: Login safety (virtual machine)
     runs-on: ubuntu-latest
