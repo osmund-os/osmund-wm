@@ -588,6 +588,11 @@ def bench_real_hyprland_ecosystem() -> dict:
 
             # 6b. Headless virtual-output snapshot, BGRA readback, hitbox, & modular 1:1 layout packages
             if ipc_sock_eco:
+                # The nested window from step 5 has exited, but the compositor may not have handled its disconnect yet.
+                # Let it go first, or the snapshot and the readback capture different frames.
+                deadline = time.perf_counter() + 2.0
+                while json.loads(ipc_send(ipc_sock_eco, "j/clients")) and time.perf_counter() < deadline:
+                    time.sleep(0.02)
                 snap_j = json.loads(ipc_send(ipc_sock_eco, "j/snapshot"))
                 rb_j = json.loads(ipc_send(ipc_sock_eco, "j/readback"))
                 hb_j = json.loads(ipc_send(ipc_sock_eco, "j/hitbox 100 100"))
