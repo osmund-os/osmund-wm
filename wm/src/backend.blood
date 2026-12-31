@@ -482,6 +482,8 @@ pub struct DisplayBackend {
     pub evdev_fds: Vec<i32>
     /// `(major, minor)` of each entry in `evdev_fds`.
     pub evdev_ids: Vec<(u32, u32)>
+    /// Devices that turned out to be of no use, so that a rescan does not open them again.
+    skipped_ids: Vec<(u32, u32)>
     /// Gesture state of each entry in `evdev_fds`.
     pub devices: Vec<osmund_wm_core.input_devices.Device>
     pub settings: osmund_wm_core.input_devices.InputSettings
@@ -511,6 +513,7 @@ pub fn DisplayBackend.headless(width: i32, height: i32) -> DisplayBackend {
         drm_handle: -1i32
         evdev_fds: Vec.new()
         evdev_ids: Vec.new()
+        skipped_ids: Vec.new()
         devices: Vec.new()
         settings: osmund_wm_core.input_devices.InputSettings.default_settings()
         hotplug_fd: -1i32
@@ -536,6 +539,7 @@ pub fn DisplayBackend.open_nested(host_socket_path: str, width: i32, height: i32
             drm_handle: -1i32
             evdev_fds: Vec.new()
         evdev_ids: Vec.new()
+        skipped_ids: Vec.new()
         devices: Vec.new()
         settings: osmund_wm_core.input_devices.InputSettings.default_settings()
         hotplug_fd: -1i32
@@ -597,6 +601,7 @@ pub fn DisplayBackend.open_drm(bus_address: str, session_id: str) -> Option<Disp
         drm_handle: handle
         evdev_fds: Vec.new()
         evdev_ids: Vec.new()
+        skipped_ids: Vec.new()
         devices: Vec.new()
         settings: osmund_wm_core.input_devices.InputSettings.default_settings()
         hotplug_fd: -1i32
@@ -626,6 +631,8 @@ pub fn DisplayBackend.open_drm(bus_address: str, session_id: str) -> Option<Disp
 /// removed devices to `gone_fds` to be deregistered and closed.
 pub fn DisplayBackend.rescan_input(mut b: DisplayBackend, mut new_fds: Vec<i32>, mut gone_fds: Vec<i32>) needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock, std.sys.Fs } {
     osmund_wm.os_unix.PosixScm.drain(b.hotplug_fd)
+    // Nothing can be read while another console is shown. The caller rescans on return.
+    if b.paused { return }
     let present: Vec<(u32, u32)> = Vec.new()
     for i in 0..128u32 {
         let id = osmund_wm.seat.read_devnum("/sys/class/input/event$i/dev")
@@ -634,12 +641,15 @@ pub fn DisplayBackend.rescan_input(mut b: DisplayBackend, mut new_fds: Vec<i32>,
         present.push(id)
         let known = false
         for k in 0..b.evdev_ids.len() { if b.evdev_ids[k] == id { known = true } }
+        for k in 0..b.skipped_ids.len() { if b.skipped_ids[k] == id { known = true } }
         if known { continue }
         let fd = b.seat.take_device(ma, mi)
-        if osmund_wm.os_unix.PosixScm.evdev_usable(fd) == 0u32 {
+        let usable = osmund_wm.os_unix.PosixScm.evdev_usable(fd)
+        if usable != 1u32 {
             if fd >= 0i32 {
                 osmund_wm.os_unix.close_raw_fd(fd)
                 b.seat.release(ma, mi)
+                if usable == 2u32 { b.skipped_ids.push(id) }
             }
             continue
         }
@@ -648,6 +658,13 @@ pub fn DisplayBackend.rescan_input(mut b: DisplayBackend, mut new_fds: Vec<i32>,
         b.devices.push(describe_device(fd, "/sys/class/input/event$i/device"))
         sync_contacts(fd, mut b.devices[b.devices.len() - 1u64])
         new_fds.push(fd)
+    }
+    // Numbers are reused: a new device may take the place of a skipped one that has gone
+    let s = 0u64
+    while s < b.skipped_ids.len() {
+        let there = false
+        for i in 0..present.len() { if present[i] == b.skipped_ids[s] { there = true } }
+        if there { s += 1u64 } else { let _ = try { let _ = b.skipped_ids.remove(s)?; true } catch { _ => false } }
     }
     let k = 0u64
     while k < b.evdev_ids.len() {

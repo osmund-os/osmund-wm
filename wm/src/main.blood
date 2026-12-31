@@ -598,6 +598,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 let ready_n = try { std.sys.Poll.wait(mut poller, mut events, timeout_opt)? } catch { _ => 0u64 }
 
                 let poll_backend = false
+                let seat_ready = false
+                let rescan = false
                 for ei in 0..ready_n {
                     let tok = events[ei].token.raw
                     if tok == TOK_WL_LISTEN {
@@ -627,36 +629,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                     } else if tok == TOK_IPC2_LISTEN {
                         ipc.accept_event_subscribers()
                     } else if tok == TOK_HOTPLUG {
-                        new_fds.clear()
-                        gone_fds.clear()
-                        disp.rescan_input(mut new_fds, mut gone_fds)
-                        for fi in 0..gone_fds.len() {
-                            try { std.sys.Poll.deregister(mut poller, gone_fds[fi])? } catch { _ => {} }
-                            osmund_wm.os_unix.close_raw_fd(gone_fds[fi])
-                        }
-                        for fi in 0..new_fds.len() {
-                            try {
-                                std.sys.Poll.register(mut poller, new_fds[fi], std.sys.Token { raw: TOK_EVDEV_BASE }, read_interest)?
-                            } catch { _ => {} }
-                        }
-                        srv.set_touch_capability(disp.has_touchscreen())
+                        rescan = true
                     } else if tok == TOK_SEAT {
-                        let changed = false
-                        if !disp.poll_seat(mut new_fds, mut gone_fds, mut changed) {
-                            std.sys.Stdio.eprintln("osmund-wm: lost systemd-logind, ending the session")
-                            comp.running = false
-                            exit_code = 1u8
-                        }
-                        for fi in 0..gone_fds.len() {
-                            try { std.sys.Poll.deregister(mut poller, gone_fds[fi])? } catch { _ => {} }
-                            osmund_wm.os_unix.close_raw_fd(gone_fds[fi])
-                        }
-                        for fi in 0..new_fds.len() {
-                            try {
-                                std.sys.Poll.register(mut poller, new_fds[fi], std.sys.Token { raw: TOK_EVDEV_BASE }, read_interest)?
-                            } catch { _ => {} }
-                        }
-                        if changed { comp.on_session_active(mut srv, !disp.paused) }
+                        seat_ready = true
                     } else if tok == TOK_SYNC {
                         srv.take_sync_waiters(mut new_fds)
                         for fi in 0..new_fds.len() {
@@ -673,6 +648,46 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                             try { std.sys.Poll.deregister(mut poller, cfd)? } catch { _ => {} }
                         }
                     }
+                }
+
+                // Asking logind for a device can bring other messages in with the answer. Those are already off the socket, so
+                // nothing would wake us for them: "you have the screen again" would wait for ever.
+                if seat_ready || !disp.seat.events.is_empty() {
+                    let changed = false
+                    if !disp.poll_seat(mut new_fds, mut gone_fds, mut changed) {
+                        std.sys.Stdio.eprintln("osmund-wm: lost systemd-logind, ending the session")
+                        comp.running = false
+                        exit_code = 1u8
+                    }
+                    for fi in 0..gone_fds.len() {
+                        try { std.sys.Poll.deregister(mut poller, gone_fds[fi])? } catch { _ => {} }
+                        osmund_wm.os_unix.close_raw_fd(gone_fds[fi])
+                    }
+                    for fi in 0..new_fds.len() {
+                        try {
+                            std.sys.Poll.register(mut poller, new_fds[fi], std.sys.Token { raw: TOK_EVDEV_BASE }, read_interest)?
+                        } catch { _ => {} }
+                    }
+                    if changed {
+                        comp.on_session_active(mut srv, !disp.paused)
+                        // Something may have been plugged in or out meanwhile
+                        if !disp.paused { rescan = true }
+                    }
+                }
+                if rescan {
+                    new_fds.clear()
+                    gone_fds.clear()
+                    disp.rescan_input(mut new_fds, mut gone_fds)
+                    for fi in 0..gone_fds.len() {
+                        try { std.sys.Poll.deregister(mut poller, gone_fds[fi])? } catch { _ => {} }
+                        osmund_wm.os_unix.close_raw_fd(gone_fds[fi])
+                    }
+                    for fi in 0..new_fds.len() {
+                        try {
+                            std.sys.Poll.register(mut poller, new_fds[fi], std.sys.Token { raw: TOK_EVDEV_BASE }, read_interest)?
+                        } catch { _ => {} }
+                    }
+                    srv.set_touch_capability(disp.has_touchscreen())
                 }
 
                 if poll_backend || !disp.owed.is_empty() {
@@ -697,6 +712,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                     action_batch = move swapped
                 }
 
+                if !disp.seat.events.is_empty() { timeout_opt = .Some(1u64) }
                 if comp.vt_request != 0u32 {
                     disp.seat.switch_vt(comp.vt_request)
                     comp.vt_request = 0u32

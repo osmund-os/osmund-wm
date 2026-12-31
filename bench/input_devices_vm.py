@@ -36,6 +36,7 @@ MT = lambda w, h, res: [(47, 0, 9, 0), (53, 0, w, res), (54, 0, h, res), (57, 0,
 KINDS = {
     'pad': lambda: make('test pad', (0, 2), (272, 325, 330, 333), (), MT(1000, 600, 10)),
     'mouse': lambda: make('test mouse', (), (272, 273, 274), (0, 1, 8, 11)),
+    'late': lambda: make('late mouse', (), (272, 273, 274), (0, 1, 8, 11)),
     'screen': lambda: make('test screen', (1,), (330,), (), MT(1000, 2000, 10)),
 }
 devs, d = {}, pathlib.Path('/share/do')
@@ -220,6 +221,7 @@ def main() -> int:
         eventually(lambda: vm.run("cat /sys/class/tty/tty0/active") == "tty2")
         got = during("pad", slide([(300, 300)], 200, 0) + lift(1), "log2")
         check("on another console nothing arrives", not got, got)
+        do("late", "plug")
         settle()
         check("a button held while leaving is let go", [e[3:] for e in events("log2")[b:] if e[0] == "button"] == [[272, 0]], events("log2")[b:])
         do("mouse", [[1, 272, 0], *SYN])
@@ -227,6 +229,8 @@ def main() -> int:
         eventually(lambda: vm.run("cat /sys/class/tty/tty0/active") == "tty1")
         time.sleep(0.5)
         got = during("pad", slide([(300, 300)], -200, 0) + lift(1), "log2")
+        late = during("late", [[2, 0, 9], *SYN], "log2")
+        check("a mouse plugged in while away works on return", len([e for e in late if e[0] == "motion"]) == 1, late)
         check("and back again the touchpad works", len([e for e in got if e[0] in ("motion", "enter")]) >= 5, got)
 
         got = during("pad", slide([(400, 100), (600, 100)], 0, 100), "log2")
