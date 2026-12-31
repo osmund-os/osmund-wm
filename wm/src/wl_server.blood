@@ -178,6 +178,7 @@ pub enum WlAction {
     ToplevelAppId { win_id: u32, app_id: str }
     ToplevelRequestFullscreen { win_id: u32, enable: bool }
     ToplevelRequestMaximize { win_id: u32 }
+    ToplevelRequestMinimize { win_id: u32 }
     ToplevelRequestMove { win_id: u32 }
     LayerSurfaceMap {
         win_id: u32, pid: i32, layer: u32, ns: str, w: u32, h: u32,
@@ -2227,6 +2228,8 @@ priv fn dispatch_xdg_and_ext(
                 actions.push(.ToplevelRequestFullscreen { win_id: win_id, enable: true })
             } else if opcode == 12u16 {
                 actions.push(.ToplevelRequestFullscreen { win_id: win_id, enable: false })
+            } else if opcode == 13u16 {
+                actions.push(.ToplevelRequestMinimize { win_id: win_id })
             }
         }
         .XdgDecorationMgr => {
