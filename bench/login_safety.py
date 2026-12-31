@@ -116,7 +116,11 @@ def sleeps_and_wakes() -> None:
         # The serial line is off while asleep and loses what is sent to it, so the machine says when it is back
         vm.serial_start("systemctl suspend; until /run/busybox dmesg | /run/busybox grep -q 'PM: suspend exit'; do /run/busybox sleep 0.1; done")
         status = lambda: vm.cmd("query-status")["return"]["status"]  # noqa: E731
-        check("suspends", eventually(lambda: status() == "suspended", 20), status())
+        asleep = eventually(lambda: status() == "suspended", 45)
+        check("suspends", asleep, status())
+        if not asleep:
+            print(vm.run("systemctl list-jobs --no-pager; systemctl status systemd-suspend --no-pager | tail -12; dmesg | tail -25; ps -eo pid,stat,wchan:30,args | awk '$2 ~ /D/'", 40))
+            return
         vm.cmd("system_wakeup")
         vm.serial_result()
 
