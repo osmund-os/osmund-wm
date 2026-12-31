@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from vm import VM  # noqa: E402
+from vm import UID, VM  # noqa: E402
 
 KERNEL = sys.argv[1]
 WM = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(__file__).resolve().parent.parent / "build" / "osmund-wm"
@@ -58,8 +58,8 @@ def shot(vm: VM, name: str) -> None:
 
 def client(vm: VM, name: str) -> None:
     vm.run(
-        "cd /home/tester; W=$(ls /run/user/1000 | grep -E '^wayland-[0-9]+$' | head -1); "
-        f"setsid setpriv --reuid 1000 --regid 1000 --clear-groups env HOME=/home/tester XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=$W foot sh -c 'cat >{name}' >/dev/null 2>&1 &"
+        f"cd /home/tester; W=$(ls /run/user/{UID} | grep -E '^wayland-[0-9]+$' | head -1); "
+        f"setsid setpriv --reuid {UID} --regid {UID} --clear-groups env HOME=/home/tester XDG_RUNTIME_DIR=/run/user/{UID} WAYLAND_DISPLAY=$W foot sh -c 'cat >{name}' >/dev/null 2>&1 &"
     )
     # However slow the machine is, the window is ready once it has echoed an Enter
     def answers() -> bool:
@@ -101,7 +101,7 @@ def main() -> int:
         check("typing reaches the window", eventually(lambda: read("typed").lstrip() == "secret one\n"), repr(read("typed")))
         shot(vm, "1-session")
 
-        r = vm.run("setpriv --reuid 1000 --regid 1000 --clear-groups env XDG_SESSION_ID=$(cat /share/session-id) XDG_RUNTIME_DIR=/run/user/1000 timeout 10 /share/osmund-wm --backend drm; echo rc=$?")
+        r = vm.run(f"setpriv --reuid {UID} --regid {UID} --clear-groups env XDG_SESSION_ID=$(cat /share/session-id) XDG_RUNTIME_DIR=/run/user/{UID} timeout 10 /share/osmund-wm --backend drm; echo rc=$?")
         check("a second compositor is refused, with an error", "rc=1" in r and "another desktop" in r, r)
 
         vm.run("setsid sh -c 'exec cat </dev/tty2 >/share/tty2' >/dev/null 2>&1 & sleep 0.2")
@@ -142,7 +142,7 @@ def main() -> int:
         check("a normal exit reports success", eventually(lambda: read("wm.rc").strip() == "0"), read("wm.rc"))
         check("and gives the console back", eventually(lambda: vm.run(KBMODE % 1) != K_OFF))
 
-        r = vm.run("setpriv --reuid 1000 --regid 1000 --clear-groups env DBUS_SYSTEM_BUS_ADDRESS=unix:path=/none XDG_RUNTIME_DIR=/run/user/1000 timeout 10 /share/osmund-wm --backend drm; echo rc=$?")
+        r = vm.run(f"setpriv --reuid {UID} --regid {UID} --clear-groups env DBUS_SYSTEM_BUS_ADDRESS=unix:path=/none XDG_RUNTIME_DIR=/run/user/{UID} timeout 10 /share/osmund-wm --backend drm; echo rc=$?")
         check("without logind it exits with an error", "rc=1" in r and "cannot control" in r, r)
     finally:
         vm.close()

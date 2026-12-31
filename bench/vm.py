@@ -19,6 +19,9 @@ from pathlib import Path
 # A stopped test must not leave its machine running: turn SIGTERM into a normal exit, which runs the atexit hooks
 signal.signal(signal.SIGTERM, lambda *_: exit(143))
 
+# The test user has our own uid: files in the shared directory then belong to it inside the machine too
+UID = os.getuid()
+
 INIT = r"""#!/bin/busybox sh
 /bin/busybox mkdir -p /proc /sys /dev /new
 /bin/busybox mount -t proc proc /proc
@@ -34,7 +37,7 @@ cd /new
 for l in bin sbin lib lib64; do /bin/busybox ln -s usr/$l $l; done
 /bin/busybox ln -s ../run var/run
 /bin/busybox cp -r /new/share/etc/. etc/
-/bin/busybox chown -R 1000:1000 home/tester
+/bin/busybox chown -R @UID@:@UID@ home/tester
 /bin/busybox mount --move /dev dev
 /bin/busybox mount --move /proc proc
 /bin/busybox mount --move /sys sys
@@ -42,8 +45,8 @@ exec /bin/busybox switch_root /new /usr/lib/systemd/systemd systemd.log_target=c
 """
 
 ETC = {
-    "passwd": "root:x:0:0:root:/root:/bin/bash\ntester:x:1000:1000::/home/tester:/bin/bash\nmessagebus:x:101:101::/nonexistent:/usr/sbin/nologin\nsystemd-network:x:998:998::/:/usr/sbin/nologin\n",
-    "group": "root:x:0:\ntty:x:5:\nvideo:x:44:\ninput:x:104:\nrender:x:105:\nkvm:x:106:\nsgx:x:107:\ndisk:x:6:\nlp:x:7:\ndialout:x:20:\ncdrom:x:24:\ntape:x:26:\naudio:x:29:\nmessagebus:x:101:\nclock:x:108:\ntester:x:1000:\n",
+    "passwd": "root:x:0:0:root:/root:/bin/bash\ntester:x:@UID@:@UID@::/home/tester:/bin/bash\nmessagebus:x:101:101::/nonexistent:/usr/sbin/nologin\nsystemd-network:x:998:998::/:/usr/sbin/nologin\n",
+    "group": "root:x:0:\ntty:x:5:\nvideo:x:44:\ninput:x:104:\nrender:x:105:\nkvm:x:106:\nsgx:x:107:\ndisk:x:6:\nlp:x:7:\ndialout:x:20:\ncdrom:x:24:\ntape:x:26:\naudio:x:29:\nmessagebus:x:101:\nclock:x:108:\ntester:x:@UID@:\n",
     "nsswitch.conf": "passwd: files\ngroup: files\n",
     "hostname": "osmvm\n",
     "fonts/fonts.conf": '<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "fonts.dtd"><fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fc</cachedir></fontconfig>\n',
@@ -90,7 +93,7 @@ class VM:
         for name, text in ETC.items():
             p = self.share / "etc" / name
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text)
+            p.write_text(text.replace("@UID@", str(UID)))
         (self.share / "etc/systemd/system/default.target").symlink_to("osm.target")
         (self.share / "agent.py").write_text(AGENT)
         (self.share / "session.sh").write_text(session)
@@ -131,7 +134,7 @@ class VM:
             elif src.startswith("/"):
                 shutil.copy(src, root / f"mods/{i}-{m}.ko")
         assert any((root / "mods").iterdir()), f"no 9p modules for kernel {release}: install its linux-modules package"
-        (root / "init").write_text(INIT)
+        (root / "init").write_text(INIT.replace("@UID@", str(UID)))
         (root / "init").chmod(0o755)
         names = "\n".join(str(p.relative_to(root)) for p in sorted(root.rglob("*")))
         subprocess.run(["busybox", "cpio", "-o", "-H", "newc"], cwd=root, input=names.encode(), stdout=open(self.dir / "initrd", "wb"), stderr=subprocess.DEVNULL, check=True)
