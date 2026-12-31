@@ -3264,7 +3264,7 @@ priv fn Compositor.handle_single_ipc(
     }
 
     if cmd == "version" {
-        let proto_cnt = if srv.experimental_dmabuf { 64u32 } else { 62u32 }
+        let proto_cnt = (if srv.experimental_dmabuf { 64u32 } else { 62u32 }) + (if srv.explicit_sync { 1u32 } else { 0u32 })
         return "{\"name\":\"osmund-wm\",\"branch\":\"main\",\"commit\":\"2.0.0\",\"version\":\"2.0.0\",\"dirty\":false,\"commit_message\":\"osmund-wm pure Bloodlang\",\"commit_date\":\"2026-12-31\",\"tag\":\"v2.0.0\",\"commits\":\"1\",\"flags\":[],\"abiHash\":\"osmund-bloodlang-v2\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"layout\":\"${c.config.layout_name}\",\"workspaces\":16,\"protocols\":$proto_cnt,\"damage_tracking\":true,\"simd\":\"avx2-u32x8\",\"backends\":[\"headless\",\"wayland\",\"drm\"]}"
     }
 
@@ -3294,7 +3294,7 @@ priv fn Compositor.handle_single_ipc(
 
     if cmd == "systeminfo" {
         let act_kb = c.xkb.active_layout()
-        let proto_cnt = if srv.experimental_dmabuf { 64u32 } else { 62u32 }
+        let proto_cnt = (if srv.experimental_dmabuf { 64u32 } else { 62u32 }) + (if srv.explicit_sync { 1u32 } else { 0u32 })
         return "osmund-wm 2.0.0 (Bloodlang, linux-wayland, 0 unsafe, $proto_cnt Wayland protocols, monitors=${c.monitors.len()}, layout=${c.config.layout_name}, xkb=$act_kb, gamma=${c.color_state.gamma_temp_k}K, plugins=${c.plugins.plugins.len()}, dpms=${c.dpms_on})"
     }
 

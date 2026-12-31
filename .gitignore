@@ -2,3 +2,4 @@ build/
 *.ppm
 *.log
 package.lock.bak
+__pycache__/

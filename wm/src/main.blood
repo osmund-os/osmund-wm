@@ -11,6 +11,7 @@ priv const TOK_WL_LISTEN: u64 = 1u64
 priv const TOK_IPC1_LISTEN: u64 = 2u64
 priv const TOK_IPC2_LISTEN: u64 = 3u64
 priv const TOK_BACKEND_WL: u64 = 4u64
+priv const TOK_SYNC: u64 = 5u64
 priv const TOK_EVDEV_BASE: u64 = 100u64
 priv const TOK_CLIENT_BASE: u64 = 1000u64
 
@@ -435,6 +436,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 return 1u8
             }
             srv.experimental_dmabuf = cli.experimental_dmabuf
+            let sync_fd = if cli.experimental_dmabuf { srv.init_explicit_sync() } else { -1i32 }
 
             let sig = "osmund_wm_${start_ns & 0xFFFF_FFFFu64}"
             let sig_b: [u8] = sig
@@ -465,6 +467,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 }
                 if disp.nested.sock_fd >= 0i32 {
                     std.sys.Poll.register(mut poller, disp.nested.sock_fd, std.sys.Token { raw: TOK_BACKEND_WL }, read_interest)?
+                }
+                if sync_fd >= 0i32 {
+                    std.sys.Poll.register(mut poller, sync_fd, std.sys.Token { raw: TOK_SYNC }, read_interest)?
                 }
                 for ei in 0..disp.evdev_fds.len() {
                     let efd = disp.evdev_fds[ei]
@@ -585,6 +590,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                         }
                     } else if tok == TOK_IPC2_LISTEN {
                         ipc.accept_event_subscribers()
+                    } else if tok == TOK_SYNC {
+                        srv.take_sync_waiters(mut new_fds)
+                        for fi in 0..new_fds.len() {
+                            if !srv.handle_client_readable(new_fds[fi]) {
+                                try { std.sys.Poll.deregister(mut poller, new_fds[fi])? } catch { _ => {} }
+                            }
+                        }
                     } else if tok == TOK_BACKEND_WL || (tok >= TOK_EVDEV_BASE && tok < TOK_CLIENT_BASE) {
                         poll_backend = true
                     } else if tok >= TOK_CLIENT_BASE {
@@ -613,7 +625,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 }
 
                 if comp.damage_dirty {
+                    srv.hold_releases = comp.direct_scanout_active
                     comp.composite_and_present(mut srv)
+                    // The new buffer is composited or queued for flip, so the ones it replaced are free
+                    srv.release_after_flip()
                     if !comp.direct_scanout_active && disp.kind != .Headless && comp.fb.len() == (comp.width.to_u64() * comp.height.to_u64()) {
                         let pnow = std.perf.now_ns()
                         if comp.retry.can_attempt(pnow) {

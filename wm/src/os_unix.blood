@@ -43,6 +43,15 @@ pub extern service PosixScm {
         hypr_sig: [u8],
         env_lines: [u8],
     ) -> i32 = "osw_sys_spawn_sh"
+    fn syncobj_init() -> u32 = "osw_sys_syncobj_init"
+    fn syncobj_import(fd: i32) -> u32 = "osw_sys_syncobj_import"
+    fn syncobj_dup(handle: u32) -> u32 = "osw_sys_syncobj_dup"
+    fn syncobj_destroy(handle: u32) = "osw_sys_syncobj_destroy"
+    fn syncobj_signal(handle: u32, point: u64) -> u32 = "osw_sys_syncobj_signal"
+    fn syncobj_ready(handle: u32, point: u64) -> u32 = "osw_sys_syncobj_ready"
+    fn syncobj_notify(handle: u32, point: u64, efd: i32) -> u32 = "osw_sys_syncobj_notify"
+    fn eventfd_create() -> i32 = "osw_sys_eventfd_create"
+    fn eventfd_drain(fd: i32) = "osw_sys_eventfd_drain"
     fn drm_render_rdev() -> u64 = "osw_sys_drm_render_rdev"
     fn drm_open(
         mut out_w: i32,
