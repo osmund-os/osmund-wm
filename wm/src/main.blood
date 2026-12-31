@@ -30,6 +30,7 @@ priv struct CliConfig {
     bench_mcp_iters: u64
     virtual_outputs: u32
     enable_mcp: bool
+    experimental_dmabuf: bool
     render_fb: bool
     enable_ipc: bool
     run_exec_once: bool
@@ -53,6 +54,7 @@ priv fn default_cli() -> CliConfig {
         bench_mcp_iters: 0u64
         virtual_outputs: 1u32
         enable_mcp: false
+        experimental_dmabuf: false
         render_fb: true
         enable_ipc: true
         run_exec_once: false
@@ -110,6 +112,8 @@ priv fn parse_args(args: [str]) -> CliConfig {
             cfg.virtual_outputs = (std.num.parse_u64(args[i]) ?? 1u64).to_u32()
         } else if a == "--enable-mcp" {
             cfg.enable_mcp = true
+        } else if a == "--experimental-dmabuf" {
+            cfg.experimental_dmabuf = true
         } else if a == "--no-fb" {
             cfg.render_fb = false
         } else if a == "--no-ipc" {
@@ -417,6 +421,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 std.sys.Stdio.eprintln("osmund-wm: failed to create Wayland Unix socket in $runtime_dir")
                 return 1u8
             }
+            srv.experimental_dmabuf = cli.experimental_dmabuf
 
             let sig = "osmund_wm_${start_ns & 0xFFFF_FFFFu64}"
             let ipc = if cli.enable_ipc {

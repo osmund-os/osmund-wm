@@ -776,13 +776,14 @@ def bench_real_hyprland_ecosystem() -> dict:
                         and any(d.get("name") == "hyprbars" for d in decos_m18)
                         and r_kb_cfg == "ok" and r_kb_sw1 == "ok"
                         and dev_m18.get("keyboards", [{}])[0].get("active_keymap") == "gb"
+                        and dev_m18.get("tablets") == []
                         and r_ren == "ok" and aws_ren.get("name") == "code"
                         and r_mc == "ok" and cpos_m18 == {"x": 420, "y": 210}
                         and r_oc == "ok" and len(mons_added) == 2 and mons_added[1].get("name") == "DP-9"
                         and r_or == "ok" and len(mons_removed) == 1
                         and r_gm == "ok" and r_dp1 == "ok" and r_dp2 == "ok"
                         and "osmund-wm 2.0.0" in sysinfo_m18 and "3800K" in sysinfo_m18
-                        and len(inst_m18) == 1 and inst_m18[0].get("wl_socket") == sock
+                        and len(inst_m18) == 1 and inst_m18[0].get("wl_socket") == sock and inst_m18[0].get("pid", 0) > 0
                         and r_nt == "ok" and r_dn == "ok" and r_se == "ok"
                         and "osmund-wm 2.0.0 ready" in rlog_m18
                     ),

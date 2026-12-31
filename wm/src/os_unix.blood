@@ -8,6 +8,7 @@ namespace osmund_wm.os_unix
 pub extern service PosixScm {
     fn install_signals() = "osw_sys_install_signals"
     fn quit_requested() -> u32 = "osw_sys_quit_requested"
+    fn getpid() -> i32 = "osw_sys_getpid"
     fn recv_with_fds(
         fd: i32,
         mut buf: [u8],
@@ -56,6 +57,23 @@ pub extern service PosixScm {
     fn drm_set_gamma(handle: i32, r: [u16], g: [u16], b: [u16]) -> u32 = "osw_sys_drm_set_gamma"
     fn drm_move_cursor(handle: i32, x: i32, y: i32) -> u32 = "osw_sys_drm_move_cursor"
     fn drm_scanout_dmabuf(handle: i32, dmabuf_fd: i32, w: u32, h: u32, stride: u32, fourcc: u32) -> u32 = "osw_sys_drm_scanout_dmabuf"
+    fn blit_linear_dmabuf(
+        dmabuf_fd: i32,
+        src_off: u32,
+        src_w: u32,
+        src_h: u32,
+        src_stride: u32,
+        fourcc: u32,
+        modifier: u64,
+        mut dst_fb: [u32],
+        fb_w: i32,
+        fb_h: i32,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: i32,
+        dst_h: i32,
+        opa: u8,
+    ) -> u32 = "osw_sys_blit_linear_dmabuf"
     fn xwayland_spawn(wl_disp: [u8], display_num: i32) -> i32 = "osw_sys_xwayland_spawn"
     fn vt_switch(handle: i32, vt_num: i32) -> u32 = "osw_sys_vt_switch"
 }

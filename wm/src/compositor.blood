@@ -201,6 +201,8 @@ pub struct Compositor {
     pub xkb: osmund_wm_core.input_stack.XkbState
     pub gestures: osmund_wm_core.input_stack.GestureTracker
     pub tablet: osmund_wm_core.input_stack.TabletState
+    pub tablet_seen: bool
+    pub lid_switch_seen: bool
     pub plugins: osmund_wm_core.plugin_host.PluginHost
     pub ws_names: Map<u32, str>
     pub urgent_win: u32
@@ -337,6 +339,8 @@ pub fn Compositor.new(
         xkb: move xkb_init
         gestures: osmund_wm_core.input_stack.GestureTracker.idle()
         tablet: osmund_wm_core.input_stack.TabletState.idle()
+        tablet_seen: false
+        lid_switch_seen: false
         plugins: osmund_wm_core.plugin_host.PluginHost.new()
         ws_names: Map.new()
         urgent_win: 0u32
@@ -1115,6 +1119,11 @@ pub fn Compositor.handle_backend_event(
     let now_ms = (std.perf.now_ns() / 1_000_000u64).to_u32()
     match ev {
         .CloseRequested => { c.running = false }
+        .Configured => {
+            c.bg_dirty = true
+            c.damage_dirty = true
+            c.retry = osmund_wm_core.pipeline.OutputRetryState.new()
+        }
         .Key { keycode, pressed } => {
             let now_ns = std.perf.now_ns()
             c.notify_user_activity(mut srv, now_ns)
@@ -1321,6 +1330,7 @@ pub fn Compositor.handle_backend_event(
         }
         .TabletAxis { x_fixed, y_fixed, pressure, tilt_x, tilt_y, proximity_in, tip_down } => {
             c.notify_user_activity(mut srv, std.perf.now_ns())
+            c.tablet_seen = true
             c.tablet.proximity_in = proximity_in
             if x_fixed >= 0i32 { c.tablet.x_fixed = x_fixed }
             if y_fixed >= 0i32 { c.tablet.y_fixed = y_fixed }
@@ -1330,6 +1340,7 @@ pub fn Compositor.handle_backend_event(
             c.tablet.tip_down = tip_down
         }
         .LidSwitch { closed } => {
+            c.lid_switch_seen = true
             let key_str = if closed { "switch:on:Lid Switch" } else { "switch:off:Lid Switch" }
             for i in 0..c.config.binds.len() {
                 if c.config.binds[i].key == key_str {
@@ -2013,8 +2024,32 @@ priv fn Compositor.blit_single_surface_obj(
     partial: bool,
     opa: u8,
     over_solid_bg: bool,
-) {
-    let .Some(bi) = srv.surface_blit_info_by_obj(client_id, surf_id) else { return }
+) needs { osmund_wm.os_unix.PosixScm } {
+    let .Some(bi) = srv.surface_blit_info_by_obj(client_id, surf_id) else {
+        // Linear-only DMABUF CPU mmap fallback when DRM direct scanout is not active (windowed/nested/headless)
+        if srv.surface_dmabuf_info_by_obj(client_id, surf_id) is .Some(dbi) {
+            if dbi.modifier == osmund_wm_core.dmabuf.DRM_FORMAT_MOD_LINEAR && dbi.dmabuf_fd >= 0i32 {
+                let _ = osmund_wm.os_unix.PosixScm.blit_linear_dmabuf(
+                    dbi.dmabuf_fd,
+                    dbi.offset,
+                    dbi.width.to_u32(),
+                    dbi.height.to_u32(),
+                    dbi.stride,
+                    dbi.format,
+                    dbi.modifier,
+                    mut c.fb,
+                    c.width,
+                    c.height,
+                    dst_x,
+                    dst_y,
+                    dst_w,
+                    dst_h,
+                    opa,
+                )
+            }
+        }
+        return
+    }
     if bi.is_single_pixel {
         let (lw, lh) = osmund_wm_core.render.surface_logical_size(1i32, 1i32, bi.transform)
         let fw = if dst_w > 0i32 { dst_w } else { lw }
@@ -2069,7 +2104,7 @@ priv fn Compositor.blit_surface_tree(
     opa: u8,
     over_solid_bg: bool,
     depth: u32,
-) {
+) needs { osmund_wm.os_unix.PosixScm } {
     if depth >= 16u32 || client_id == 0u32 || surf_id == 0u32 { return }
     if srv.find_surface_idx_on_client(client_id, surf_id) is .Some((ci, si)) {
         let slen = srv.clients[ci].surfaces[si].current_sub_stack.len()
@@ -2111,7 +2146,7 @@ priv fn Compositor.blit_one_surface(
     partial: bool,
     opa: u8,
     over_solid_bg: bool,
-) {
+) needs { osmund_wm.os_unix.PosixScm } {
     let .Some((cid, sid)) = srv.find_win_surface(win_id) else { return }
     c.blit_surface_tree(
         srv, cid, sid,
@@ -2120,7 +2155,7 @@ priv fn Compositor.blit_one_surface(
     )
 }
 
-priv fn Compositor.draw_layer_band(mut c: Compositor, srv: osmund_wm.wl_server.WlServer, band: u32, mut had_blur: bool) -> bool {
+priv fn Compositor.draw_layer_band(mut c: Compositor, srv: osmund_wm.wl_server.WlServer, band: u32, mut had_blur: bool) -> bool needs { osmund_wm.os_unix.PosixScm } {
     let drew = false
     let blur_rad = (c.config.blur_size * std.num.max(c.config.blur_passes, 1i32)).to_f64()
     for i in 0..c.layers.len() {
@@ -2696,7 +2731,17 @@ priv fn Compositor.handle_single_ipc(
 
     if cmd == "devices" {
         let act_layout = json_esc(c.xkb.active_layout())
-        return "{\"mice\":[{\"name\":\"osmund-pointer\",\"defaultSpeed\":0.0}],\"keyboards\":[{\"name\":\"osmund-keyboard\",\"layout\":\"${c.config.kb_layout}\",\"active_keymap\":\"$act_layout\",\"active_layout_index\":${c.xkb.active_idx},\"main\":true}],\"tablets\":[{\"name\":\"osmund-tablet\",\"proximity\":${c.tablet.proximity_in},\"pressure\":${c.tablet.pressure}}],\"touch\":[],\"switches\":[{\"name\":\"Lid Switch\"}]}"
+        let tablets_json = if c.tablet_seen || c.tablet.proximity_in {
+            "[{\"name\":\"osmund-tablet\",\"proximity\":${c.tablet.proximity_in},\"pressure\":${c.tablet.pressure}}]"
+        } else {
+            "[]"
+        }
+        let switches_json = if c.lid_switch_seen {
+            "[{\"name\":\"Lid Switch\"}]"
+        } else {
+            "[]"
+        }
+        return "{\"mice\":[{\"name\":\"osmund-pointer\",\"defaultSpeed\":0.0}],\"keyboards\":[{\"name\":\"osmund-keyboard\",\"layout\":\"${c.config.kb_layout}\",\"active_keymap\":\"$act_layout\",\"active_layout_index\":${c.xkb.active_idx},\"main\":true}],\"tablets\":$tablets_json,\"touch\":[],\"switches\":$switches_json}"
     }
 
     if cmd == "animations" {
@@ -2770,7 +2815,8 @@ priv fn Compositor.handle_single_ipc(
     }
 
     if cmd == "instances" {
-        return "[{\"instance\":\"${json_esc(c.hypr_sig)}\",\"time\":0,\"pid\":0,\"wl_socket\":\"${json_esc(c.wl_socket_name)}\"}]"
+        let pid = osmund_wm.os_unix.PosixScm.getpid()
+        return "[{\"instance\":\"${json_esc(c.hypr_sig)}\",\"time\":0,\"pid\":$pid,\"wl_socket\":\"${json_esc(c.wl_socket_name)}\"}]"
     }
 
     if cmd == "globalshortcuts" {
@@ -4880,7 +4926,12 @@ test "Milestones 13-18 wiring: plugins, switchxkblayout, renameworkspace, floati
                     assert comp.xkb.active_layout() == "gb"
                     assert comp.handle_ipc_command(mut srv, mut ipc, "switchxkblayout all next") == "ok"
                     assert comp.xkb.active_layout() == "de"
-                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/devices").contains("\"active_keymap\":\"de\"")
+                    let dev_before_tab = comp.handle_ipc_command(mut srv, mut ipc, "j/devices")
+                    assert dev_before_tab.contains("\"active_keymap\":\"de\"")
+                    assert dev_before_tab.contains("\"tablets\":[]") && !dev_before_tab.contains("osmund-tablet")
+                    assert dev_before_tab.contains("\"switches\":[]")
+                    comp.handle_backend_event(mut srv, mut ipc, .TabletAxis { x_fixed: 256i32, y_fixed: 512i32, pressure: 4096u32, tilt_x: 0i32, tilt_y: 0i32, proximity_in: true, tip_down: true })
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/devices").contains("\"name\":\"osmund-tablet\"")
 
                     // 3. renameworkspace + workspace naming in j/activeworkspace
                     assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch renameworkspace 1 code") == "ok"
@@ -4910,7 +4961,31 @@ test "Milestones 13-18 wiring: plugins, switchxkblayout, renameworkspace, floati
                     // 6. systeminfo, instances, notify/dismissnotify, seterror, rollinglog, globalshortcuts
                     let sinfo = comp.handle_ipc_command(mut srv, mut ipc, "systeminfo")
                     assert sinfo.contains("osmund-wm 2.0.0") && sinfo.contains("65 Wayland protocols")
-                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/instances").contains("sig_m18")
+                    let inst_j = comp.handle_ipc_command(mut srv, mut ipc, "j/instances")
+                    assert inst_j.contains("sig_m18") && !inst_j.contains("\"pid\":0")
+                    assert osmund_wm.os_unix.PosixScm.getpid() > 0i32
+
+                    // Linear DMABUF CPU mmap fallback blits XRGB8888 memfd and rejects non-linear modifiers
+                    let dma_px: [u8; 16] = [
+                        0x11u8, 0x22u8, 0x33u8, 0x00u8,
+                        0x11u8, 0x22u8, 0x33u8, 0x00u8,
+                        0x11u8, 0x22u8, 0x33u8, 0x00u8,
+                        0x11u8, 0x22u8, 0x33u8, 0x00u8,
+                    ]
+                    let dma_fd = osmund_wm.os_unix.PosixScm.create_memfd_with(dma_px)
+                    assert dma_fd >= 0i32
+                    let test_fb = Vec.filled(16u64, 0xFF00_0000u32)
+                    let ok_lin = osmund_wm.os_unix.PosixScm.blit_linear_dmabuf(
+                        dma_fd, 0u32, 2u32, 2u32, 8u32, osmund_wm_core.dmabuf.DRM_FORMAT_XRGB8888,
+                        osmund_wm_core.dmabuf.DRM_FORMAT_MOD_LINEAR, mut test_fb, 4i32, 4i32, 1i32, 1i32, 2i32, 2i32, 255u8,
+                    )
+                    assert ok_lin == 1u32 && test_fb[5u64] == 0xFF33_2211u32 && test_fb[0u64] == 0xFF00_0000u32
+                    let bad_mod = osmund_wm.os_unix.PosixScm.blit_linear_dmabuf(
+                        dma_fd, 0u32, 2u32, 2u32, 8u32, osmund_wm_core.dmabuf.DRM_FORMAT_XRGB8888,
+                        1u64, mut test_fb, 4i32, 4i32, 0i32, 0i32, 2i32, 2i32, 255u8,
+                    )
+                    assert bad_mod == 0u32
+                    osmund_wm.os_unix.close_raw_fd(dma_fd)
                     assert comp.handle_ipc_command(mut srv, mut ipc, "notify 1 3000 rgb(c8102e) hello") == "ok"
                     assert comp.notifications.len() == 1u64
                     assert comp.handle_ipc_command(mut srv, mut ipc, "dismissnotify") == "ok"

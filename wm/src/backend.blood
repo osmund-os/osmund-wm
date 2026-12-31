@@ -30,25 +30,15 @@ pub enum BackendEvent {
     PointerGesturePinchUpdate { scale_milli: i32 }
     TabletAxis { x_fixed: i32, y_fixed: i32, pressure: u32, tilt_x: i32, tilt_y: i32, proximity_in: bool, tip_down: bool }
     LidSwitch { closed: bool }
+    Configured
     CloseRequested
 }
 
-// Fixed client object IDs for the pure Bloodlang NestedWayland client
+// Wayland protocol constant: `wl_display` is always object ID 1.
+// All client-created object IDs are allocated strictly monotonically via `NestedWlClient.alloc_id`
+// starting at 2u32 to satisfy `libwayland-server`'s strict sequential new-ID invariant regardless
+// of host global advertisement order.
 priv const CID_DISPLAY: u32 = 1u32
-priv const CID_REGISTRY: u32 = 2u32
-priv const CID_SYNC_CB: u32 = 3u32
-priv const CID_COMPOSITOR: u32 = 4u32
-priv const CID_SHM: u32 = 5u32
-priv const CID_XDG_WM_BASE: u32 = 6u32
-priv const CID_SEAT: u32 = 7u32
-priv const CID_SURFACE: u32 = 8u32
-priv const CID_XDG_SURFACE: u32 = 9u32
-priv const CID_XDG_TOPLEVEL: u32 = 10u32
-priv const CID_SHM_POOL: u32 = 11u32
-priv const CID_BUF0: u32 = 12u32
-priv const CID_BUF1: u32 = 13u32
-priv const CID_KEYBOARD: u32 = 14u32
-priv const CID_POINTER: u32 = 15u32
 
 pub struct NestedWlClient {
     pub sock_fd: i32
@@ -59,15 +49,34 @@ pub struct NestedWlClient {
     pub frame_bytes: u64
     pub front_idx: u32
     pub configured: bool
-    pub has_compositor: bool
-    pub has_shm: bool
-    pub has_xdg: bool
-    pub has_seat: bool
+    pub window_created: bool
+    pub next_id: u32
+    pub registry_id: u32
+    pub sync_cb_id: u32
+    pub compositor_id: u32
+    pub compositor_ver: u32
+    pub shm_id: u32
+    pub xdg_wm_base_id: u32
+    pub seat_id: u32
+    pub surface_id: u32
+    pub xdg_surface_id: u32
+    pub xdg_toplevel_id: u32
+    pub shm_pool_id: u32
+    pub buf0_id: u32
+    pub buf1_id: u32
+    pub pointer_id: u32
+    pub keyboard_id: u32
     pub in_buf: std.bytes.Bytes
     pub in_pos: u64
     pub out_buf: std.bytes.Bytes
     priv rx_scratch: [u8; 4096]
     priv fd_scratch: [i32; 8]
+}
+
+pub fn NestedWlClient.alloc_id(mut nc: NestedWlClient) -> u32 {
+    let id = nc.next_id
+    nc.next_id += 1u32
+    id
 }
 
 priv fn nested_flush(mut nc: NestedWlClient) needs { osmund_wm.os_unix.PosixScm } {
@@ -86,82 +95,84 @@ priv fn nested_flush(mut nc: NestedWlClient) needs { osmund_wm.os_unix.PosixScm 
     }
 }
 
-priv fn nested_bind_global(mut nc: NestedWlClient, name: u32, iface: str, ver: u32, new_id: u32) {
-    let h = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, CID_REGISTRY, 0u16)
+priv fn nested_bind_global(mut nc: NestedWlClient, name: u32, iface: str, ver: u32) -> u32 {
+    let new_id = nc.alloc_id()
+    let h = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, nc.registry_id, 0u16)
     nc.out_buf.push_u32_le(name)
     osmund_wm.wl_wire.push_str_wl(mut nc.out_buf, iface)
     nc.out_buf.push_u32_le(ver)
     nc.out_buf.push_u32_le(new_id)
     osmund_wm.wl_wire.finish_msg(mut nc.out_buf, h, 0u16)
+    new_id
 }
 
 priv fn nested_create_window(mut nc: NestedWlClient) needs { osmund_wm.os_unix.PosixScm } {
-    if !nc.has_compositor || !nc.has_shm || !nc.has_xdg { return }
-    // wl_compositor.create_surface(CID_SURFACE)
-    let hs = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, CID_COMPOSITOR, 0u16)
-    nc.out_buf.push_u32_le(CID_SURFACE)
+    if nc.window_created || nc.compositor_id == 0u32 || nc.shm_id == 0u32 || nc.xdg_wm_base_id == 0u32 { return }
+    nc.window_created = true
+
+    // wl_compositor.create_surface(surface_id)
+    nc.surface_id = nc.alloc_id()
+    let hs = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, nc.compositor_id, 0u16)
+    nc.out_buf.push_u32_le(nc.surface_id)
     osmund_wm.wl_wire.finish_msg(mut nc.out_buf, hs, 0u16)
 
-    // xdg_wm_base.get_xdg_surface(CID_XDG_SURFACE, CID_SURFACE)
-    let hx = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, CID_XDG_WM_BASE, 2u16)
-    nc.out_buf.push_u32_le(CID_XDG_SURFACE)
-    nc.out_buf.push_u32_le(CID_SURFACE)
+    // xdg_wm_base.get_xdg_surface(xdg_surface_id, surface_id)
+    nc.xdg_surface_id = nc.alloc_id()
+    let hx = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, nc.xdg_wm_base_id, 2u16)
+    nc.out_buf.push_u32_le(nc.xdg_surface_id)
+    nc.out_buf.push_u32_le(nc.surface_id)
     osmund_wm.wl_wire.finish_msg(mut nc.out_buf, hx, 2u16)
 
-    // xdg_surface.get_toplevel(CID_XDG_TOPLEVEL)
-    let ht = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, CID_XDG_SURFACE, 1u16)
-    nc.out_buf.push_u32_le(CID_XDG_TOPLEVEL)
+    // xdg_surface.get_toplevel(xdg_toplevel_id)
+    nc.xdg_toplevel_id = nc.alloc_id()
+    let ht = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, nc.xdg_surface_id, 1u16)
+    nc.out_buf.push_u32_le(nc.xdg_toplevel_id)
     osmund_wm.wl_wire.finish_msg(mut nc.out_buf, ht, 1u16)
 
     // xdg_toplevel.set_title + set_app_id
-    let htt = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, CID_XDG_TOPLEVEL, 2u16)
+    let htt = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, nc.xdg_toplevel_id, 2u16)
     osmund_wm.wl_wire.push_str_wl(mut nc.out_buf, "osmund-wm (Bloodlang)")
     osmund_wm.wl_wire.finish_msg(mut nc.out_buf, htt, 2u16)
-    let hai = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, CID_XDG_TOPLEVEL, 3u16)
+    let hai = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, nc.xdg_toplevel_id, 3u16)
     osmund_wm.wl_wire.push_str_wl(mut nc.out_buf, "osmund-wm")
     osmund_wm.wl_wire.finish_msg(mut nc.out_buf, hai, 3u16)
 
     // Initial empty commit to receive xdg_surface.configure
-    let hc = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, CID_SURFACE, 6u16)
+    let hc = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, nc.surface_id, 6u16)
     osmund_wm.wl_wire.finish_msg(mut nc.out_buf, hc, 6u16)
     nested_flush(mut nc)
 
-    // Create double-buffered memfd SHM pool
-    let pool_sz = nc.frame_bytes * 2u64
-    let mfd = osmund_wm.os_unix.PosixScm.create_memfd_sized(pool_sz)
-    if mfd >= 0i32 {
-        nc.shm_fd = mfd
-        let msg = std.bytes.Bytes.with_capacity(24u64)
-        let hp = osmund_wm.wl_wire.begin_msg(mut msg, CID_SHM, 0u16)
-        msg.push_u32_le(CID_SHM_POOL)
-        msg.push_u32_le(pool_sz.to_u32())
-        osmund_wm.wl_wire.finish_msg(mut msg, hp, 0u16)
-        let fds: [i32; 1] = [mfd]
-        let _ = osmund_wm.os_unix.PosixScm.send_with_fds(nc.sock_fd, msg.view_of(), fds)
+    // Create double-buffered memfd SHM pool (only when connected to a live host socket)
+    if nc.sock_fd >= 0i32 && nc.frame_bytes > 0u64 {
+        let pool_sz = nc.frame_bytes * 2u64
+        let mfd = osmund_wm.os_unix.PosixScm.create_memfd_sized(pool_sz)
+        if mfd >= 0i32 {
+            nc.shm_fd = mfd
+            nc.shm_pool_id = nc.alloc_id()
+            let msg = std.bytes.Bytes.with_capacity(24u64)
+            let hp = osmund_wm.wl_wire.begin_msg(mut msg, nc.shm_id, 0u16)
+            msg.push_u32_le(nc.shm_pool_id)
+            msg.push_u32_le(pool_sz.to_u32())
+            osmund_wm.wl_wire.finish_msg(mut msg, hp, 0u16)
+            let fds: [i32; 1] = [mfd]
+            let _ = osmund_wm.os_unix.PosixScm.send_with_fds(nc.sock_fd, msg.view_of(), fds)
 
-        for bi in 0..2u32 {
-            let bid = if bi == 0u32 { CID_BUF0 } else { CID_BUF1 }
-            let off = (bi.to_u64() * nc.frame_bytes).to_u32()
-            let hb = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, CID_SHM_POOL, 0u16)
-            nc.out_buf.push_u32_le(bid)
-            nc.out_buf.push_u32_le(off)
-            nc.out_buf.push_u32_le(nc.width.to_u32())
-            nc.out_buf.push_u32_le(nc.height.to_u32())
-            nc.out_buf.push_u32_le(nc.stride)
-            nc.out_buf.push_u32_le(1u32) // XRGB8888
-            osmund_wm.wl_wire.finish_msg(mut nc.out_buf, hb, 0u16)
+            nc.buf0_id = nc.alloc_id()
+            nc.buf1_id = nc.alloc_id()
+            for bi in 0..2u32 {
+                let bid = if bi == 0u32 { nc.buf0_id } else { nc.buf1_id }
+                let off = (bi.to_u64() * nc.frame_bytes).to_u32()
+                let hb = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, nc.shm_pool_id, 0u16)
+                nc.out_buf.push_u32_le(bid)
+                nc.out_buf.push_u32_le(off)
+                nc.out_buf.push_u32_le(nc.width.to_u32())
+                nc.out_buf.push_u32_le(nc.height.to_u32())
+                nc.out_buf.push_u32_le(nc.stride)
+                nc.out_buf.push_u32_le(1u32) // XRGB8888
+                osmund_wm.wl_wire.finish_msg(mut nc.out_buf, hb, 0u16)
+            }
+            nested_flush(mut nc)
         }
-        nested_flush(mut nc)
-    }
-
-    if nc.has_seat {
-        let hp = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, CID_SEAT, 0u16)
-        nc.out_buf.push_u32_le(CID_POINTER)
-        osmund_wm.wl_wire.finish_msg(mut nc.out_buf, hp, 0u16)
-        let hk = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, CID_SEAT, 1u16)
-        nc.out_buf.push_u32_le(CID_KEYBOARD)
-        osmund_wm.wl_wire.finish_msg(mut nc.out_buf, hk, 1u16)
-        nested_flush(mut nc)
     }
 }
 
@@ -179,41 +190,43 @@ pub fn NestedWlClient.connect(host_socket_path: str, width: i32, height: i32) ->
         frame_bytes: stride.to_u64() * height.to_u64()
         front_idx: 0u32
         configured: false
-        has_compositor: false
-        has_shm: false
-        has_xdg: false
-        has_seat: false
+        window_created: false
+        next_id: 2u32
+        registry_id: 0u32
+        sync_cb_id: 0u32
+        compositor_id: 0u32
+        compositor_ver: 0u32
+        shm_id: 0u32
+        xdg_wm_base_id: 0u32
+        seat_id: 0u32
+        surface_id: 0u32
+        xdg_surface_id: 0u32
+        xdg_toplevel_id: 0u32
+        shm_pool_id: 0u32
+        buf0_id: 0u32
+        buf1_id: 0u32
+        pointer_id: 0u32
+        keyboard_id: 0u32
         in_buf: std.bytes.Bytes.with_capacity(4096u64)
         in_pos: 0u64
         out_buf: std.bytes.Bytes.with_capacity(1024u64)
         rx_scratch: [0u8; 4096]
         fd_scratch: [0i32; 8]
     }
-    // wl_display.get_registry(CID_REGISTRY) + sync(CID_SYNC_CB)
+    // wl_display.get_registry(registry_id=2) + sync(sync_cb_id=3)
+    nc.registry_id = nc.alloc_id()
     let hr = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, CID_DISPLAY, 1u16)
-    nc.out_buf.push_u32_le(CID_REGISTRY)
+    nc.out_buf.push_u32_le(nc.registry_id)
     osmund_wm.wl_wire.finish_msg(mut nc.out_buf, hr, 1u16)
+    nc.sync_cb_id = nc.alloc_id()
     let hs = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, CID_DISPLAY, 0u16)
-    nc.out_buf.push_u32_le(CID_SYNC_CB)
+    nc.out_buf.push_u32_le(nc.sync_cb_id)
     osmund_wm.wl_wire.finish_msg(mut nc.out_buf, hs, 0u16)
     nested_flush(mut nc)
     .Some(nc)
 }
 
-pub fn NestedWlClient.poll_events(mut nc: NestedWlClient, mut out_events: Vec<BackendEvent>) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
-    if nc.sock_fd < 0i32 { return }
-    loop () {
-        let nfds: u64 = 0u64
-        let n = osmund_wm.os_unix.PosixScm.recv_with_fds(nc.sock_fd, mut nc.rx_scratch, mut nc.fd_scratch, mut nfds)
-        for fi in 0..nfds { osmund_wm.os_unix.close_raw_fd(nc.fd_scratch[fi]) }
-        if n == -1i64 { break }
-        if n <= 0i64 {
-            out_events.push(.CloseRequested)
-            break
-        }
-        nc.in_buf.push_bytes(nc.rx_scratch[0u64..n.to_u64()])
-    }
-
+priv fn NestedWlClient.process_in_buf(mut nc: NestedWlClient, mut out_events: Vec<BackendEvent>) needs { osmund_wm.os_unix.PosixScm, std.sys.Stdio } {
     let msg_buf: [u8; 2048] = [0u8; 2048]
     loop () {
         let pos = nc.in_pos
@@ -232,58 +245,80 @@ pub fn NestedWlClient.poll_events(mut nc: NestedWlClient, mut out_events: Vec<Ba
         nc.in_pos = pos + mlen
 
         let r = osmund_wm.wl_wire.Reader.new()
-        if hdr.object_id == CID_REGISTRY && hdr.opcode == 0u16 {
+        if hdr.object_id == CID_DISPLAY && hdr.opcode == 0u16 {
+            // wl_display.error(object_id, code, message) — always log to stderr so protocol errors are never silent!
+            let err_obj = r.u32(p) ?? 0u32
+            let err_code = r.u32(p) ?? 0u32
+            let err_msg = r.str_owned(p) ?? ""
+            std.sys.Stdio.eprintln("osmund-wm: nested Wayland protocol error (obj=$err_obj code=$err_code): $err_msg")
+            out_events.push(.CloseRequested)
+        } else if nc.registry_id != 0u32 && hdr.object_id == nc.registry_id && hdr.opcode == 0u16 {
             if r.u32(p) is .Some(name) {
                 if r.str_owned(p) is .Some(iface) {
                     let ver = r.u32(p) ?? 1u32
-                    if iface == "wl_compositor" && !nc.has_compositor {
-                        nc.has_compositor = true
-                        nested_bind_global(mut nc, name, iface, std.num.min(ver, 4u32), CID_COMPOSITOR)
-                    } else if iface == "wl_shm" && !nc.has_shm {
-                        nc.has_shm = true
-                        nested_bind_global(mut nc, name, iface, 1u32, CID_SHM)
-                    } else if iface == "xdg_wm_base" && !nc.has_xdg {
-                        nc.has_xdg = true
-                        nested_bind_global(mut nc, name, iface, std.num.min(ver, 2u32), CID_XDG_WM_BASE)
-                    } else if iface == "wl_seat" && !nc.has_seat {
-                        nc.has_seat = true
-                        nested_bind_global(mut nc, name, iface, std.num.min(ver, 5u32), CID_SEAT)
+                    if iface == "wl_compositor" && nc.compositor_id == 0u32 {
+                        let bver = std.num.min(ver, 4u32)
+                        nc.compositor_ver = bver
+                        nc.compositor_id = nested_bind_global(mut nc, name, iface, bver)
+                    } else if iface == "wl_shm" && nc.shm_id == 0u32 {
+                        nc.shm_id = nested_bind_global(mut nc, name, iface, 1u32)
+                    } else if iface == "xdg_wm_base" && nc.xdg_wm_base_id == 0u32 {
+                        nc.xdg_wm_base_id = nested_bind_global(mut nc, name, iface, std.num.min(ver, 2u32))
+                    } else if iface == "wl_seat" && nc.seat_id == 0u32 {
+                        nc.seat_id = nested_bind_global(mut nc, name, iface, std.num.min(ver, 5u32))
                     }
                 }
             }
-        } else if hdr.object_id == CID_SYNC_CB && hdr.opcode == 0u16 {
+        } else if nc.sync_cb_id != 0u32 && hdr.object_id == nc.sync_cb_id && hdr.opcode == 0u16 {
             nested_create_window(mut nc)
-        } else if hdr.object_id == CID_XDG_WM_BASE && hdr.opcode == 0u16 {
+        } else if nc.seat_id != 0u32 && hdr.object_id == nc.seat_id && hdr.opcode == 0u16 {
+            // wl_seat.capabilities(uint caps): bind pointer/keyboard sequentially only when advertised
+            if r.u32(p) is .Some(caps) {
+                if (caps & 1u32) != 0u32 && nc.pointer_id == 0u32 {
+                    nc.pointer_id = nc.alloc_id()
+                    let hp = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, nc.seat_id, 0u16)
+                    nc.out_buf.push_u32_le(nc.pointer_id)
+                    osmund_wm.wl_wire.finish_msg(mut nc.out_buf, hp, 0u16)
+                }
+                if (caps & 2u32) != 0u32 && nc.keyboard_id == 0u32 {
+                    nc.keyboard_id = nc.alloc_id()
+                    let hk = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, nc.seat_id, 1u16)
+                    nc.out_buf.push_u32_le(nc.keyboard_id)
+                    osmund_wm.wl_wire.finish_msg(mut nc.out_buf, hk, 1u16)
+                }
+            }
+        } else if nc.xdg_wm_base_id != 0u32 && hdr.object_id == nc.xdg_wm_base_id && hdr.opcode == 0u16 {
             // ping(serial) -> pong(serial)
             if r.u32(p) is .Some(ser) {
-                let hp = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, CID_XDG_WM_BASE, 3u16)
+                let hp = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, nc.xdg_wm_base_id, 3u16)
                 nc.out_buf.push_u32_le(ser)
                 osmund_wm.wl_wire.finish_msg(mut nc.out_buf, hp, 3u16)
             }
-        } else if hdr.object_id == CID_XDG_SURFACE && hdr.opcode == 0u16 {
-            // configure(serial) -> ack_configure(serial)
+        } else if nc.xdg_surface_id != 0u32 && hdr.object_id == nc.xdg_surface_id && hdr.opcode == 0u16 {
+            // configure(serial) -> ack_configure(serial) + signal initial frame present!
             if r.u32(p) is .Some(ser) {
-                let ha = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, CID_XDG_SURFACE, 4u16)
+                let ha = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, nc.xdg_surface_id, 4u16)
                 nc.out_buf.push_u32_le(ser)
                 osmund_wm.wl_wire.finish_msg(mut nc.out_buf, ha, 4u16)
                 nc.configured = true
+                out_events.push(.Configured)
             }
-        } else if hdr.object_id == CID_XDG_TOPLEVEL && hdr.opcode == 1u16 {
+        } else if nc.xdg_toplevel_id != 0u32 && hdr.object_id == nc.xdg_toplevel_id && hdr.opcode == 1u16 {
             out_events.push(.CloseRequested)
-        } else if hdr.object_id == CID_KEYBOARD && hdr.opcode == 3u16 {
+        } else if nc.keyboard_id != 0u32 && hdr.object_id == nc.keyboard_id && hdr.opcode == 3u16 {
             // key(serial, time, key, state)
             let _ = r.u32(p)
             let _ = r.u32(p)
             let key = r.u32(p) ?? 0u32
             let st = r.u32(p) ?? 0u32
             out_events.push(.Key { keycode: key, pressed: st != 0u32 })
-        } else if hdr.object_id == CID_POINTER && hdr.opcode == 2u16 {
+        } else if nc.pointer_id != 0u32 && hdr.object_id == nc.pointer_id && hdr.opcode == 2u16 {
             // motion(time, sx_256, sy_256)
             let _ = r.u32(p)
             let sx = (r.i32(p) ?? 0i32) >> 8i32
             let sy = (r.i32(p) ?? 0i32) >> 8i32
             out_events.push(.PointerMotionAbs { x: sx, y: sy })
-        } else if hdr.object_id == CID_POINTER && hdr.opcode == 3u16 {
+        } else if nc.pointer_id != 0u32 && hdr.object_id == nc.pointer_id && hdr.opcode == 3u16 {
             // button(serial, time, button, state)
             let _ = r.u32(p)
             let _ = r.u32(p)
@@ -301,9 +336,25 @@ pub fn NestedWlClient.poll_events(mut nc: NestedWlClient, mut out_events: Vec<Ba
     nested_flush(mut nc)
 }
 
+pub fn NestedWlClient.poll_events(mut nc: NestedWlClient, mut out_events: Vec<BackendEvent>) needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Stdio } {
+    if nc.sock_fd < 0i32 { return }
+    loop () {
+        let nfds: u64 = 0u64
+        let n = osmund_wm.os_unix.PosixScm.recv_with_fds(nc.sock_fd, mut nc.rx_scratch, mut nc.fd_scratch, mut nfds)
+        for fi in 0..nfds { osmund_wm.os_unix.close_raw_fd(nc.fd_scratch[fi]) }
+        if n == -1i64 { break }
+        if n <= 0i64 {
+            out_events.push(.CloseRequested)
+            break
+        }
+        nc.in_buf.push_bytes(nc.rx_scratch[0u64..n.to_u64()])
+    }
+    nc.process_in_buf(mut out_events)
+}
+
 pub fn NestedWlClient.present(mut nc: NestedWlClient, pixels: [u32], w: i32, h: i32) -> osmund_wm_core.pipeline.DrawOutcome needs { osmund_wm.os_unix.PosixScm } {
     if nc.sock_fd < 0i32 || nc.shm_fd < 0i32 { return .OutputLost }
-    if !nc.configured { return .BusyRetry }
+    if !nc.configured || nc.surface_id == 0u32 || nc.buf0_id == 0u32 || nc.buf1_id == 0u32 { return .BusyRetry }
     let back = 1u32 - nc.front_idx
     let off = back.to_u64() * nc.frame_bytes
     let ok = osmund_wm.os_unix.PosixScm.write_shm_fd(
@@ -319,22 +370,23 @@ pub fn NestedWlClient.present(mut nc: NestedWlClient, pixels: [u32], w: i32, h: 
         nc.stride,
     )
     if ok == 0u32 { return .BusyRetry }
-    let bid = if back == 0u32 { CID_BUF0 } else { CID_BUF1 }
-    // wl_surface.attach(bid, 0, 0) + damage_buffer(0,0,w,h) + commit
-    let ha = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, CID_SURFACE, 1u16)
+    let bid = if back == 0u32 { nc.buf0_id } else { nc.buf1_id }
+    // wl_surface.attach(bid, 0, 0) + damage_buffer/damage(0,0,w,h) + commit
+    let ha = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, nc.surface_id, 1u16)
     nc.out_buf.push_u32_le(bid)
     nc.out_buf.push_u32_le(0u32)
     nc.out_buf.push_u32_le(0u32)
     osmund_wm.wl_wire.finish_msg(mut nc.out_buf, ha, 1u16)
 
-    let hd = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, CID_SURFACE, 9u16)
+    let dmg_op = if nc.compositor_ver >= 4u32 { 9u16 } else { 2u16 }
+    let hd = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, nc.surface_id, dmg_op)
     nc.out_buf.push_u32_le(0u32)
     nc.out_buf.push_u32_le(0u32)
     nc.out_buf.push_u32_le(nc.width.to_u32())
     nc.out_buf.push_u32_le(nc.height.to_u32())
-    osmund_wm.wl_wire.finish_msg(mut nc.out_buf, hd, 9u16)
+    osmund_wm.wl_wire.finish_msg(mut nc.out_buf, hd, dmg_op)
 
-    let hc = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, CID_SURFACE, 6u16)
+    let hc = osmund_wm.wl_wire.begin_msg(mut nc.out_buf, nc.surface_id, 6u16)
     osmund_wm.wl_wire.finish_msg(mut nc.out_buf, hc, 6u16)
     nc.front_idx = back
     nested_flush(mut nc)
@@ -356,10 +408,23 @@ pub fn NestedWlClient.empty() -> NestedWlClient {
         frame_bytes: 0u64
         front_idx: 0u32
         configured: false
-        has_compositor: false
-        has_shm: false
-        has_xdg: false
-        has_seat: false
+        window_created: false
+        next_id: 2u32
+        registry_id: 0u32
+        sync_cb_id: 0u32
+        compositor_id: 0u32
+        compositor_ver: 0u32
+        shm_id: 0u32
+        xdg_wm_base_id: 0u32
+        seat_id: 0u32
+        surface_id: 0u32
+        xdg_surface_id: 0u32
+        xdg_toplevel_id: 0u32
+        shm_pool_id: 0u32
+        buf0_id: 0u32
+        buf1_id: 0u32
+        pointer_id: 0u32
+        keyboard_id: 0u32
         in_buf: std.bytes.Bytes.new()
         in_pos: 0u64
         out_buf: std.bytes.Bytes.new()
@@ -437,7 +502,7 @@ pub fn DisplayBackend.open_drm() -> Option<DisplayBackend> needs { osmund_wm.os_
     })
 }
 
-pub fn DisplayBackend.poll_events(mut b: DisplayBackend, mut out: Vec<BackendEvent>) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+pub fn DisplayBackend.poll_events(mut b: DisplayBackend, mut out: Vec<BackendEvent>) needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Stdio } {
     out.clear()
     match b.kind {
         .Headless => {}
@@ -520,4 +585,57 @@ pub fn DisplayBackend.close(mut b: DisplayBackend) needs { osmund_wm.os_unix.Pos
     }
     b.evdev_fds.clear()
     b.nested.close()
+}
+
+test "NestedWlClient allocates strictly sequential client IDs regardless of host global order and emits Configured" {
+    provide { osmund_wm.os_unix.PosixScm } {
+        provide { std.sys.SystemStdio } {
+            let nc = NestedWlClient.empty()
+            nc.registry_id = nc.alloc_id() // 2
+            nc.sync_cb_id = nc.alloc_id()  // 3
+            assert nc.registry_id == 2u32 && nc.sync_cb_id == 3u32
+
+            // Simulate host advertising globals in reverse/arbitrary order (seat -> xdg_wm_base -> shm -> compositor)
+            let names: [u32; 4] = [10u32, 20u32, 30u32, 40u32]
+            let ifaces: [str; 4] = ["wl_seat", "xdg_wm_base", "wl_shm", "wl_compositor"]
+            let vers: [u32; 4] = [9u32, 7u32, 1u32, 6u32]
+            for gi in 0..4u64 {
+                let hg = osmund_wm.wl_wire.begin_msg(mut nc.in_buf, nc.registry_id, 0u16)
+                nc.in_buf.push_u32_le(names[gi])
+                osmund_wm.wl_wire.push_str_wl(mut nc.in_buf, ifaces[gi])
+                nc.in_buf.push_u32_le(vers[gi])
+                osmund_wm.wl_wire.finish_msg(mut nc.in_buf, hg, 0u16)
+            }
+            // Send wl_callback.done(sync_cb_id) to trigger window creation
+            let hd = osmund_wm.wl_wire.begin_msg(mut nc.in_buf, nc.sync_cb_id, 0u16)
+            nc.in_buf.push_u32_le(1u32)
+            osmund_wm.wl_wire.finish_msg(mut nc.in_buf, hd, 0u16)
+
+            let evs: Vec<BackendEvent> = Vec.new()
+            nc.process_in_buf(mut evs)
+
+            // Verify strictly monotonic IDs 4, 5, 6, 7 for globals and 8, 9, 10 for surface/xdg_surface/toplevel!
+            assert nc.seat_id == 4u32
+            assert nc.xdg_wm_base_id == 5u32
+            assert nc.shm_id == 6u32
+            assert nc.compositor_id == 7u32
+            assert nc.surface_id == 8u32
+            assert nc.xdg_surface_id == 9u32
+            assert nc.xdg_toplevel_id == 10u32
+            assert nc.pointer_id == 0u32 && nc.keyboard_id == 0u32 // deferred until wl_seat.capabilities!
+
+            // Deliver wl_seat.capabilities(pointer | keyboard = 3) + xdg_surface.configure(serial=42)
+            let hcap = osmund_wm.wl_wire.begin_msg(mut nc.in_buf, nc.seat_id, 0u16)
+            nc.in_buf.push_u32_le(3u32)
+            osmund_wm.wl_wire.finish_msg(mut nc.in_buf, hcap, 0u16)
+            let hcfg = osmund_wm.wl_wire.begin_msg(mut nc.in_buf, nc.xdg_surface_id, 0u16)
+            nc.in_buf.push_u32_le(42u32)
+            osmund_wm.wl_wire.finish_msg(mut nc.in_buf, hcfg, 0u16)
+
+            nc.process_in_buf(mut evs)
+            assert nc.pointer_id == 11u32 && nc.keyboard_id == 12u32
+            assert nc.configured
+            assert evs.len() == 1u64 && evs[0u64] == .Configured
+        }
+    }
 }

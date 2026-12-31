@@ -375,17 +375,22 @@ def main():
         env.pop("WAYLAND_DISPLAY", None)
         env.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
         comp = subprocess.Popen(
-            [str(WM_BIN), "--no-fb"],
+            [str(WM_BIN), "--no-fb", "--config", "auto"],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
         client_proc = None
+        ready_meta = {}
         try:
             ready = comp.stdout.readline().strip()
             wl_name = re.search(r"socket=(\S+)", ready).group(1)
             osm_ipc_sock = re.search(r"ipc=(\S*)", ready).group(1)
+            for k in ("sources", "binds", "rules", "layerrules", "startup_us"):
+                m = re.search(rf"{k}=(\d+)", ready)
+                if m:
+                    ready_meta[k] = int(m.group(1))
             osm_wl_sock = os.path.join(rt, wl_name)
             time.sleep(0.08)
             osm_idle_mem = read_proc_mem(comp.pid)
@@ -425,11 +430,37 @@ def main():
         if osm_globals[k] < hypr_globals[k]
     ]
 
-    # 4. Compute IPC & schema parity
+    # 4. Compute IPC & schema parity (fair apples-to-apples: track payload byte sizes & exclude material size mismatches like j/descriptions from headline speedup)
     osm_supported = sum(1 for q in IPC_QUERIES_18 if osm_ipc[q]["ok"])
     hypr_supported = sum(1 for q in IPC_QUERIES_18 if hypr_ipc and hypr_ipc[q]["ok"]) if hypr_ipc else len(IPC_QUERIES_18)
     schema_checks = check_schema_parity(hypr_ipc, osm_ipc)
     schema_all_ok = all(v["ok"] for v in schema_checks.values())
+
+    # Honest device & real PID sanity checks
+    osm_inst = osm_ipc["j/instances"]["sample"]
+    osm_devs = osm_ipc["j/devices"]["sample"]
+    inst_pid_ok = isinstance(osm_inst, list) and len(osm_inst) == 1 and isinstance(osm_inst[0].get("pid"), int) and osm_inst[0]["pid"] > 0
+    honest_devices_ok = isinstance(osm_devs, dict) and osm_devs.get("tablets") == []
+
+    comparable_speedups = []
+    excluded_from_headline = {}
+    for q in IPC_QUERIES_18:
+        if not hypr_ipc:
+            continue
+        hq = hypr_ipc[q]
+        oq = osm_ipc[q]
+        if not (hq["ok"] and oq["ok"] and hq["p50_us"] and oq["p50_us"] and oq["p50_us"] > 0):
+            excluded_from_headline[q] = "one side unsupported"
+            continue
+        hb = max(hq["bytes"], 1)
+        ob = max(oq["bytes"], 1)
+        size_ratio = max(hb / ob, ob / hb)
+        if q == "j/descriptions" or (max(hb, ob) >= 256 and size_ratio > 3.0):
+            excluded_from_headline[q] = f"payload size differs ({hq['bytes']:,} B vs {oq['bytes']:,} B)"
+            continue
+        comparable_speedups.append(hq["p50_us"] / oq["p50_us"])
+
+    headline_median_speedup = round(statistics.median(comparable_speedups), 2) if comparable_speedups else None
 
     osm_opt3 = measure_binary(WM_BIN)
     osm_optz = measure_binary(WM_OPTZ_BIN) if WM_OPTZ_BIN.exists() else {}
@@ -437,6 +468,7 @@ def main():
     summary = {
         "live_hyprland_connected": has_live_hyprland,
         "hyprland_version": hypr_ver,
+        "osmund_config_loaded": ready_meta,
         "wayland_protocols": {
             "hyprland_count": len(hypr_globals),
             "osmund_count": len(osm_globals),
@@ -451,12 +483,20 @@ def main():
             "total": len(IPC_QUERIES_18),
             "hyprland_supported": hypr_supported,
             "osmund_supported": osm_supported,
+            "headline_comparable_count": len(comparable_speedups),
+            "headline_median_speedup": headline_median_speedup,
+            "excluded_from_headline": excluded_from_headline,
+            "instances_pid_ok": inst_pid_ok,
+            "honest_devices_ok": honest_devices_ok,
             "per_query": {
                 q: {
                     "hyprland_ok": hypr_ipc[q]["ok"] if hypr_ipc else None,
                     "hyprland_p50_us": hypr_ipc[q]["p50_us"] if hypr_ipc else None,
+                    "hyprland_bytes": hypr_ipc[q]["bytes"] if hypr_ipc else None,
                     "osmund_ok": osm_ipc[q]["ok"],
                     "osmund_p50_us": osm_ipc[q]["p50_us"],
+                    "osmund_bytes": osm_ipc[q]["bytes"],
+                    "excluded_from_headline": q in excluded_from_headline,
                 }
                 for q in IPC_QUERIES_18
             },
@@ -476,22 +516,41 @@ def main():
 
     (ROOT / "build" / "compare-hyprland.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
-    # Pretty side-by-side table
+    # Pretty side-by-side table with exact payload byte sizes
     mode = f"LIVE Hyprland {hypr_ver}" if has_live_hyprland else f"Baseline Hyprland {hypr_ver}"
-    print(f"=== Head-to-Head Parity & Performance: {mode} vs osmund-wm ===")
+    print(f"=== Head-to-Head Parity & Performance: {mode} vs osmund-wm (--config auto) ===")
+    if ready_meta:
+        print(f"osmund-wm config: sources={ready_meta.get('sources', 0)} | binds={ready_meta.get('binds', 0)} | rules={ready_meta.get('rules', 0)} | layerrules={ready_meta.get('layerrules', 0)}")
     print(f"Wayland globals : Hyprland={len(hypr_globals)} | osmund-wm={len(osm_globals)} | missing={len(missing_globals)} | older={len(older_versions)} | extra={len(extra_globals)}")
-    print(f"hyprctl IPC     : Hyprland={hypr_supported}/{len(IPC_QUERIES_18)} | osmund-wm={osm_supported}/{len(IPC_QUERIES_18)} | schema_parity={'PASS' if schema_all_ok else 'FAIL'}")
+    print(f"hyprctl IPC     : Hyprland={hypr_supported}/{len(IPC_QUERIES_18)} | osmund-wm={osm_supported}/{len(IPC_QUERIES_18)} | schema_parity={'PASS' if schema_all_ok else 'FAIL'} | pid_ok={inst_pid_ok} | honest_devices={honest_devices_ok}")
     print("")
-    print(f"{'Query':<20} {'Hyprland p50 (µs)':>18} {'osmund-wm p50 (µs)':>20} {'Speedup':>10} {'Status':>8}")
-    print("-" * 80)
+    print(f"{'Query':<20} {'Hypr p50 (µs)':>14} {'Hyprland B':>11} {'Osm p50 (µs)':>14} {'osmund-wm B':>12} {'Speedup':>10} {'Status':>8}")
+    print("-" * 95)
     for q in IPC_QUERIES_18:
         hp = hypr_ipc[q]["p50_us"] if hypr_ipc else None
+        hb = hypr_ipc[q]["bytes"] if hypr_ipc else None
         op = osm_ipc[q]["p50_us"]
-        sp = f"{hp / op:.2f}x" if (hp and op and op > 0) else "—"
+        ob = osm_ipc[q]["bytes"]
+        if q in excluded_from_headline:
+            sp = "excl.*"
+        elif hp and op and op > 0:
+            sp = f"{hp / op:.2f}x"
+        else:
+            sp = "—"
         hp_s = f"{hp:.1f}" if hp is not None else "n/a"
+        hb_s = f"{hb:,}" if hb is not None else "n/a"
         op_s = f"{op:.1f}" if op is not None else "ERR"
+        ob_s = f"{ob:,}"
         st = "OK" if osm_ipc[q]["ok"] else "FAIL"
-        print(f"{q:<20} {hp_s:>18} {op_s:>20} {sp:>10} {st:>8}")
+        print(f"{q:<20} {hp_s:>14} {hb_s:>11} {op_s:>14} {ob_s:>12} {sp:>10} {st:>8}")
+
+    if excluded_from_headline:
+        print("")
+        print("* Excluded from headline speedup ratio (non-comparable payload size or unsupported on one side):")
+        for q, reason in excluded_from_headline.items():
+            print(f"    - {q}: {reason}")
+    if headline_median_speedup is not None:
+        print(f"Fair comparable-payload median IPC speedup ({len(comparable_speedups)} queries): {headline_median_speedup:.2f}x")
 
     print("")
     print("Schema Parity Checks:")
@@ -514,6 +573,8 @@ def main():
     assert len(older_versions) == 0, f"Older Wayland protocol versions: {older_versions}"
     assert osm_supported == len(IPC_QUERIES_18), f"Only {osm_supported}/{len(IPC_QUERIES_18)} IPC queries supported"
     assert schema_all_ok, f"Schema parity mismatch: {json.dumps(schema_checks, indent=2)}"
+    assert inst_pid_ok, f"j/instances must report real non-zero PID: {osm_inst}"
+    assert honest_devices_ok, f"j/devices must not invent fake tablets: {osm_devs}"
 
 
 if __name__ == "__main__":

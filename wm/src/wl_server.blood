@@ -476,10 +476,12 @@ pub struct DmabufBufferRecord {
 @derive(Copy)
 pub struct DmabufScanoutInfo {
     pub dmabuf_fd: i32
+    pub offset: u32
     pub width: i32
     pub height: i32
     pub stride: u32
     pub format: u32
+    pub modifier: u64
     pub tearing_hint: bool
     pub content_type: osmund_wm_core.dmabuf.ContentType
 }
@@ -526,6 +528,7 @@ pub struct WlClient {
     pub text_input_enabled: bool
     pub text_input_surrounding: str
     pub text_input_purpose: u32
+    pub compositor_ver: u32
     pub next_server_id: u32
 }
 
@@ -563,6 +566,7 @@ pub fn WlClient.new(id: u32, raw_fd: i32, pid: i32) -> WlClient {
         text_input_enabled: false
         text_input_surrounding: ""
         text_input_purpose: 0u32
+        compositor_ver: 0u32
         next_server_id: 0xFF00_0000u32
     }
 }
@@ -618,6 +622,7 @@ priv struct ServerCounters {
     repeat_delay: i32
     session_locked: bool
     ctm_owner_cid: u32
+    advertise_dmabuf: bool
 }
 
 priv fn ServerCounters.bump_serial(mut sc: ServerCounters) -> u32 {
@@ -680,6 +685,7 @@ pub struct WlServer {
     pub pointer_client_id: u32
     pub pointer_surface_id: u32
     pub session_locked: bool
+    pub experimental_dmabuf: bool
     pub ctm_owner_client_id: u32
     pub output_ctms: Vec<OutputCtm>
     pub pres_seq: u64
@@ -768,6 +774,7 @@ pub fn WlServer.create(
         pointer_client_id: 0u32
         pointer_surface_id: 0u32
         session_locked: false
+        experimental_dmabuf: false
         ctm_owner_client_id: 0u32
         output_ctms: Vec.new()
         pres_seq: 0u64
@@ -807,6 +814,7 @@ pub fn WlServer.dummy_for_test(width: i32, height: i32) -> WlServer {
         pointer_client_id: 0u32
         pointer_surface_id: 0u32
         session_locked: false
+        experimental_dmabuf: false
         ctm_owner_client_id: 0u32
         output_ctms: Vec.new()
         pres_seq: 0u64
@@ -1029,7 +1037,9 @@ priv fn dispatch_display(mut c: WlClient, mut sc: ServerCounters, opcode: u16, p
             send_global(mut c, reg_id, GLOBAL_HYPR_FOCUS_GRAB, "hyprland_focus_grab_manager_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_HYPR_SHORTCUTS, "hyprland_global_shortcuts_manager_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_HYPR_EXPORT, "hyprland_toplevel_export_manager_v1", 2u32)
-            send_global(mut c, reg_id, GLOBAL_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 5u32)
+            if sc.advertise_dmabuf {
+                send_global(mut c, reg_id, GLOBAL_LINUX_DMABUF, "zwp_linux_dmabuf_v1", 5u32)
+            }
             send_global(mut c, reg_id, GLOBAL_DRM_SYNCOBJ, "wp_linux_drm_syncobj_manager_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_TEARING_CTRL, "wp_tearing_control_manager_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_COLOR_MGMT, "wp_color_manager_v1", 1u32)
@@ -1048,7 +1058,9 @@ priv fn dispatch_display(mut c: WlClient, mut sc: ServerCounters, opcode: u16, p
             send_global(mut c, reg_id, GLOBAL_HYPR_SURFACE, "hyprland_surface_manager_v1", 2u32)
             send_global(mut c, reg_id, GLOBAL_HYPR_TOPLEVEL_MAP, "hyprland_toplevel_mapping_manager_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_KDE_SERVER_DECO, "org_kde_kwin_server_decoration_manager", 1u32)
-            send_global(mut c, reg_id, GLOBAL_WL_DRM, "wl_drm", 2u32)
+            if sc.advertise_dmabuf {
+                send_global(mut c, reg_id, GLOBAL_WL_DRM, "wl_drm", 2u32)
+            }
             send_global(mut c, reg_id, GLOBAL_DRM_LEASE, "wp_drm_lease_device_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_POINTER_WARP, "wp_pointer_warp_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_SYSTEM_BELL, "xdg_system_bell_v1", 1u32)
@@ -1074,7 +1086,10 @@ priv fn dispatch_registry(
     let .Some(ver) = r.u32(payload) else { return }
     let .Some(new_id) = r.u32(payload) else { return }
 
-    if name == GLOBAL_COMPOSITOR { c.objects.insert(new_id, .Compositor) }
+    if name == GLOBAL_COMPOSITOR {
+        c.objects.insert(new_id, .Compositor)
+        c.compositor_ver = ver
+    }
     else if name == GLOBAL_SUBCOMPOSITOR { c.objects.insert(new_id, .Subcompositor) }
     else if name == GLOBAL_SHM {
         c.objects.insert(new_id, .Shm)
@@ -4457,6 +4472,7 @@ pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool nee
         repeat_delay: s.repeat_delay
         session_locked: s.session_locked
         ctm_owner_cid: s.ctm_owner_client_id
+        advertise_dmabuf: s.experimental_dmabuf
     }
 
     let small_buf: [u8; 256] = [0u8; 256]
@@ -4703,11 +4719,13 @@ priv fn notify_scale_on_client_recursive(mut c: WlClient, surf_obj_id: u32, scal
             osmund_wm.wl_wire.finish_msg(mut c.out_buf, hf, 0u16)
             changed = true
         }
-        // wl_surface.preferred_buffer_scale(int factor) = opcode 2 (wl_compositor v6)
-        let int_scale = std.num.max((eff_scale + 119u32) / 120u32, 1u32)
-        let hp = osmund_wm.wl_wire.begin_msg(mut c.out_buf, surf_obj_id, 2u16)
-        c.out_buf.push_u32_le(int_scale)
-        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hp, 2u16)
+        if c.compositor_ver >= 6u32 {
+            // wl_surface.preferred_buffer_scale(int factor) = opcode 2 (wl_compositor v6)
+            let int_scale = std.num.max((eff_scale + 119u32) / 120u32, 1u32)
+            let hp = osmund_wm.wl_wire.begin_msg(mut c.out_buf, surf_obj_id, 2u16)
+            c.out_buf.push_u32_le(int_scale)
+            osmund_wm.wl_wire.finish_msg(mut c.out_buf, hp, 2u16)
+        }
         // Send wl_surface.enter(output) once if client bound an output
         if c.outputs.len() > 0u64 {
             let he = osmund_wm.wl_wire.begin_msg(mut c.out_buf, surf_obj_id, 0u16)
@@ -5208,10 +5226,9 @@ pub fn WlServer.complete_image_copy(
     flush_client_out(mut s.clients[ci])
 }
 
-/// Returns DMABUF direct-scanout info for `win_id` when its current buffer is a valid `DmabufBuffer`.
-pub fn WlServer.surface_dmabuf_info(s: WlServer, win_id: u32) -> Option<DmabufScanoutInfo> {
-    let .Some((cid, sid)) = s.find_win_surface(win_id) else { return .None }
-    let .Some((ci, si)) = s.find_surface_idx_on_client(cid, sid) else { return .None }
+/// Returns DMABUF direct-scanout / linear-fallback info for a surface object `(client_id, surface_obj_id)`.
+pub fn WlServer.surface_dmabuf_info_by_obj(s: WlServer, client_id: u32, surface_obj_id: u32) -> Option<DmabufScanoutInfo> {
+    let .Some((ci, si)) = s.find_surface_idx_on_client(client_id, surface_obj_id) else { return .None }
     let buf_id = s.clients[ci].surfaces[si].current_buf_id
     if buf_id == 0u32 { return .None }
     if find_dmabuf_buf_idx(s.clients[ci], buf_id) is .Some(bi) {
@@ -5219,16 +5236,24 @@ pub fn WlServer.surface_dmabuf_info(s: WlServer, win_id: u32) -> Option<DmabufSc
         if rec.buf.planes.len() > 0u64 {
             return .Some(DmabufScanoutInfo {
                 dmabuf_fd: rec.plane0_fd
+                offset: rec.buf.planes[0u64].offset
                 width: rec.buf.width
                 height: rec.buf.height
                 stride: rec.buf.planes[0u64].stride
                 format: rec.buf.format
+                modifier: rec.buf.planes[0u64].modifier
                 tearing_hint: s.clients[ci].surfaces[si].tearing_hint
                 content_type: s.clients[ci].surfaces[si].content_type
             })
         }
     }
     .None
+}
+
+/// Returns DMABUF direct-scanout info for `win_id` when its current buffer is a valid `DmabufBuffer`.
+pub fn WlServer.surface_dmabuf_info(s: WlServer, win_id: u32) -> Option<DmabufScanoutInfo> {
+    let .Some((cid, sid)) = s.find_win_surface(win_id) else { return .None }
+    s.surface_dmabuf_info_by_obj(cid, sid)
 }
 
 /// Returns `(has_dmabuf, tearing_hint, content_type)` for `win_id` (zero-alloc query for `evaluate_scanout`).
@@ -5321,7 +5346,7 @@ test "wl_subsurface synced vs desynced commit semantics, place_above/below, and 
     let sc = ServerCounters {
         next_win_id: 1u32, next_serial: 1u32, width: 1920i32, height: 1080i32
         scale_120: 180u32, repeat_rate: 25i32, repeat_delay: 600i32
-        session_locked: false, ctm_owner_cid: 0u32
+        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: false
     }
     let actions: Vec<WlAction> = Vec.new()
     let empty_mimes: [str; 0] = []
@@ -5421,7 +5446,7 @@ test "xdg_positioner, xdg_popup, and wl_data_device start_drag wire protocol sta
     let sc = ServerCounters {
         next_win_id: 1u32, next_serial: 10u32, width: 1920i32, height: 1080i32
         scale_120: 120u32, repeat_rate: 25i32, repeat_delay: 600i32
-        session_locked: false, ctm_owner_cid: 0u32
+        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: false
     }
     let actions: Vec<WlAction> = Vec.new()
     let empty_mimes: [str; 0] = []
@@ -5515,7 +5540,7 @@ test "Milestones 13-20 protocols: 65 globals, zwp_linux_dmabuf_v1, syncobj, tear
     let sc = ServerCounters {
         next_win_id: 1u32, next_serial: 1u32, width: 1920i32, height: 1080i32
         scale_120: 120u32, repeat_rate: 40i32, repeat_delay: 250i32
-        session_locked: false, ctm_owner_cid: 0u32
+        session_locked: false, ctm_owner_cid: 0u32, advertise_dmabuf: true
     }
     let actions: Vec<WlAction> = Vec.new()
     let empty_mimes: [str; 0] = []
@@ -5627,7 +5652,7 @@ test "Milestone 20: all 12 new Wayland protocols & 4 bumped versions (65 globals
     let sc = ServerCounters {
         next_win_id: 1u32, next_serial: 1u32, width: 1920i32, height: 1080i32
         scale_120: 120u32, repeat_rate: 40i32, repeat_delay: 250i32
-        session_locked: true, ctm_owner_cid: 0u32
+        session_locked: true, ctm_owner_cid: 0u32, advertise_dmabuf: true
     }
     let actions: Vec<WlAction> = Vec.new()
     let empty_mimes: [str; 0] = []

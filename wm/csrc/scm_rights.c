@@ -20,6 +20,7 @@
 #include <drm/drm_mode.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/dma-buf.h>
 #include <linux/input.h>
 #include <signal.h>
 #include <stddef.h>
@@ -69,6 +70,10 @@ void osw_sys_install_signals(void) {
 
 uint32_t osw_sys_quit_requested(void) {
     return g_quit_flag ? 1u : 0u;
+}
+
+int32_t osw_sys_getpid(void) {
+    return (int32_t)getpid();
 }
 
 /* Returns >=0 bytes read, 0 on EOF, -1 on EAGAIN/EWOULDBLOCK, -2 on fatal error. */
@@ -711,6 +716,110 @@ uint32_t osw_sys_drm_scanout_dmabuf(int32_t handle, int32_t dmabuf_fd,
     struct drm_gem_close gc = { .handle = prime.handle };
     ioctl(o->fd, DRM_IOCTL_GEM_CLOSE, &gc);
     return ok;
+}
+
+/*
+ * CPU mmap fallback for linear (DRM_FORMAT_MOD_LINEAR == 0) DMABUF buffers when
+ * GPU/DRM direct scanout is unavailable (windowed, nested Wayland, or headless).
+ * Uses DMA_BUF_IOCTL_SYNC around mmap read (ignoring ENOTTY for memfd/test fds).
+ * Supports XRGB8888, ARGB8888, XBGR8888, ABGR8888. Returns 1 on success, 0 if unsupported.
+ */
+uint32_t osw_sys_blit_linear_dmabuf(int32_t dmabuf_fd,
+                                    uint32_t src_off,
+                                    uint32_t src_w, uint32_t src_h,
+                                    uint32_t src_stride,
+                                    uint32_t fourcc,
+                                    uint64_t modifier,
+                                    uint32_t *dst_fb, size_t dst_fb_len,
+                                    int32_t fb_w, int32_t fb_h,
+                                    int32_t dst_x, int32_t dst_y,
+                                    int32_t dst_w, int32_t dst_h,
+                                    uint8_t opa) {
+    if (modifier != 0ULL || dmabuf_fd < 0 || !dst_fb) return 0u;
+    if (src_w == 0u || src_h == 0u || src_stride < src_w * 4u) return 0u;
+    if (fb_w <= 0 || fb_h <= 0) return 0u;
+    if ((uint64_t)fb_w * (uint64_t)fb_h > (uint64_t)dst_fb_len) return 0u;
+
+    const uint32_t XR24 = 0x34325258u;
+    const uint32_t AR24 = 0x34325241u;
+    const uint32_t XB24 = 0x34324258u;
+    const uint32_t AB24 = 0x34324241u;
+    int has_alpha = 0;
+    int swap_rb = 0;
+    if (fourcc == XR24) { has_alpha = 0; swap_rb = 0; }
+    else if (fourcc == AR24) { has_alpha = 1; swap_rb = 0; }
+    else if (fourcc == XB24) { has_alpha = 0; swap_rb = 1; }
+    else if (fourcc == AB24) { has_alpha = 1; swap_rb = 1; }
+    else { return 0u; }
+
+    uint64_t rows_bytes = (uint64_t)src_h * (uint64_t)src_stride;
+    if (rows_bytes > (256ULL * 1024ULL * 1024ULL)) return 0u;
+    uint64_t map_len = (uint64_t)src_off + rows_bytes;
+    if (map_len < rows_bytes) return 0u;
+
+    struct stat st;
+    if (fstat(dmabuf_fd, &st) == 0 && st.st_size > 0 && (uint64_t)st.st_size < map_len) {
+        return 0u;
+    }
+
+    void *ptr = mmap(NULL, (size_t)map_len, PROT_READ, MAP_SHARED, dmabuf_fd, 0);
+    if (ptr == MAP_FAILED) return 0u;
+
+    struct dma_buf_sync sync_start = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
+    (void)ioctl(dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_start);
+
+    int32_t eff_w = (dst_w > 0 && (uint32_t)dst_w < src_w) ? dst_w : (int32_t)src_w;
+    int32_t eff_h = (dst_h > 0 && (uint32_t)dst_h < src_h) ? dst_h : (int32_t)src_h;
+    int32_t x0 = dst_x < 0 ? 0 : dst_x;
+    int32_t y0 = dst_y < 0 ? 0 : dst_y;
+    int32_t x1 = dst_x + eff_w;
+    int32_t y1 = dst_y + eff_h;
+    if (x1 > fb_w) x1 = fb_w;
+    if (y1 > fb_h) y1 = fb_h;
+
+    const uint8_t *src_base = (const uint8_t *)ptr + src_off;
+    for (int32_t dy = y0; dy < y1; dy++) {
+        int32_t sy = dy - dst_y;
+        const uint8_t *srow = src_base + (size_t)sy * (size_t)src_stride;
+        uint32_t *drow = dst_fb + (size_t)dy * (size_t)fb_w;
+        for (int32_t dx = x0; dx < x1; dx++) {
+            int32_t sx = dx - dst_x;
+            uint32_t px;
+            memcpy(&px, srow + (size_t)sx * 4u, 4u);
+            if (swap_rb) {
+                uint32_t r = px & 0xFFu;
+                uint32_t g = (px >> 8u) & 0xFFu;
+                uint32_t b = (px >> 16u) & 0xFFu;
+                uint32_t a = (px >> 24u) & 0xFFu;
+                px = (a << 24u) | (r << 16u) | (g << 8u) | b;
+            }
+            uint32_t sa = has_alpha ? ((px >> 24u) & 0xFFu) : 255u;
+            if (opa < 255u) {
+                sa = (sa * (uint32_t)opa) / 255u;
+            }
+            if (sa >= 255u) {
+                drow[dx] = 0xFF000000u | (px & 0x00FFFFFFu);
+            } else if (sa > 0u) {
+                uint32_t bg = drow[dx];
+                uint32_t inv = 255u - sa;
+                uint32_t sr = (px >> 16u) & 0xFFu;
+                uint32_t sg = (px >> 8u) & 0xFFu;
+                uint32_t sb = px & 0xFFu;
+                uint32_t br = (bg >> 16u) & 0xFFu;
+                uint32_t bg_g = (bg >> 8u) & 0xFFu;
+                uint32_t bb = bg & 0xFFu;
+                uint32_t nr = (sr * sa + br * inv) / 255u;
+                uint32_t ng = (sg * sa + bg_g * inv) / 255u;
+                uint32_t nb = (sb * sa + bb * inv) / 255u;
+                drow[dx] = 0xFF000000u | (nr << 16u) | (ng << 8u) | nb;
+            }
+        }
+    }
+
+    struct dma_buf_sync sync_end = { .flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ };
+    (void)ioctl(dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_end);
+    munmap(ptr, (size_t)map_len);
+    return 1u;
 }
 
 int32_t osw_sys_xwayland_spawn(const uint8_t *wl_disp, size_t wl_len, int32_t display_num) {

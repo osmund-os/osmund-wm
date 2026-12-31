@@ -1,35 +1,35 @@
-# `osmund-wm` — Full 1-to-1 Hyprland Port in Pure Zero-Unsafe Bloodlang (Linux & Windows)
+# `osmund-wm` — Hyprland 0.53 Port in Zero-Unsafe Bloodlang + Thin C OS Shims (Linux & Windows)
 
-**`osmund-wm`** is the official window manager of **[OSmund](https://osmund.uk)** ([`osmund-os/osmund`](https://github.com/osmund-os/osmund)) — a standalone, zero-`unsafe`, pure **[Bloodlang](https://blood-lang.org/)** (`v0.0.26`) 1-to-1 port of **Hyprland 0.53.x** running natively on **BOTH Linux AND Windows 10/11** from a single shared pure-Bloodlang engine (`wm_core`).
+**`osmund-wm`** is the official window manager of **[OSmund](https://osmund.uk)** ([`osmund-os/osmund`](https://github.com/osmund-os/osmund)) — a standalone Hyprland 0.53.x port built with a **pure zero-`unsafe` Bloodlang (`v0.0.26`) core** (`wm_core`, `wm`, `wm_win`, `wm_mcp`, ~25.6K LOC) paired with **thin C OS/kernel-UAPI shims** (~1.6K LOC C total for Linux POSIX/DRM/evdev/DMABUF, Win32/DWM, and MCP AF_UNIX/TCP), running natively on **BOTH Linux AND Windows 10/11** from a single shared pure-Bloodlang engine (`wm_core`) with **zero third-party shared libraries**.
 
 - **Website:** <https://osmund.uk>
 - **Standalone Repository:** <https://github.com/osmund-os/osmund-wm>
 - **Canonical Config Paths (`--config auto`):** `~/.config/osmund/wm.conf` → `~/.config/osmund/hyprland.conf` → `/usr/share/osmund/hypr/hyprland.conf` → `~/.config/hypr/hyprland.conf` (1-to-1 Hyprland fallback)
 
-> **Low footprint ≠ slow:** By eliminating third-party C++ runtime stacks, hidden GC pauses, and redundant memory copies, `osmund-wm` runs in **698 KB (Linux) / 346 KB (Windows)** with **0.00% idle CPU**, **1.20 MB idle PSS**, **1.13 ms cold start**, **79 ns zero-alloc tiling layout**, and **0.98–1.11 ms 5-client 1080p AVX2 compositing (>900 FPS)**.
+> **Low footprint ≠ slow:** By eliminating third-party C++ runtime stacks, hidden GC pauses, and redundant memory copies, `osmund-wm` ships as a **982 KB (CI) / 1.04 MB (local `--opt z`, `1.61 MB` `--opt 3`)** Linux binary (`libc.so.6` + `ld-linux` only) and **346 KB (`--opt z`)** Windows binary, with **0.00% idle CPU**, **~1.6–1.7 MB idle PSS** (`276 KB` private dirty), **~1.5 ms cold start** (`~400 µs` internal, unloaded), **~100 ns zero-alloc 5-window tiling layout**, **65 Wayland globals**, and **37 opt-in MCP tools / 11 resources**.
 
 ---
 
 ## Live Benchmarks: Low Footprint AND Blazing Speed (Linux & Windows)
 
-Measured on **Ubuntu 26.04 LTS (`x86_64` AVX2)** against live system **Hyprland 0.53.3** and natively on **Windows 11 (`10.0.26300`, AMD64)** using [`bench/run_benchmark.py`](bench/run_benchmark.py) and [`bench/run_windows_benchmark.py`](bench/run_windows_benchmark.py). Every PR & push automatically posts a live dual-OS benchmark table with `Δ` deltas via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+Measured on **Ubuntu 26.04 LTS (`x86_64` AVX2)** against live system **Hyprland 0.53.3** and natively on **Windows 11 (`10.0.26300`, AMD64)** using [`bench/run_benchmark.py`](bench/run_benchmark.py), [`bench/compare_hyprland.py`](bench/compare_hyprland.py) (with `--config auto` and per-query payload byte sizes), and [`bench/run_windows_benchmark.py`](bench/run_windows_benchmark.py). Every PR & push automatically posts a live dual-OS benchmark table with `Δ` deltas via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
-| Metric | Live Hyprland 0.53.3 (Linux C++) | `osmund-wm` (Linux, Bloodlang) | `osmund-wm-win.exe` (Windows 11, Bloodlang) | Why It Matters |
+| Metric | Live Hyprland 0.53.3 (Linux C++) | `osmund-wm` (Linux, Bloodlang + C UAPI) | `osmund-wm-win.exe` (Windows 11, Bloodlang + Win32 C) | Why It Matters |
 | --- | ---: | ---: | ---: | --- |
-| **Unsafe code (`std.Unsafe`)** | C++ manual pointers | **0** (CI-enforced) | **0** (CI-enforced) | Compile-time memory & FD safety |
+| **Unsafe Bloodlang (`std.Unsafe`)** | C++ manual pointers | **0** (CI-enforced; thin ~863 LOC C UAPI shim) | **0** (CI-enforced; thin ~492 LOC Win32 C shim) | Memory & FD safety in all WM/protocol logic |
 | **Third-party shared libs / DLLs** | **135** libs | **0** (`libc.so.6` + `ld-linux` only) | **0** (Windows OS + CRT DLLs only) | Zero dependency bloat / instant load |
-| **WM binary (`--opt z` / `--opt 3`)** | **9.97 MB** | **698.4 KB** / **1.065 MB** | **346.5 KB** / **478.5 KB** | **9.4× – 28× smaller** |
-| **MCP server binary (21 tools / 7 res)** | N/A | **706.4 KB** | **594.0 KB** | Native Bloodlang `mcp.stdio` |
+| **WM binary (`--opt z` / `--opt 3`)** | **9.97 MB** | **982 KB** (CI) / **1.04 MB** (local) / **1.61 MB** (`--opt 3`) | **346.5 KB** / **478.5 KB** | **6× – 10× smaller (Linux)** |
+| **MCP server binary (37 tools / 11 res)** | N/A | **790.4 KB** | **594.0 KB** | Native Bloodlang `mcp.stdio` + 127 LOC C IPC |
 | **Idle CPU (1s VFR / event wait)** | — | **0.00%** | **0.00%** | Zero background wakeups when idle |
-| **Active CPU (5-client burst)** | — | **12.92%** | Event-driven `select()` | Minimal active CPU budget |
-| **Idle RAM** | **24–140 MB PSS** (`15–94 MB` dirty) | **1.20 MB PSS** (`264 KB` dirty) | **2.67 MB Private** (`6.44 MB` WS) | **20× – 117× lower RAM** |
-| **10 Wayland clients RAM (`--no-fb`)** | — | **1.33 MB PSS** (`391 KB` dirty) | — | **~13 KB per client** |
-| **Cold Startup** | ~400–1,200+ ms | **1.13 ms wall** (`280 µs` internal) | **4.71 ms internal** (`35.3 ms` wall) | **~350× – 1,000× faster boot** |
-| **13-file `hyprland.conf` cold load** | ~400–1,200+ ms | **537 µs internal** (226 binds, 21 rules) | Shared `wm_core` parser | Sub-millisecond full config boot |
-| **Layout Recompute p50 (`1/5/10/50`w)** | — | **29 / 79 / 149 / 505 ns** | **100 / 200 / 300 / 1,400 ns** | `@budget(max_heap_allocs: 0)` |
-| **5-Client 1080p Animated Frame Avg** | — | **0.98 – 1.11 ms** (~900–1,016 FPS) | Native DWM composition | Zero-dst-read AVX2 SIMD |
-| **AVX2 Clear / Partial `946×24` / Half-Tile** | — | **234 µs** / **2.27 µs** / **220 µs** | **935 µs** / **5.40 µs** / **657 µs** | Saturates single-core DRAM |
-| **20-Client Churn FD Leaks** | — | **`7 → 7` FDs (`0` leaks)**, `+16 KB` | Guaranteed HWND restore on exit | Zero resource leaks |
+| **Active CPU (5-client burst)** | — | **~10–16%** | Event-driven `select()` | Minimal active CPU budget |
+| **Idle RAM** | **24–140 MB PSS** (`9–94 MB` dirty) | **1.57–1.74 MB PSS** (`276 KB` dirty) | **2.67 MB Private** (`6.44 MB` WS) | **14× – 80× lower RAM** |
+| **10 Wayland clients RAM (`--no-fb`)** | — | **1.93–1.95 MB PSS** (`420 KB` dirty) | — | **~15 KB per client** |
+| **Cold Startup (unloaded system)** | ~400–1,200+ ms | **~1.5 ms wall** (`~410 µs` internal) | **4.71 ms internal** (`35.3 ms` wall) | Sub-millisecond internal boot |
+| **13-file `hyprland.conf` cold load** | ~400–1,200+ ms | **~1.2 ms internal** (226 binds, 21 rules) | Shared `wm_core` parser | Full real config boot |
+| **Layout Recompute p50 (`1/5/10/50`w)** | — | **35 / 106 / 194 / 900 ns** | **100 / 200 / 300 / 1,400 ns** | `@budget(max_heap_allocs: 0)` |
+| **5-Client 1080p Animated Frame Avg** | — | **~1.6 ms** (unloaded, >600 FPS) | Native DWM composition | Zero-dst-read AVX2 SIMD |
+| **AVX2 Clear / Partial `946×24` / Half-Tile** | — | **315 µs** / **6.7 µs** / **458 µs** | **935 µs** / **5.40 µs** / **657 µs** | Software AVX2 CPU pipeline |
+| **20-Client Churn FD Leaks** | — | **`7 → 7` FDs (`0` leaks)**, `+24 KB` | Guaranteed HWND restore on exit | Zero resource leaks |
 
 See [`BENCHMARK.md`](BENCHMARK.md) for the complete breakdown & real-app E2E matrix.
 
@@ -46,8 +46,8 @@ See [`BENCHMARK.md`](BENCHMARK.md) for the complete breakdown & real-app E2E mat
 | **All Dispatchers & `[[BATCH]]` IPC** (`movefocus`, `swapwindow`, `resizeactive`, `togglefloating`, `fullscreen`, `pin`, `pseudo`, `layoutmsg`, `submap`, `exec`, `keyword`, `getoption`, `reload`) | Full (`/usr/bin/hyprctl` + `.socket2.sock`) | Full (TCP loopback `127.0.0.1`) | Real `/usr/bin/hyprctl` + TCP E2E |
 | **Super/Win Keybinds & Global Shortcuts** (`bind`, `bindl`, `binde`, `bindr`, `bindm`, `submap`) | Full (evdev + nested seat + `sendshortcut`) | Full (`RegisterHotKey` `MOD_WIN`/Super + Alt/Ctrl/Shift) | Unit tests + live bindings |
 | **Border & Theme Engine** (OSmund Admiralty Dark & Dover Chalk, rounding, opacity) | AVX2 45° gradient rounded borders + cubic-bezier animations | Native Windows 11 DWM `DWMWA_BORDER_COLOR` & rounded corners | Live rendering + Win32 DWM |
-| **Wayland Ecosystem (65 protocols — 100% superset of Hyprland 0.53.3)** (`0` missing / `0` older versions vs live Hyprland 0.53.3; `wl_subsurface`, `xdg_popup`/`xdg_positioner`, `wl_data_device` DnD, `wp_viewporter`/8 transforms, `zwp_linux_dmabuf_v1` v5, `wp_linux_drm_syncobj_v1`, `wp_tearing_control_manager_v1`, `wp_color_management_v1`, `ext_session_lock_manager_v1` fail-closed, `hyprland_ctm_control_manager_v1`, `hyprland_lock_notifier_v1`, `hyprland_surface_manager_v1`, `hyprland_toplevel_mapping_manager_v1`, `wp_pointer_warp_v1`, `xdg_system_bell_v1`, `xdg_toplevel_tag_manager_v1`, `xwayland_shell_v1`, `org_kde_kwin_server_decoration_manager`, `zwlr_screencopy_manager_v1`, zero-copy `SCM_RIGHTS` clipboard) | Full (65 globals, verified vs live Hyprland via [`bench/compare_hyprland.py`](bench/compare_hyprland.py)) | N/A (Native Win32 + DWM + `SetWinEventHook` + `PerMonitorV2` DPI) | Real `foot`, `grim`, `wl-copy`/`wl-paste`, `fuzzel`, nested WM, 1,000-client soak (`0` FD leaks), live Hyprland diff |
-| **Hardware DRM, Lazy XWayland, Effects & Plugins** (PRIME DMABUF direct scanout, hardware cursor & gamma LUTs, VRR/tearing, lazy `Xwayland -rootless`, opacity/dimming, 5×7 `groupbar` titles, safe `PluginHost` `hy3`/`hyprbars`/`hyprexpo`, all 30+ `.socket2.sock` v2 events) | Full | Shared `wm_core` + `PluginHost` + `SetWinEventHook` | `36/36` `--release --guard` unit tests + live E2E |
+| **Wayland Ecosystem (65 advertised globals — superset of Hyprland 0.53.3's 63)** | **Full live protocols:** `wl_shm`, `xdg-shell` (`xdg_wm_base` v7, `xdg_toplevel`, `xdg_popup`/`xdg_positioner`), `zwlr_layer_shell_v1` v5, `wl_subcompositor`/`wl_subsurface`, `wl_data_device_manager` v3 DnD + zero-copy `SCM_RIGHTS` clipboard (`zwlr_data_control_manager_v1`, `ext_data_control_manager_v1`, `zwp_primary_selection_device_manager_v1`), `zwlr_screencopy_manager_v1` v3 & `ext_image_copy_capture_manager_v1`, `wp_viewporter` + 8 buffer transforms, `wp_fractional_scale_manager_v1`, `wp_single_pixel_buffer_manager_v1`, `wp_alpha_modifier_v1`, `ext_session_lock_manager_v1` (fail-closed), `ext_idle_notifier_v1` & `zwp_idle_inhibit_manager_v1`, `wp_pointer_warp_v1`, `zwp_pointer_constraints_v1`, `zwp_relative_pointer_manager_v1`, `zwp_pointer_gestures_v1`, `zwlr_virtual_pointer_manager_v1`, `zwp_virtual_keyboard_manager_v1`, `zwlr_gamma_control_manager_v1`, `hyprland_ctm_control_manager_v1`, `hyprland_lock_notifier_v1`, `hyprland_surface_manager_v1`, `hyprland_toplevel_mapping_manager_v1`, `xdg_toplevel_tag_manager_v1`, `xdg_system_bell_v1`, `xwayland_shell_v1`, `zxdg_decoration_manager_v1`, `org_kde_kwin_server_decoration_manager`.<br>**Lightweight / compatibility globals & current rendering limits:** `wl_drm` (legacy PRIME handle bridge), `wp_drm_lease_device_v1` (graceful lease denial via `finished`), `zwp_tablet_manager_v2` (generic binding + evdev stylus state), and `zwp_linux_dmabuf_v1` v5 (fullscreen DRM PRIME direct scanout + CPU `mmap` fallback for **linear-only** `DRM_FORMAT_MOD_LINEAR` DMABUF buffers — no GPU EGL/Vulkan tiled-modifier shaders yet). | N/A (Native Win32 + DWM + `SetWinEventHook` + `PerMonitorV2` DPI) | Real `foot`, `grim`, `wl-copy`/`wl-paste`, `fuzzel`, live nested WM on host Hyprland 0.53.3, 20-client churn (`0` FD leaks), [`bench/compare_hyprland.py`](bench/compare_hyprland.py) |
+| **Hardware DRM, Lazy XWayland, Effects & Plugins** (PRIME DMABUF fullscreen direct scanout + linear CPU `mmap` fallback, hardware cursor & gamma LUTs, VRR/tearing state, lazy `Xwayland -rootless`, opacity/dimming, 5×7 `groupbar` titles, safe `PluginHost` `hy3`/`hyprbars`/`hyprexpo`, all 30+ `.socket2.sock` v2 events) | Full (CPU AVX2 renderer + DRM dumb-buffer/PRIME scanout; no GPU EGL/Vulkan compositor shaders yet) | Shared `wm_core` + `PluginHost` + `SetWinEventHook` | `38/38` `--release --guard` unit tests + live E2E |
 | **Modular 1:1 Layout Packages (`osmund-layout-windows`, `osmund-layout-macos`)** (`left-dots` / `right-icons` / `none`, Snap/tiling hot-swap, 48px taskbar / 26px menubar + floating dock, zero-leftover `reload_layout` on uninstall) | Full | Full | Unit tests + live install/uninstall E2E |
 | **Display Backends** | `headless`, `wayland` (nested), `drm` (bare-metal KMS + evdev) | Native Win32 multi-monitor `rcWork` (`--dry-run` & live) | Nested WM + real Win11 `DESKTOP-C3CGFUR` |
 | **Native AI MCP (`osmund-wm mcp` — `servers.osmund-ui` 1:1, Strictly Opt-In)** (`37` tools: 13 canonical `ui_*` + 24 `wm_*`, `11` resources, default **OFF** with 0 overhead until turned on; zero-bloat `exec` handoff to `osmund-wm-mcp`; `TakeoverGate` `Esc×2`/`ui_stop`/lock-screen) | Full (**`0.71–1.43 µs`** in-process `ui_observe`+`ui_click`; **`<150 µs`** live stdio+AF_UNIX RTT) | Full (TCP loopback) | Automated opt-in default-OFF + 1:1 contract + `TakeoverGate` CI gate |
@@ -73,12 +73,14 @@ Every push and pull request runs a full **Dual-OS CI/CD pipeline**:
 
 ## Architecture
 
-| Package | Role |
-| --- | --- |
-| [`wm_core`](wm_core/package.blood) | 100% OS-agnostic pure safe Bloodlang core (`layout`, `layout_preset`, `safe_area`, `semantic`, `ai_diagnostics`, `backdrop_blur`, `pipeline`, `headless_harness`, `regex`, `hypr_config`, `mods`, `theme`, `anim`, `input`, `render`). |
-| [`wm`](wm/package.blood) | Linux Wayland/DRM/evdev compositor (`osmund-wm`), 39 protocols, `/usr/bin/hyprctl` & `.socket2.sock`. |
-| [`wm_win`](wm_win/package.blood) | Windows 10/11 native Win32 + DWM + Winsock2 compositor (`osmund-wm-win.exe`), Super-key hotkeys, TCP IPC. |
-| [`wm_mcp`](wm_mcp/package.blood) | Cross-platform first-party Bloodlang MCP server (`osmund-wm-mcp` / `osmund-wm-mcp.exe`, 21 tools, 7 resources). |
+**Pure zero-`unsafe` Bloodlang core (`~25.6K LOC` across `wm_core`, `wm`, `wm_win`, `wm_mcp`) + thin C OS/kernel-UAPI shims (`~1.6K LOC` C total, zero third-party libraries):**
+
+| Package | Bloodlang Core (0 `std.Unsafe`) | Thin C OS / Kernel-UAPI Shim |
+| --- | --- | --- |
+| [`wm_core`](wm_core/package.blood) | 100% OS-agnostic pure safe Bloodlang engine (`layout`, `layout_preset`, `safe_area`, `semantic`, `ai_diagnostics`, `backdrop_blur`, `pipeline`, `headless_harness`, `regex`, `hypr_config`, `mods`, `theme`, `anim`, `input`, `input_stack`, `dmabuf`, `surface_tree`, `protocols_live`, `effects`, `plugin_host`, `xwayland`, `render`). | None (pure Bloodlang) |
+| [`wm`](wm/package.blood) | Linux Wayland/DRM/evdev compositor (`osmund-wm`), **65** Wayland globals (full live protocols + lightweight compatibility globals), `/usr/bin/hyprctl` (18/18 JSON queries) & `.socket2.sock`, nested Wayland backend. | [`wm/csrc/scm_rights.c`](wm/csrc/scm_rights.c) (~863 LOC): POSIX `SCM_RIGHTS` / `SO_PEERCRED` / `memfd` / `getpid`, Linux DRM/KMS & linear DMABUF `mmap` ioctls, `/dev/input/event*` evdev, detached `fork`/`exec` (`libc.so.6` only). |
+| [`wm_win`](wm_win/package.blood) | Windows 10/11 native Win32 + DWM + Winsock2 compositor (`osmund-wm-win.exe`), Super-key hotkeys, TCP IPC. | [`wm_win/csrc/win32_wm.c`](wm_win/csrc/win32_wm.c) (~492 LOC) + Linux test stub [`win32_stub.c`](wm_win/csrc/win32_stub.c) (~163 LOC): Win32 `EnumWindows`/`SetWindowPos`/`RegisterHotKey`, DWM borders, Winsock2 loopback. |
+| [`wm_mcp`](wm_mcp/package.blood) | Cross-platform first-party Bloodlang MCP server (`osmund-wm-mcp` / `osmund-wm-mcp.exe`, **37** tools, **11** resources, strictly opt-in). | [`wm_mcp/csrc/ipc_client.c`](wm_mcp/csrc/ipc_client.c) (~127 LOC): POSIX `AF_UNIX` & Windows Winsock2 TCP IPC client transport. |
 
 ---
 
