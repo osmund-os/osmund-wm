@@ -54,6 +54,7 @@ pub extern service PosixScm {
     fn eventfd_drain(fd: i32) = "osw_sys_eventfd_drain"
     fn drm_render_rdev() -> u64 = "osw_sys_drm_render_rdev"
     fn drm_open(
+        fd: i32,
         mut out_w: i32,
         mut out_h: i32,
         mut out_refresh_mhz: i32,
@@ -62,7 +63,8 @@ pub extern service PosixScm {
     ) -> i32 = "osw_sys_drm_open"
     fn drm_present(handle: i32, pixels: [u32], w: u32, h: u32) -> u32 = "osw_sys_drm_present"
     fn drm_close(handle: i32) = "osw_sys_drm_close"
-    fn evdev_open_all(mut fds_out: [i32]) -> u64 = "osw_sys_evdev_open_all"
+    fn drm_restore(handle: i32) -> u32 = "osw_sys_drm_restore"
+    fn evdev_usable(fd: i32) -> u32 = "osw_sys_evdev_usable"
     fn evdev_read(fd: i32, mut ev_type: u16, mut ev_code: u16, mut ev_val: i32) -> i32 = "osw_sys_evdev_read"
     fn exec_mcp() -> i32 = "osw_sys_exec_mcp"
     fn drm_set_gamma(handle: i32, r: [u16], g: [u16], b: [u16]) -> u32 = "osw_sys_drm_set_gamma"
@@ -115,7 +117,6 @@ pub extern service PosixScm {
     fn gl_finish() = "osw_sys_gl_finish"
     fn gl_read(w: i32, h: i32, mut out: [u32]) -> u32 = "osw_sys_gl_read"
     fn xwayland_spawn(wl_disp: [u8], display_num: i32) -> i32 = "osw_sys_xwayland_spawn"
-    fn vt_switch(handle: i32, vt_num: i32) -> u32 = "osw_sys_vt_switch"
 }
 
 /// Set `O_NONBLOCK` on a raw POSIX descriptor using Blood's safe `std.os.Libc`.

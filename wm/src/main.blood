@@ -12,6 +12,7 @@ priv const TOK_IPC1_LISTEN: u64 = 2u64
 priv const TOK_IPC2_LISTEN: u64 = 3u64
 priv const TOK_BACKEND_WL: u64 = 4u64
 priv const TOK_SYNC: u64 = 5u64
+priv const TOK_SEAT: u64 = 6u64
 priv const TOK_EVDEV_BASE: u64 = 100u64
 priv const TOK_CLIENT_BASE: u64 = 1000u64
 
@@ -322,30 +323,28 @@ priv fn run_mcp_bench(iters: u64) needs { std.sys.Stdio } fails { std.sys.IoErro
     std.sys.Stdio.write_out("{\"bench\":\"osmund_ui_observe_and_click\",\"server\":\"osmund-ui\",\"iters\":$iters,\"nodes\":7,\"payload_bytes\":$last_bytes,\"observe_p50_ns\":${obs_samples[iters / 2u64]},\"click_resolve_p50_ns\":${click_samples[iters / 2u64]},\"pair_avg_ns\":$pair_avg_ns}\n")?
 }
 
-priv fn open_selected_backend(cli: CliConfig, runtime_dir: str) -> osmund_wm.backend.DisplayBackend needs { osmund_wm.os_unix.PosixScm, std.sys.Env } {
+/// Opens the requested backend. `.None` means a real session was asked for and cannot run: the caller must exit with an
+/// error, so the login falls back to another desktop instead of sitting on a black screen.
+priv fn open_selected_backend(cli: CliConfig, runtime_dir: str) -> Option<osmund_wm.backend.DisplayBackend> needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let host_wl = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
-    if cli.backend == "drm" {
-        if osmund_wm.backend.DisplayBackend.open_drm() is .Some(b) { return b }
-        return osmund_wm.backend.DisplayBackend.headless(cli.width, cli.height)
+    let want_drm = cli.backend == "drm" || (cli.backend == "auto" && host_wl.is_empty())
+    if want_drm {
+        return osmund_wm.backend.DisplayBackend.open_drm(
+            std.sys.Env.var("DBUS_SYSTEM_BUS_ADDRESS") ?? "", std.sys.Env.var("XDG_SESSION_ID") ?? "auto",
+        )
     }
-    if cli.backend == "wayland" {
+    if cli.backend == "wayland" || cli.backend == "auto" {
+        let p = if host_wl.starts_with("/") { host_wl } else { "${runtime_dir}/${host_wl}" }
         if !host_wl.is_empty() {
-            let p = if host_wl.starts_with("/") { host_wl } else { "${runtime_dir}/${host_wl}" }
-            if osmund_wm.backend.DisplayBackend.open_nested(p, cli.width, cli.height) is .Some(b) { return b }
+            if osmund_wm.backend.DisplayBackend.open_nested(p, cli.width, cli.height) is .Some(b) { return .Some(b) }
         }
-        return osmund_wm.backend.DisplayBackend.headless(cli.width, cli.height)
+        std.sys.Stdio.eprintln("osmund-wm: cannot connect to the Wayland display '$host_wl'")
+        return .None
     }
-    if cli.backend == "auto" {
-        if !host_wl.is_empty() {
-            let p = if host_wl.starts_with("/") { host_wl } else { "${runtime_dir}/${host_wl}" }
-            if osmund_wm.backend.DisplayBackend.open_nested(p, cli.width, cli.height) is .Some(b) { return b }
-        }
-        if osmund_wm.backend.DisplayBackend.open_drm() is .Some(b) { return b }
-    }
-    osmund_wm.backend.DisplayBackend.headless(cli.width, cli.height)
+    .Some(osmund_wm.backend.DisplayBackend.headless(cli.width, cli.height))
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
     let start_ns = std.perf.now_ns()
     let args = std.os.args()
     // Answer before any socket or DRM setup, so asking for the version never starts a compositor
@@ -418,7 +417,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
         provide { osmund_wm.os_unix.PosixScm } {
             osmund_wm.os_unix.PosixScm.install_signals()
 
-            let disp = open_selected_backend(cli, runtime_dir)
+            let .Some(disp) = open_selected_backend(cli, runtime_dir) else { return 1u8 }
             let eff_w = disp.width
             let eff_h = disp.height
             let mon_name = disp.monitor_name.clone()
@@ -472,6 +471,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 }
                 if disp.nested.sock_fd >= 0i32 {
                     std.sys.Poll.register(mut poller, disp.nested.sock_fd, std.sys.Token { raw: TOK_BACKEND_WL }, read_interest)?
+                }
+                if disp.seat.fd >= 0i32 {
+                    std.sys.Poll.register(mut poller, disp.seat.fd, std.sys.Token { raw: TOK_SEAT }, read_interest)?
                 }
                 if sync_fd >= 0i32 {
                     std.sys.Poll.register(mut poller, sync_fd, std.sys.Token { raw: TOK_SYNC }, read_interest)?
@@ -548,9 +550,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
 
             let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
             let new_fds: Vec<i32> = Vec.with_capacity(16u64)
+            let gone_fds: Vec<i32> = Vec.with_capacity(16u64)
             let action_batch: Vec<osmund_wm.wl_server.WlAction> = Vec.with_capacity(64u64)
             let backend_evs: Vec<osmund_wm.backend.BackendEvent> = Vec.with_capacity(32u64)
 
+            let exit_code = 0u8
             while comp.running {
                 if osmund_wm.os_unix.PosixScm.quit_requested() != 0u32 {
                     comp.running = false
@@ -563,8 +567,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 let retry_rem = comp.retry.remaining_backoff_ns(now_ns)
                 let timeout_opt = osmund_wm_core.pipeline.PresentGate.poll_timeout_ns(
                     osmund_wm_core.pipeline.PollDemand {
-                        has_damage: comp.damage_dirty
-                        anim_active: anim_active
+                        has_damage: comp.damage_dirty && !disp.paused
+                        anim_active: anim_active && !disp.paused
                         retry_remaining_ns: retry_rem
                         vfr_enabled: comp.config.vfr
                     },
@@ -617,6 +621,23 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                         }
                     } else if tok == TOK_IPC2_LISTEN {
                         ipc.accept_event_subscribers()
+                    } else if tok == TOK_SEAT {
+                        let changed = false
+                        if !disp.poll_seat(mut new_fds, mut gone_fds, mut changed) {
+                            std.sys.Stdio.eprintln("osmund-wm: lost systemd-logind, ending the session")
+                            comp.running = false
+                            exit_code = 1u8
+                        }
+                        for fi in 0..gone_fds.len() {
+                            try { std.sys.Poll.deregister(mut poller, gone_fds[fi])? } catch { _ => {} }
+                            osmund_wm.os_unix.close_raw_fd(gone_fds[fi])
+                        }
+                        for fi in 0..new_fds.len() {
+                            try {
+                                std.sys.Poll.register(mut poller, new_fds[fi], std.sys.Token { raw: TOK_EVDEV_BASE }, read_interest)?
+                            } catch { _ => {} }
+                        }
+                        if changed { comp.on_session_active(mut srv, !disp.paused) }
                     } else if tok == TOK_SYNC {
                         srv.take_sync_waiters(mut new_fds)
                         for fi in 0..new_fds.len() {
@@ -651,7 +672,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                     action_batch = move swapped
                 }
 
-                if comp.damage_dirty {
+                if comp.vt_request != 0u32 {
+                    disp.seat.switch_vt(comp.vt_request)
+                    comp.vt_request = 0u32
+                }
+
+                if comp.damage_dirty && !disp.paused {
                     srv.hold_releases = comp.direct_scanout_active
                     comp.composite_and_present(mut srv)
                     // The new buffer is composited or queued for flip, so the ones it replaced are free
@@ -689,6 +715,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
             ipc.destroy()
             srv.destroy()
             disp.close()
+            if exit_code != 0u8 { return exit_code }
         }
     }
     0u8

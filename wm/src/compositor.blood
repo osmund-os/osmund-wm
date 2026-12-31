@@ -198,6 +198,7 @@ pub struct Compositor {
     pub morphglass_on_freedom: bool // `enabled` in morphglass.json; the `morphglass` layout is always on
     pub applied_layout: str
     pub gpu: osmund_wm.gpu.Gpu      // inactive = everything is drawn by the CPU
+    pub vt_request: u32             // console to switch to (0 = none); the main loop asks logind
     pub focused_layer: u32          // on-demand layer surface the user clicked (0 = none)
     pub drm_handle: i32
     pub direct_scanout_active: bool
@@ -346,6 +347,7 @@ pub fn Compositor.new(
         morphglass_on_freedom: true
         applied_layout: ""
         gpu: osmund_wm.gpu.Gpu.none()
+        vt_request: 0u32
         focused_layer: 0u32
         drm_handle: -1i32
         direct_scanout_active: false
@@ -1043,6 +1045,18 @@ pub fn Compositor.recompute_layout(mut c: Compositor) {
     }
 }
 
+/// The session left for another console, or came back. Keys held at that moment (Ctrl+Alt) are released elsewhere, so
+/// forget them and take focus away from the client, which releases them there too.
+pub fn Compositor.on_session_active(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, active: bool) needs { osmund_wm.os_unix.PosixScm } {
+    c.input.mods = 0u32
+    srv.kbd_depressed = 0u32
+    c.input.drag_active = false
+    c.morph_drag = osmund_wm_core.morphglass.MorphDrag.free()
+    srv.set_keyboard_focus(if active { c.keyboard_target() } else { 0u32 })
+    c.bg_dirty = true
+    c.damage_dirty = true
+}
+
 /// Who receives typing: a top or overlay layer asking for exclusive focus (launcher, password prompt), then an
 /// on-demand layer the user clicked, then the focused window.
 priv fn Compositor.keyboard_target(c: Compositor) -> u32 {
@@ -1443,6 +1457,8 @@ pub fn Compositor.handle_backend_event(
                 }
             }
             let mod_changed = c.input.update_modifier(keycode, pressed)
+            srv.kbd_depressed = c.input.xkb_depressed()
+            srv.kbd_locked = c.input.xkb_locked()
             // Ctrl+Alt+F1..F12 hardware VT switch (Milestone 16)
             let ctrl_alt = osmund_wm_core.hypr_config.MOD_CTRL | osmund_wm_core.hypr_config.MOD_ALT
             if pressed && (c.input.mods & ctrl_alt) == ctrl_alt {
@@ -1456,7 +1472,7 @@ pub fn Compositor.handle_backend_event(
                     0i32
                 }
                 if vt_num >= 1i32 && vt_num <= 12i32 {
-                    let _ = osmund_wm.os_unix.PosixScm.vt_switch(c.drm_handle, vt_num)
+                    c.vt_request = vt_num.to_u32()
                     return
                 }
             }
@@ -4568,7 +4584,7 @@ pub fn Compositor.run_dispatcher(
     if disp == "vt" {
         let vt_num = (std.num.parse_i64(arg.trim()) ?? 0i64).to_i32()
         if vt_num < 1i32 || vt_num > 12i32 { return "err: invalid vt" }
-        let _ = osmund_wm.os_unix.PosixScm.vt_switch(c.drm_handle, vt_num)
+        c.vt_request = vt_num.to_u32()
         return "ok"
     }
     if disp == "switchxkblayout" {

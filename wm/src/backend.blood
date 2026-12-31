@@ -441,6 +441,12 @@ pub struct DisplayBackend {
     pub refresh_mhz: i32
     pub drm_handle: i32
     pub evdev_fds: Vec<i32>
+    /// `(major, minor)` of each entry in `evdev_fds`.
+    pub evdev_ids: Vec<(u32, u32)>
+    pub drm_id: (u32, u32)
+    pub seat: osmund_wm.seat.Seat
+    /// The screen belongs to another console, or logind has paused it: draw nothing.
+    pub paused: bool
     pub nested: NestedWlClient
 }
 
@@ -453,6 +459,10 @@ pub fn DisplayBackend.headless(width: i32, height: i32) -> DisplayBackend {
         refresh_mhz: 60000i32
         drm_handle: -1i32
         evdev_fds: Vec.new()
+        evdev_ids: Vec.new()
+        drm_id: (0u32, 0u32)
+        seat: osmund_wm.seat.Seat.none()
+        paused: false
         nested: NestedWlClient.empty()
     }
 }
@@ -467,39 +477,140 @@ pub fn DisplayBackend.open_nested(host_socket_path: str, width: i32, height: i32
             refresh_mhz: 60000i32
             drm_handle: -1i32
             evdev_fds: Vec.new()
+        evdev_ids: Vec.new()
+        drm_id: (0u32, 0u32)
+        seat: osmund_wm.seat.Seat.none()
+        paused: false
             nested: move nc
         })
     }
     .None
 }
 
-pub fn DisplayBackend.open_drm() -> Option<DisplayBackend> needs { osmund_wm.os_unix.PosixScm } {
+/// Opens the screen and input devices of this login session. `.None`, with the reason on stderr, when it cannot.
+pub fn DisplayBackend.open_drm(bus_address: str, session_id: str) -> Option<DisplayBackend> needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Some(seat) = osmund_wm.seat.Seat.open(bus_address, session_id) else {
+        std.sys.Stdio.eprintln("osmund-wm: cannot control this login session: systemd-logind is unavailable, or another desktop is running in it")
+        return .None
+    }
     let w = 0i32
     let h = 0i32
     let hz = 60000i32
     let nbuf: [u8; 64] = [0u8; 64]
     let nlen = 0u64
-    let handle = osmund_wm.os_unix.PosixScm.drm_open(mut w, mut h, mut hz, mut nbuf, mut nlen)
-    if handle < 0i32 { return .None }
+    let handle = -1i32
+    let drm_id = (0u32, 0u32)
+    for card in 0..8u32 {
+        let (ma, mi) = osmund_wm.seat.read_devnum("/sys/class/drm/card$card/dev")
+        if ma == 0u32 { continue }
+        let fd = seat.take_device(ma, mi)
+        if fd < 0i32 { continue }
+        handle = osmund_wm.os_unix.PosixScm.drm_open(fd, mut w, mut h, mut hz, mut nbuf, mut nlen)
+        if handle >= 0i32 {
+            drm_id = (ma, mi)
+            break
+        }
+        osmund_wm.os_unix.close_raw_fd(fd)
+        seat.release(ma, mi)
+    }
+    if handle < 0i32 {
+        std.sys.Stdio.eprintln("osmund-wm: no usable screen: no connected display could be set up")
+        seat.close()
+        return .None
+    }
     let mname = if nlen > 0u64 {
         try { std.text.from_utf8_slice(nbuf[0u64..nlen])? } catch { _ => "DRM-1" }
     } else {
         "DRM-1"
     }
-    let fds_buf: [i32; 32] = [0i32; 32]
-    let ev_n = osmund_wm.os_unix.PosixScm.evdev_open_all(mut fds_buf)
-    let evs: Vec<i32> = Vec.with_capacity(ev_n)
-    for i in 0..ev_n { evs.push(fds_buf[i]) }
-    .Some(DisplayBackend {
+    let b = DisplayBackend {
         kind: .DrmKms
         monitor_name: mname
         width: w
         height: h
         refresh_mhz: hz
         drm_handle: handle
-        evdev_fds: evs
+        evdev_fds: Vec.new()
+        evdev_ids: Vec.new()
+        drm_id: drm_id
+        seat: move seat
+        paused: false
         nested: NestedWlClient.empty()
-    })
+    }
+    for i in 0..64u32 {
+        let (ma, mi) = osmund_wm.seat.read_devnum("/sys/class/input/event$i/dev")
+        if ma == 0u32 { continue }
+        let fd = b.seat.take_device(ma, mi)
+        if osmund_wm.os_unix.PosixScm.evdev_usable(fd) != 0u32 {
+            b.evdev_fds.push(fd)
+            b.evdev_ids.push((ma, mi))
+        } else if fd >= 0i32 {
+            osmund_wm.os_unix.close_raw_fd(fd)
+            b.seat.release(ma, mi)
+        }
+    }
+    if b.evdev_fds.is_empty() {
+        // A screen with no way to type or leave is worse than the fallback desktop
+        std.sys.Stdio.eprintln("osmund-wm: no input devices")
+        b.close()
+        return .None
+    }
+    .Some(b)
+}
+
+/// Handles what logind sent. Reopened input descriptors go to `new_fds` for the caller to poll. Revoked ones go to
+/// `gone_fds` to be deregistered and closed: logind keeps the same open file, so closing alone would leave it in the
+/// poller, reporting a hang-up for ever.
+/// Returns `false` when the session is lost and the compositor must stop.
+pub fn DisplayBackend.poll_seat(mut b: DisplayBackend, mut new_fds: Vec<i32>, mut gone_fds: Vec<i32>, mut changed: bool) -> bool needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    new_fds.clear()
+    gone_fds.clear()
+    changed = false
+    b.seat.dispatch()
+    let n = b.seat.events.len()
+    for ei in 0..n {
+        match b.seat.events[ei] {
+            .Pause { major, minor } => {
+                if (major, minor) == b.drm_id {
+                    b.paused = true
+                    changed = true
+                }
+                for i in 0..b.evdev_ids.len() {
+                    if b.evdev_ids[i] == (major, minor) && b.evdev_fds[i] >= 0i32 {
+                        gone_fds.push(b.evdev_fds[i])
+                        b.evdev_fds[i] = -1i32
+                    }
+                }
+            }
+            .Resume { major, minor, fd } => {
+                let used = false
+                if (major, minor) == b.drm_id {
+                    // Same open file as the one we hold, with DRM master back
+                    b.paused = false
+                    changed = true
+                    let _ = osmund_wm.os_unix.PosixScm.drm_restore(b.drm_handle)
+                }
+                for i in 0..b.evdev_ids.len() {
+                    if b.evdev_ids[i] == (major, minor) {
+                        if b.evdev_fds[i] >= 0i32 { gone_fds.push(b.evdev_fds[i]) }
+                        b.evdev_fds[i] = fd
+                        new_fds.push(fd)
+                        used = true
+                    }
+                }
+                if !used { osmund_wm.os_unix.close_raw_fd(fd) }
+            }
+            .Woke => {
+                if !b.paused {
+                    let _ = osmund_wm.os_unix.PosixScm.drm_restore(b.drm_handle)
+                    changed = true
+                }
+            }
+            .Lost => { return false }
+        }
+    }
+    b.seat.events.clear()
+    true
 }
 
 pub fn DisplayBackend.poll_events(mut b: DisplayBackend, mut out: Vec<BackendEvent>) needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Stdio } {
@@ -569,6 +680,7 @@ pub fn DisplayBackend.present(mut b: DisplayBackend, pixels: [u32], w: i32, h: i
         .NestedWayland => b.nested.present(pixels, w, h)
         .DrmKms => {
             if b.drm_handle < 0i32 { return .OutputLost }
+            if b.paused { return .SkippedUnchanged }
             let rc = osmund_wm.os_unix.PosixScm.drm_present(b.drm_handle, pixels, w.to_u32(), h.to_u32())
             if rc != 0u32 { .Presented } else { .BusyRetry }
         }
@@ -584,6 +696,9 @@ pub fn DisplayBackend.close(mut b: DisplayBackend) needs { osmund_wm.os_unix.Pos
         if b.evdev_fds[i] >= 0i32 { osmund_wm.os_unix.close_raw_fd(b.evdev_fds[i]) }
     }
     b.evdev_fds.clear()
+    b.evdev_ids.clear()
+    // Last: logind then hands the console back
+    b.seat.close()
     b.nested.close()
 }
 
