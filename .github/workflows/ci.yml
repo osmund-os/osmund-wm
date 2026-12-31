@@ -77,6 +77,8 @@ jobs:
           assert d["osmund_wm_opt3"]["shared_lib_count"] == 2, d["osmund_wm_opt3"]
           assert d["osmund_wm_mcp"]["shared_lib_count"] == 2, d["osmund_wm_mcp"]
           assert d["idle_cpu"]["idle_cpu_pct"] < 2.0, d["idle_cpu"]
+          frame_ms = d["clients_fb_5_parity_mcp"]["telemetry"]["frame_avg_ns"] / 1e6
+          assert frame_ms < 4.0, f"5-client frame took {frame_ms:.2f} ms, over the 4 ms target"
           assert d["churn_stress_20"]["fd_leak"] is False, d["churn_stress_20"]
           assert d["blur_microbench"]["pre_alloc_bytes"] == 0, d["blur_microbench"]
           assert d["blur_microbench"]["post_free_bytes"] == 0, d["blur_microbench"]
