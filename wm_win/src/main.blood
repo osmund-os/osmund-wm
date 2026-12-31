@@ -74,6 +74,7 @@ priv struct ManagedWin {
     title: str
     class_name: str
     floating: bool
+    minimized: bool
     fullscreen: bool
     pseudo: bool
     pinned: bool
@@ -109,6 +110,8 @@ priv struct WinCompositor {
     running: bool
     takeover: osmund_wm_core.semantic.TakeoverGate
     safe_areas: osmund_wm_core.safe_area.SafeAreaConfig
+    snap_preview: osmund_wm_core.layout_preset.SnapPreviewState
+    morphglass: osmund_wm_core.morphglass.MorphGlassEngine
     plugins: osmund_wm_core.plugin_host.PluginHost
     layout_runs: u64
     layout_total_ns: u64
@@ -158,6 +161,8 @@ priv fn WinCompositor.new(
         running: true
         takeover: osmund_wm_core.semantic.TakeoverGate.new()
         safe_areas: osmund_wm_core.safe_area.SafeAreaConfig.empty()
+        snap_preview: osmund_wm_core.layout_preset.SnapPreviewState.inactive()
+        morphglass: osmund_wm_core.morphglass.MorphGlassEngine.default_engine()
         plugins: osmund_wm_core.plugin_host.PluginHost.new()
         layout_runs: 0u64
         layout_total_ns: 0u64
@@ -286,7 +291,7 @@ priv fn WinCompositor.sync_live_windows(mut c: WinCompositor) needs { Win32Platf
                 w: rects[rb + 2u64]
                 h: rects[rb + 3u64]
             }
-            let is_float = eval.floating || eval.pinned || c.config.layout_name == "freedom"
+            let is_float = eval.floating || eval.pinned || c.config.layout_name == "freedom" || c.config.layout_name == "morphglass"
             c.windows.push(ManagedWin {
                 win_id: wid
                 hwnd: h
@@ -295,6 +300,7 @@ priv fn WinCompositor.sync_live_windows(mut c: WinCompositor) needs { Win32Platf
                 title: title
                 class_name: cls
                 floating: is_float
+                minimized: false
                 fullscreen: eval.fullscreen
                 pseudo: false
                 pinned: eval.pinned
@@ -355,7 +361,7 @@ priv fn WinCompositor.recompute_and_apply(mut c: WinCompositor) needs { Win32Pla
     let cur_ws = wi.to_u32()
     let corner_pref: u32 = if c.config.palette.rounding > 0i32 { 2u32 } else { 1u32 } // DWMWCP_ROUND / DONOTROUND
     for i in 0..c.windows.len() {
-        let on_ws = c.windows[i].workspace == cur_ws || c.windows[i].pinned
+        let on_ws = !c.windows[i].minimized && (c.windows[i].workspace == cur_ws || c.windows[i].pinned)
         if !on_ws {
             if !c.windows[i].hidden_by_wm {
                 Win32Platform.show_window(c.windows[i].hwnd, 0u32)
@@ -440,6 +446,7 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
             }
             if i > 0u64 { out.push_str(",") }
             let fl = if w.floating { "true" } else { "false" }
+            let hid = if w.minimized { "true" } else { "false" }
             let ps = if w.pseudo { "true" } else { "false" }
             let fs_n = if w.fullscreen { 2u32 } else { 0u32 }
             let pin = if w.pinned { "true" } else { "false" }
@@ -447,7 +454,7 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
             let fhid = c.mods.focus_history_id(w.win_id)
             let cls = json_esc(w.class_name)
             let ttl = json_esc(w.title)
-            out.push_str("{\"address\":\"0x${w.hwnd}\",\"id\":${w.win_id},\"mapped\":true,\"hidden\":false,\"at\":[${r.x},${r.y}],\"size\":[${r.w},${r.h}],\"workspace\":{\"id\":${w.workspace},\"name\":\"${w.workspace}\"},\"floating\":$fl,\"pseudo\":$ps,\"monitor\":0,\"class\":\"$cls\",\"title\":\"$ttl\",\"initialClass\":\"$cls\",\"initialTitle\":\"$ttl\",\"pid\":${w.pid},\"xwayland\":false,\"pinned\":$pin,\"fullscreen\":$fs_n,\"fullscreenClient\":$fs_n,\"grouped\":[],\"tags\":[],\"focused\":$foc,\"focusHistoryID\":$fhid}")
+            out.push_str("{\"address\":\"0x${w.hwnd}\",\"id\":${w.win_id},\"mapped\":true,\"hidden\":$hid,\"at\":[${r.x},${r.y}],\"size\":[${r.w},${r.h}],\"workspace\":{\"id\":${w.workspace},\"name\":\"${w.workspace}\"},\"floating\":$fl,\"pseudo\":$ps,\"monitor\":0,\"class\":\"$cls\",\"title\":\"$ttl\",\"initialClass\":\"$cls\",\"initialTitle\":\"$ttl\",\"pid\":${w.pid},\"xwayland\":false,\"pinned\":$pin,\"fullscreen\":$fs_n,\"fullscreenClient\":$fs_n,\"grouped\":[],\"tags\":[],\"focused\":$foc,\"focusHistoryID\":$fhid}")
         }
         out.push_str("]")
         return out.to_str() ?? "[]"
@@ -528,7 +535,7 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
         out.push_str("}")
         return out.to_str() ?? "{}"
     }
-    if cmd == "layouts" { return "[\"dwindle\",\"master\",\"freedom\"]" }
+    if cmd == "layouts" { return "[\"dwindle\",\"master\",\"freedom\",\"morphglass\"]" }
     if cmd == "configerrors" { return "[]" }
     if cmd == "locked" {
         let lck = if c.takeover.session_locked { "true" } else { "false" }
@@ -570,6 +577,35 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
     }
     if cmd == "layoutpreset" {
         return osmund_wm_core.layout_preset.layout_preset_json(c.config)
+    }
+    if cmd == "snappreview" {
+        return c.snap_preview.to_json()
+    }
+    if cmd.starts_with("snappreview ") {
+        let parts = cmd[12u64..cmd.len()].trim().split(" ")
+        if parts.len() >= 2u64 {
+            let sx = (std.num.parse_i64(parts[0u64].trim()) ?? 0i64).to_i32()
+            let sy = (std.num.parse_i64(parts[1u64].trim()) ?? 0i64).to_i32()
+            let sm = if parts.len() >= 3u64 { (std.num.parse_u64(parts[2u64].trim()) ?? 0u64).to_u32() } else { 0u32 }
+            return c.eval_snap_preview_at(c.focused_win, sx, sy, sm).to_json()
+        }
+        return c.snap_preview.to_json()
+    }
+    if cmd == "morphglass" {
+        return c.morphglass.overlay_state_json()
+    }
+    if cmd == "morphglass status" {
+        return c.morphglass.status_json()
+    }
+    if cmd == "morphglass isActive" || cmd == "morphglass isactive" {
+        return if c.morphglass.is_active() { "true" } else { "false" }
+    }
+    if cmd == "morphglass config" {
+        return c.morphglass.config.to_json()
+    }
+    if cmd == "reload_morphglass" {
+        c.morphglass.set_config(osmund_wm_core.morphglass.load_morphglass_config(c.home_dir))
+        return "ok"
     }
     if cmd == "reload_layout" {
         let dl = osmund_wm_core.layout_preset.load_current_layout_json(c.home_dir)
@@ -650,6 +686,7 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
             )
         }
         c.safe_areas = osmund_wm_core.safe_area.load_safe_areas(c.home_dir)
+        c.morphglass.set_config(osmund_wm_core.morphglass.load_morphglass_config(c.home_dir))
         c.config = move fresh
         c.recompute_and_apply()
         return "ok"
@@ -739,12 +776,101 @@ priv fn WinCompositor.run_dispatcher(mut c: WinCompositor, disp: str, arg: str) 
                     )
                     c.windows[mi].floating = true
                     c.windows[mi].rect = snapped
+                    if c.morphglass.find_window_idx(c.focused_win) is .Some(mwi) {
+                        c.morphglass.windows[mwi].rect = snapped
+                    }
+                    c.snap_preview = osmund_wm_core.layout_preset.SnapPreviewState.inactive()
                     if !c.dry_run {
                         Win32Platform.set_window_rect(c.windows[mi].hwnd, snapped.x, snapped.y, snapped.w, snapped.h)
                     }
                 }
             }
         }
+        return "ok"
+    }
+    if disp == "snappreview" {
+        let a = arg.trim()
+        if a.is_empty() || a == "clear" || a == "hide" {
+            c.snap_preview = osmund_wm_core.layout_preset.SnapPreviewState.inactive()
+            return "ok"
+        }
+        let parts = a.split(" ")
+        if parts.len() >= 2u64 {
+            let sx = (std.num.parse_i64(parts[0u64].trim()) ?? 0i64).to_i32()
+            let sy = (std.num.parse_i64(parts[1u64].trim()) ?? 0i64).to_i32()
+            let sm = if parts.len() >= 3u64 { (std.num.parse_u64(parts[2u64].trim()) ?? 0u64).to_u32() } else { 0u32 }
+            c.snap_preview = c.eval_snap_preview_at(c.focused_win, sx, sy, sm)
+        }
+        return "ok"
+    }
+    if disp == "morphglass_preview" || disp == "morphglass_drop" {
+        let parts = arg.trim().split(" ")
+        let wid = c.focused_win
+        let off = 0u64
+        if parts.len() >= 5u64 {
+            wid = (std.num.parse_u64(parts[0u64].trim()) ?? wid.to_u64()).to_u32()
+            off = 1u64
+        }
+        if wid != 0u32 && parts.len() >= off + 4u64 {
+            let dr = osmund_wm_core.layout.Rect {
+                x: (std.num.parse_i64(parts[off].trim()) ?? 0i64).to_i32()
+                y: (std.num.parse_i64(parts[off + 1u64].trim()) ?? 0i64).to_i32()
+                w: std.num.max((std.num.parse_i64(parts[off + 2u64].trim()) ?? 320i64).to_i32(), 64i32)
+                h: std.num.max((std.num.parse_i64(parts[off + 3u64].trim()) ?? 240i64).to_i32(), 64i32)
+            }
+            c.sync_morphglass_windows()
+            if disp == "morphglass_preview" {
+                let _ = c.morphglass.preview_drag(wid, dr, c.primary_work_area())
+            } else {
+                let _ = c.morphglass.commit_drop(wid, dr, c.primary_work_area())
+                c.apply_morphglass_state()
+            }
+        }
+        return "ok"
+    }
+    if disp == "morphglass_divider" {
+        let parts = arg.trim().split(" ")
+        if parts.len() >= 2u64 {
+            let cid = (std.num.parse_u64(parts[0u64].trim()) ?? 0u64).to_u32()
+            let delta = (std.num.parse_i64(parts[1u64].trim()) ?? 0i64).to_i32()
+            let div_idx = if parts.len() >= 3u64 { std.num.parse_u64(parts[2u64].trim()) ?? 0u64 } else { 0u64 }
+            if c.morphglass.resize_divider_at(cid, div_idx, delta, c.primary_work_area()) {
+                c.apply_morphglass_state()
+            }
+        }
+        return "ok"
+    }
+    if disp == "morphglass_move" {
+        let parts = arg.trim().split(" ")
+        if parts.len() >= 3u64 {
+            let cid = (std.num.parse_u64(parts[0u64].trim()) ?? 0u64).to_u32()
+            let dx = (std.num.parse_i64(parts[1u64].trim()) ?? 0i64).to_i32()
+            let dy = (std.num.parse_i64(parts[2u64].trim()) ?? 0i64).to_i32()
+            if c.morphglass.move_cluster(cid, dx, dy, c.primary_work_area()) is .Some(_) {
+                c.apply_morphglass_state()
+            }
+        }
+        return "ok"
+    }
+    if disp == "morphglass_minimize" {
+        let cid = (std.num.parse_u64(arg.trim()) ?? 1u64).to_u32()
+        if c.morphglass.toggle_cluster_minimize(cid) is .Some(_) {
+            c.apply_morphglass_state()
+        }
+        return "ok"
+    }
+    if disp == "morphglass_clear" {
+        c.morphglass.clear()
+        for i in 0..c.windows.len() { c.windows[i].minimized = false }
+        c.recompute_and_apply()
+        return "ok"
+    }
+    if disp == "morphglass_enable" {
+        let a = arg.trim()
+        let en = a == "on" || a == "true" || a == "1" || (a == "toggle" && !c.morphglass.config.enabled)
+        let cfg_mg = c.morphglass.config
+        cfg_mg.enabled = en
+        c.morphglass.set_config(cfg_mg)
         return "ok"
     }
     if disp == "togglesplit" {
@@ -1312,6 +1438,66 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     0u8
 }
 
+priv fn WinCompositor.eval_snap_preview_at(
+    c: WinCompositor,
+    win_id: u32,
+    cx: i32,
+    cy: i32,
+    mods: u32,
+) -> osmund_wm_core.layout_preset.SnapPreviewState {
+    let wa = c.primary_work_area()
+    if osmund_wm_core.layout_preset.detect_snap_zone_dead_zone_safe_with_mods(cx, cy, wa, 20i32, mods) is .Some(edge) {
+        let sr = osmund_wm_core.layout_preset.aero_snap_rect(wa, edge, c.config.palette.gaps_in, c.config.palette.gaps_out)
+        return osmund_wm_core.layout_preset.SnapPreviewState {
+            active: true
+            win_id: win_id
+            edge: edge
+            rect: sr
+            cursor_x: cx
+            cursor_y: cy
+        }
+    }
+    osmund_wm_core.layout_preset.SnapPreviewState {
+        active: false
+        win_id: 0u32
+        edge: .Maximize
+        rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+        cursor_x: cx
+        cursor_y: cy
+    }
+}
+
+priv fn WinCompositor.sync_morphglass_windows(mut c: WinCompositor) {
+    let cur_ws = c.ws_idx().to_u32()
+    for i in 0..c.windows.len() {
+        let w = c.windows[i]
+        if w.workspace != cur_ws && !w.pinned { continue }
+        c.morphglass.register_window(osmund_wm_core.morphglass.MorphWindow.new(w.win_id, w.rect))
+    }
+}
+
+priv fn WinCompositor.apply_morphglass_state(mut c: WinCompositor) needs { Win32Platform } {
+    let wi = c.ws_idx()
+    for i in 0..c.morphglass.windows.len() {
+        let mw = c.morphglass.windows[i]
+        if c.find_by_id(mw.id) is .Some(mi) {
+            if mw.cluster_id != 0u32 && !c.windows[mi].floating {
+                let _ = c.ws_trees[wi].remove_window(mw.id)
+                let _ = c.ws_masters[wi].remove_window(mw.id)
+                c.windows[mi].floating = true
+            }
+            if c.windows[mi].floating {
+                c.windows[mi].rect = mw.rect
+                if !c.dry_run && !mw.minimized {
+                    Win32Platform.set_window_rect(c.windows[mi].hwnd, mw.rect.x, mw.rect.y, mw.rect.w, mw.rect.h)
+                }
+            }
+            c.windows[mi].minimized = mw.minimized
+        }
+    }
+    c.recompute_and_apply()
+}
+
 priv fn WinCompositor.build_semantic_tree(c: WinCompositor) -> osmund_wm_core.semantic.SemanticTree {
     let foc_id = if c.focused_win != 0u32 { "win:${c.focused_win}" } else { "ws:${c.active_ws}" }
     let tree = osmund_wm_core.semantic.SemanticTree.new(
@@ -1344,7 +1530,7 @@ priv fn WinCompositor.build_semantic_tree(c: WinCompositor) -> osmund_wm_core.se
             text: w.title.clone(), app_id: w.class_name.clone(), workspace: w.workspace
             rect: w.rect
             focused: w.win_id == c.focused_win, floating: w.floating, fullscreen: w.fullscreen
-            visible: !w.hidden_by_wm && (w.workspace == cur_ws || w.pinned), urgent: false, pinned: w.pinned
+            visible: !w.minimized && !w.hidden_by_wm && (w.workspace == cur_ws || w.pinned), urgent: false, pinned: w.pinned
             ipc_target: "dispatch focuswindow address:0x${w.win_id}", children: Vec.new()
         })
     }
@@ -1395,7 +1581,7 @@ priv fn WinCompositor.handle_ai_action(mut c: WinCompositor, raw: str) -> str ne
     }
     if verb == "set_layout" {
         let a = arg.trim()
-        if a == "dwindle" || a == "master" || a == "freedom" {
+        if a == "dwindle" || a == "master" || a == "freedom" || a == "morphglass" {
             c.config.layout_name = a.clone()
             c.recompute_and_apply()
         } else {
@@ -1566,7 +1752,7 @@ test "WinCompositor modular 1:1 layout packages hot-switch cleanly and reset wit
             assert comp.handle_ipc("systeminfo").contains("WinEventHook")
             assert comp.handle_ipc("j/cursorpos").contains("\"x\":0")
             assert comp.handle_ipc("j/instances").contains("osmund_wm_win")
-            assert comp.handle_ipc("j/layouts") == "[\"dwindle\",\"master\",\"freedom\"]"
+            assert comp.handle_ipc("j/layouts") == "[\"dwindle\",\"master\",\"freedom\",\"morphglass\"]"
             assert comp.handle_ipc("j/configerrors") == "[]"
             assert comp.handle_ipc("j/locked") == "{\"locked\":false}"
             assert comp.handle_ipc("j/descriptions").contains("\"general:gaps_in\"")
@@ -1575,6 +1761,89 @@ test "WinCompositor modular 1:1 layout packages hot-switch cleanly and reset wit
             assert Win32Platform.install_event_hooks() == 1u32
             assert Win32Platform.get_dpi_for_window(0u64) == 96u32
             Win32Platform.uninstall_event_hooks()
+            }
+        }
+    }
+}
+
+test "WinCompositor supports all 15 dead-zone-safe snap zones, j/snappreview, and MorphGlass fusion IPC" {
+    let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+    provide { std.sys.MemFs } {
+        provide { std.sys.SystemEnv } {
+            provide { Win32Platform } {
+            let comp = WinCompositor.new(move cfg, "", "/home/winmg", true)
+            comp.refresh_monitors()
+            // Set 160px dead left strip on DISPLAY-1 and switch to morphglass mode
+            assert comp.handle_ipc("dispatch safearea DISPLAY-1 28 0 160 0") == "ok"
+            assert comp.handle_ipc("dispatch layoutpreset morphglass") == "ok"
+            assert comp.config.layout_name == "morphglass"
+
+            // Seed 3 managed Win32 windows
+            comp.windows.push(ManagedWin {
+                win_id: 1u32, hwnd: 101u64, pid: 1001u32, workspace: 1u32
+                title: "One", class_name: "Terminal", floating: true, minimized: false
+                fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, group_id: 0u32
+                rect: osmund_wm_core.layout.Rect { x: 200i32, y: 100i32, w: 640i32, h: 600i32 }
+            })
+            comp.windows.push(ManagedWin {
+                win_id: 2u32, hwnd: 102u64, pid: 1002u32, workspace: 1u32
+                title: "Two", class_name: "Editor", floating: true, minimized: false
+                fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, group_id: 0u32
+                rect: osmund_wm_core.layout.Rect { x: 1000i32, y: 100i32, w: 420i32, h: 300i32 }
+            })
+            comp.windows.push(ManagedWin {
+                win_id: 3u32, hwnd: 103u64, pid: 1003u32, workspace: 1u32
+                title: "Three", class_name: "Browser", floating: true, minimized: false
+                fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, group_id: 0u32
+                rect: osmund_wm_core.layout.Rect { x: 1000i32, y: 500i32, w: 420i32, h: 298i32 }
+            })
+            comp.focused_win = 3u32
+
+            // 1. All 15 snap zones + dead-zone-safe j/snappreview
+            let zones: [str; 15] = [
+                "left", "right", "top", "bottom",
+                "tl", "tr", "bl", "br",
+                "max", "center",
+                "1/3", "middlethird", "third_right", "2/3", "twothirds_right",
+            ]
+            let wa = comp.primary_work_area()
+            for zi in 0..zones.len() {
+                assert comp.handle_ipc("dispatch aerosnap ${zones[zi]}") == "ok"
+                let r = comp.windows[2u64].rect
+                assert r.x >= wa.x && r.y >= wa.y && r.x + r.w <= wa.x + wa.w && r.y + r.h <= wa.y + wa.h
+            }
+            let dead_prev = comp.handle_ipc("j/snappreview 30 400")
+            assert dead_prev.contains("\"active\":true") && dead_prev.contains("\"zone\":\"left\"")
+            assert comp.handle_ipc("dispatch snappreview 30 10") == "ok"
+            assert comp.handle_ipc("j/snappreview").contains("\"zone\":\"top-left\"")
+            assert comp.handle_ipc("dispatch snappreview clear") == "ok"
+            assert comp.handle_ipc("j/snappreview").contains("\"active\":false")
+
+            // 2. MorphGlass preview -> 2-win & 3-win fusion -> divider -> safe move -> minimize -> breakaway -> clear
+            comp.windows[2u64].rect = osmund_wm_core.layout.Rect { x: 1000i32, y: 500i32, w: 420i32, h: 298i32 }
+            assert comp.handle_ipc("dispatch morphglass_preview 2 866 100 420 300") == "ok"
+            assert comp.handle_ipc("j/morphglass").contains("\"has_bridge\":true")
+            assert comp.handle_ipc("dispatch morphglass_drop 2 850 100 420 300") == "ok"
+            assert comp.handle_ipc("dispatch morphglass_drop 3 842 402 420 298") == "ok"
+            assert comp.handle_ipc("j/morphglass").contains("\"members\":[1,2,3]")
+
+            let w1_w0 = comp.windows[0u64].rect.w
+            assert comp.handle_ipc("dispatch morphglass_divider 1 40") == "ok"
+            assert comp.windows[0u64].rect.w == w1_w0 + 40i32
+
+            assert comp.handle_ipc("dispatch morphglass_move 1 -500 0") == "ok"
+            assert comp.windows[0u64].rect.x == wa.x
+
+            assert comp.handle_ipc("dispatch morphglass_minimize 1") == "ok"
+            assert comp.windows[0u64].minimized && comp.windows[1u64].minimized && comp.windows[2u64].minimized
+            assert comp.handle_ipc("j/clients").contains("\"hidden\":true")
+            assert comp.handle_ipc("dispatch morphglass_minimize 1") == "ok"
+            assert !comp.windows[0u64].minimized
+
+            assert comp.handle_ipc("dispatch morphglass_drop 3 1400 700 420 298") == "ok"
+            assert comp.handle_ipc("j/morphglass").contains("\"members\":[1,2]")
+            assert comp.handle_ipc("dispatch morphglass_clear") == "ok"
+            assert comp.handle_ipc("j/morphglass isActive") == "false"
             }
         }
     }

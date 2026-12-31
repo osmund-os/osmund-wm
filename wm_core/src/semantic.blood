@@ -512,6 +512,10 @@ pub fn is_readonly_ipc(raw: str) -> bool {
         || c == "snapshot"
         || c == "readback"
         || c == "layoutpreset"
+        || c == "snappreview"
+        || c == "morphglass"
+        || c.starts_with("snappreview ")
+        || c.starts_with("morphglass ")
         || c == "semantic_tree"
         || c == "takeover"
         || c == "splash"

@@ -1,0 +1,1325 @@
+/// MorphGlass Window Mode & Freedom Fusion Engine (`osmund_core::morphglass` 1:1)
+///
+/// 100% Pure Safe Bloodlang — ZERO `std.Unsafe`, `@budget(max_heap_allocs: 0)` hot-path geometry,
+/// shared by BOTH Linux (`osmund-wm`) and Windows (`osmund-wm-win.exe`).
+///
+/// Matches Core PR #147 (`core/crates/osmund-core/src/morphglass.rs` & `MorphGlassOverlay.qml`):
+///  - Live magnetic metaball bridge detection (`preview_drag`) with smoothstep tension `0..=1000`
+///  - 2-window and 3+ window bento cluster fusion (`commit_drop`) & breakaway tear-off
+///  - Atomic cluster translation (`move_cluster`) strictly clamped inside `DisplaySafeArea`
+///  - Proportional shared-edge divider resizing (`resize_divider` / `resize_divider_at`) preserving bounds
+///  - Atomic whole-cluster minimize / restore (`toggle_cluster_minimize`)
+///  - Canonical `MorphGlassOverlay.qml` JSON (`overlay_state_json`, `status_json`, `is_active`, `clear`)
+///  - Persistent `~/.config/osmund/morphglass.json` loader (`load_morphglass_config`)
+namespace osmund_wm_core.morphglass
+
+pub const MORPHGLASS_CONFIG_SCHEMA: str = "osmund.morphglass/v1"
+pub const MIN_MORPH_WINDOW_W: i32 = 240i32
+pub const MIN_MORPH_WINDOW_H: i32 = 160i32
+
+/// Persistent configuration loaded from `~/.config/osmund/morphglass.json`.
+@derive(Copy, Eq)
+pub struct MorphGlassConfig {
+    pub enabled: bool
+    pub fusion_threshold_px: i32
+    pub fuse_distance_px: i32
+    pub breakaway_threshold_px: i32
+    pub divider_min_ratio_bp: i32
+    pub metaball_tension_milli: i32
+    pub shell_padding_px: i32
+    pub inner_divider_px: i32
+    pub corner_radius_px: i32
+    pub group_minimize: bool
+    pub shared_edge_resize: bool
+    pub loaded_from_file: bool
+}
+
+pub fn MorphGlassConfig.default_config() -> MorphGlassConfig {
+    MorphGlassConfig {
+        enabled: true
+        fusion_threshold_px: 36i32
+        fuse_distance_px: 16i32
+        breakaway_threshold_px: 56i32
+        divider_min_ratio_bp: 1500i32
+        metaball_tension_milli: 620i32
+        shell_padding_px: 8i32
+        inner_divider_px: 2i32
+        corner_radius_px: 18i32
+        group_minimize: true
+        shared_edge_resize: true
+        loaded_from_file: false
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn MorphGlassConfig.clamped(cfg: MorphGlassConfig) -> MorphGlassConfig {
+    let snap = std.num.clamp(cfg.fusion_threshold_px, 12i32, 96i32)
+    let fuse = std.num.clamp(cfg.fuse_distance_px, 4i32, std.num.min(snap, 64i32))
+    let brk = std.num.clamp(cfg.breakaway_threshold_px, 16i32, 160i32)
+    let div_bp = std.num.clamp(cfg.divider_min_ratio_bp, 1000i32, 4500i32)
+    let tens = std.num.clamp(cfg.metaball_tension_milli, 100i32, 1000i32)
+    let pad = std.num.clamp(cfg.shell_padding_px, 2i32, 24i32)
+    let div_px = std.num.clamp(cfg.inner_divider_px, 1i32, 8i32)
+    let rad = std.num.clamp(cfg.corner_radius_px, 8i32, 32i32)
+    MorphGlassConfig {
+        enabled: cfg.enabled
+        fusion_threshold_px: snap
+        fuse_distance_px: fuse
+        breakaway_threshold_px: brk
+        divider_min_ratio_bp: div_bp
+        metaball_tension_milli: tens
+        shell_padding_px: pad
+        inner_divider_px: div_px
+        corner_radius_px: rad
+        group_minimize: cfg.group_minimize
+        shared_edge_resize: cfg.shared_edge_resize
+        loaded_from_file: cfg.loaded_from_file
+    }
+}
+
+/// Which edge of the target window/cluster a dragged window is magnetically docking against.
+@derive(Copy, Eq, Show)
+pub enum MorphDockEdge {
+    Left
+    Right
+    Top
+    Bottom
+}
+
+pub fn dock_edge_str(e: MorphDockEdge) -> str {
+    match e {
+        .Left => "left"
+        .Right => "right"
+        .Top => "top"
+        .Bottom => "bottom"
+    }
+}
+
+/// Orientation of a shared hairline divider inside a fused `MorphGlassCluster`.
+@derive(Copy, Eq, Show)
+pub enum DividerAxis {
+    Vertical
+    Horizontal
+}
+
+pub fn divider_axis_str(a: DividerAxis) -> str {
+    match a {
+        .Vertical => "vertical"
+        .Horizontal => "horizontal"
+    }
+}
+
+/// Interactive shared hairline divider between two adjacent fused windows.
+@derive(Copy, Eq)
+pub struct ClusterDivider {
+    pub axis: DividerAxis
+    pub rect: osmund_wm_core.layout.Rect
+    pub first_id: u32
+    pub second_id: u32
+}
+
+/// Live magnetic metaball bridge preview returned by `preview_drag` (100% `Copy`, 0 heap allocs).
+@derive(Copy, Eq)
+pub struct MorphGlassPreview {
+    pub from_id: u32
+    pub to_id: u32
+    pub target_cluster_id: u32
+    pub edge: MorphDockEdge
+    pub tension_milli: i32          // 0..=1000 smoothstep bridge strength (1000 = ready to fuse)
+    pub control_neck_px: i32
+    pub bridge_rect: osmund_wm_core.layout.Rect
+    pub snapped_rect: osmund_wm_core.layout.Rect
+}
+
+/// Window state tracked inside `MorphGlassEngine`.
+@derive(Copy, Eq)
+pub struct MorphWindow {
+    pub id: u32
+    pub rect: osmund_wm_core.layout.Rect
+    pub cluster_id: u32             // 0 = free-floating
+    pub min_w: i32
+    pub min_h: i32
+    pub minimized: bool
+}
+
+pub fn MorphWindow.new(id: u32, rect: osmund_wm_core.layout.Rect) -> MorphWindow {
+    MorphWindow {
+        id: id
+        rect: rect
+        cluster_id: 0u32
+        min_w: MIN_MORPH_WINDOW_W
+        min_h: MIN_MORPH_WINDOW_H
+        minimized: false
+    }
+}
+
+/// Unified bento container holding 2 or more fused windows.
+pub struct MorphGlassCluster {
+    pub id: u32
+    pub members: Vec<u32>
+    pub bounds: osmund_wm_core.layout.Rect
+    pub dividers: Vec<ClusterDivider>
+    pub minimized: bool
+}
+
+/// Outcome of `MorphGlassEngine.commit_drop`.
+@derive(Copy, Eq)
+pub enum FusionOutcome {
+    Free { id: u32, rect: osmund_wm_core.layout.Rect }
+    Fused { cluster_id: u32, member_count: u32, bounds: osmund_wm_core.layout.Rect }
+    Detached { id: u32, former_cluster_id: u32, rect: osmund_wm_core.layout.Rect }
+}
+
+// ---- Zero-allocation geometry helpers (`@budget(max_heap_allocs: 0)`) ----
+
+@inline @budget(max_heap_allocs: 0)
+priv fn abs_i32(x: i32) -> i32 {
+    if x < 0i32 { 0i32 - x } else { x }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn clamp_rect_to_safe(
+    r: osmund_wm_core.layout.Rect,
+    safe: osmund_wm_core.layout.Rect,
+) -> osmund_wm_core.layout.Rect {
+    let sw = std.num.max(safe.w, 1i32)
+    let sh = std.num.max(safe.h, 1i32)
+    let w = std.num.clamp(r.w, 1i32, sw)
+    let h = std.num.clamp(r.h, 1i32, sh)
+    let max_x = safe.x + std.num.max(sw - w, 0i32)
+    let max_y = safe.y + std.num.max(sh - h, 0i32)
+    osmund_wm_core.layout.Rect {
+        x: std.num.clamp(r.x, safe.x, max_x)
+        y: std.num.clamp(r.y, safe.y, max_y)
+        w: w
+        h: h
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn rect_gap_distance(
+    a: osmund_wm_core.layout.Rect,
+    b: osmund_wm_core.layout.Rect,
+) -> i32 {
+    let a_r = a.x + a.w
+    let b_r = b.x + b.w
+    let a_b = a.y + a.h
+    let b_b = b.y + b.h
+    let dx = if a_r < b.x { b.x - a_r } else if b_r < a.x { a.x - b_r } else { 0i32 }
+    let dy = if a_b < b.y { b.y - a_b } else if b_b < a.y { a.y - b_b } else { 0i32 }
+    std.num.max(dx, dy)
+}
+
+/// Integer smoothstep `0..=1000` (1000 at `dist <= fuse_px`, smoothly ramping down to 0 at `snap_px`).
+@budget(max_heap_allocs: 0)
+pub fn smoothstep_milli(dist: i32, fuse_px: i32, snap_px: i32) -> i32 {
+    if dist <= fuse_px { return 1000i32 }
+    if dist >= snap_px { return 0i32 }
+    let span = std.num.max(snap_px - fuse_px, 1i32)
+    let lin_m = std.num.clamp(((snap_px - dist).to_i64() * 1000i64) / span.to_i64(), 0i64, 1000i64)
+    // Smoothstep: t^2 * (3 - 2t) in milli-units
+    let sq = (lin_m * lin_m) / 1000i64
+    let res = (sq * (3000i64 - 2i64 * lin_m)) / 1000i64
+    std.num.clamp(res.to_i32(), 0i32, 1000i32)
+}
+
+/// Zero-allocation translation delta clamped strictly inside `DisplaySafeArea` (`safe_wa`).
+@budget(max_heap_allocs: 0)
+pub fn compute_cluster_move_delta(
+    bounds: osmund_wm_core.layout.Rect,
+    dx: i32,
+    dy: i32,
+    safe_wa: osmund_wm_core.layout.Rect,
+) -> (i32, i32) {
+    let max_x = safe_wa.x + std.num.max(safe_wa.w - bounds.w, 0i32)
+    let max_y = safe_wa.y + std.num.max(safe_wa.h - bounds.h, 0i32)
+    let tx = std.num.clamp(bounds.x + dx, safe_wa.x, max_x)
+    let ty = std.num.clamp(bounds.y + dy, safe_wa.y, max_y)
+    (tx - bounds.x, ty - bounds.y)
+}
+
+/// Zero-allocation proportional divider delta clamper enforcing both pixel minimums and `divider_min_ratio_bp`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_divider_delta(
+    first_span: i32,
+    second_span: i32,
+    first_min: i32,
+    second_min: i32,
+    min_ratio_bp: i32,
+    delta_px: i32,
+) -> Option<i32> {
+    let total = first_span + second_span
+    if total <= 2i32 { return .None }
+    let ratio_min = ((total.to_i64() * min_ratio_bp.to_i64()) / 10000i64).to_i32()
+    let half_total = total / 2i32
+    let eff_min_a = std.num.min(std.num.max(first_min, ratio_min), half_total)
+    let eff_min_b = std.num.min(std.num.max(second_min, ratio_min), half_total)
+    let min_d = eff_min_a - first_span
+    let max_d = second_span - eff_min_b
+    if min_d > max_d { return .None }
+    .Some(std.num.clamp(delta_px, min_d, max_d))
+}
+
+@derive(Copy)
+priv struct BridgeParams {
+    from_id: u32
+    to_id: u32
+    target_cluster_id: u32
+    max_snap_px: i32
+    fuse_px: i32
+    gap: i32
+    tension_cfg_milli: i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compute_bridge_candidate(
+    p: BridgeParams,
+    cand: osmund_wm_core.layout.Rect,
+    target: osmund_wm_core.layout.Rect,
+    safe_wa: osmund_wm_core.layout.Rect,
+) -> Option<(i32, MorphGlassPreview)> {
+    let c_r = cand.x + cand.w
+    let c_b = cand.y + cand.h
+    let t_r = target.x + target.w
+    let t_b = target.y + target.h
+
+    let y_ov_start = std.num.max(cand.y, target.y)
+    let y_ov_end = std.num.min(c_b, t_b)
+    let y_overlap = y_ov_end - y_ov_start
+
+    let x_ov_start = std.num.max(cand.x, target.x)
+    let x_ov_end = std.num.min(c_r, t_r)
+    let x_overlap = x_ov_end - x_ov_start
+
+    let found = false
+    let best_dist = 0i32
+    let best_edge = MorphDockEdge.Right
+    let best_bridge = osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+    let best_snapped = cand
+
+    if y_overlap >= 48i32 {
+        let dist_right = abs_i32(cand.x - t_r)
+        if dist_right <= p.max_snap_px {
+            let bx = std.num.min(t_r, cand.x)
+            let bw = std.num.max(dist_right, p.gap)
+            found = true
+            best_dist = dist_right
+            best_edge = .Right
+            best_bridge = osmund_wm_core.layout.Rect { x: bx, y: y_ov_start, w: bw, h: y_overlap }
+            best_snapped = clamp_rect_to_safe(
+                osmund_wm_core.layout.Rect { x: t_r + p.gap, y: cand.y, w: cand.w, h: cand.h },
+                safe_wa,
+            )
+        }
+        let dist_left = abs_i32(target.x - c_r)
+        if dist_left <= p.max_snap_px && (!found || dist_left < best_dist) {
+            let bx = std.num.min(c_r, target.x)
+            let bw = std.num.max(dist_left, p.gap)
+            found = true
+            best_dist = dist_left
+            best_edge = .Left
+            best_bridge = osmund_wm_core.layout.Rect { x: bx, y: y_ov_start, w: bw, h: y_overlap }
+            best_snapped = clamp_rect_to_safe(
+                osmund_wm_core.layout.Rect { x: target.x - p.gap - cand.w, y: cand.y, w: cand.w, h: cand.h },
+                safe_wa,
+            )
+        }
+    }
+
+    if x_overlap >= 48i32 {
+        let dist_bottom = abs_i32(cand.y - t_b)
+        if dist_bottom <= p.max_snap_px && (!found || dist_bottom < best_dist) {
+            let by = std.num.min(t_b, cand.y)
+            let bh = std.num.max(dist_bottom, p.gap)
+            found = true
+            best_dist = dist_bottom
+            best_edge = .Bottom
+            best_bridge = osmund_wm_core.layout.Rect { x: x_ov_start, y: by, w: x_overlap, h: bh }
+            best_snapped = clamp_rect_to_safe(
+                osmund_wm_core.layout.Rect { x: target.x, y: t_b + p.gap, w: target.w, h: cand.h },
+                safe_wa,
+            )
+        }
+        let dist_top = abs_i32(target.y - c_b)
+        if dist_top <= p.max_snap_px && (!found || dist_top < best_dist) {
+            let by = std.num.min(c_b, target.y)
+            let bh = std.num.max(dist_top, p.gap)
+            found = true
+            best_dist = dist_top
+            best_edge = .Top
+            best_bridge = osmund_wm_core.layout.Rect { x: x_ov_start, y: by, w: x_overlap, h: bh }
+            best_snapped = clamp_rect_to_safe(
+                osmund_wm_core.layout.Rect { x: target.x, y: target.y - p.gap - cand.h, w: target.w, h: cand.h },
+                safe_wa,
+            )
+        }
+    }
+
+    if !found { return .None }
+    let t_milli = smoothstep_milli(best_dist, p.fuse_px, p.max_snap_px)
+    let span_len = match best_edge {
+        .Left | .Right => best_bridge.h
+        .Top | .Bottom => best_bridge.w
+    }
+    // control_neck_px = span_len * (0.28 + 0.52 * t * tension_cfg)
+    let factor_m = 280i64 + (520i64 * t_milli.to_i64() * p.tension_cfg_milli.to_i64()) / 1_000_000i64
+    let raw_neck = ((span_len.to_i64() * factor_m + 500i64) / 1000i64).to_i32()
+    let neck = std.num.clamp(raw_neck, 12i32, std.num.max(span_len, 12i32))
+    .Some((
+        best_dist,
+        MorphGlassPreview {
+            from_id: p.from_id
+            to_id: p.to_id
+            target_cluster_id: p.target_cluster_id
+            edge: best_edge
+            tension_milli: t_milli
+            control_neck_px: neck
+            bridge_rect: best_bridge
+            snapped_rect: best_snapped
+        },
+    ))
+}
+
+// ---- Persistent `~/.config/osmund/morphglass.json` parser & serializer ----
+
+priv fn json_val(text: str, key: str) -> Option<str> {
+    let needle = "\"${key}\""
+    let pos = text.find(needle) ?? text.len()
+    if pos >= text.len() { return .None }
+    let rest = text[pos + needle.len()..text.len()]
+    let col = rest.find(":") ?? rest.len()
+    if col >= rest.len() { return .None }
+    let after = rest[col + 1u64..rest.len()].trim()
+    if after.is_empty() { return .None }
+    if after.starts_with("\"") {
+        let inner = after[1u64..after.len()]
+        let end_q = inner.find("\"") ?? inner.len()
+        return .Some(inner[0u64..end_q].trim())
+    }
+    let b: [u8] = after
+    let end = 0u64
+    while end < b.len() {
+        let c = b[end]
+        if c == 44u8 || c == 125u8 || c == 93u8 || c == 10u8 || c == 13u8 || c == 32u8 || c == 9u8 { break }
+        end += 1u64
+    }
+    if end == 0u64 { return .None }
+    .Some(after[0u64..end].trim())
+}
+
+priv fn json_bool(text: str, key: str, fallback: bool) -> bool {
+    if json_val(text, key) is .Some(v) {
+        if v == "true" || v == "1" { return true }
+        if v == "false" || v == "0" { return false }
+    }
+    fallback
+}
+
+/// Parses `~/.config/osmund/morphglass.json` safely, supporting both canonical Core keys
+/// (`snap_distance_px`, `fuse_distance_px`, `breakaway_distance_px`, `metaball_tension`)
+/// and Bloodlang threshold aliases (`fusion_threshold_px`, `breakaway_threshold_px`, `metaball_tension_milli`).
+pub fn parse_morphglass_json(text: str) -> MorphGlassConfig {
+    let cfg = MorphGlassConfig.default_config()
+    cfg.loaded_from_file = true
+    cfg.enabled = json_bool(text, "enabled", cfg.enabled)
+    cfg.group_minimize = json_bool(text, "group_minimize", cfg.group_minimize)
+    cfg.shared_edge_resize = json_bool(text, "shared_edge_resize", cfg.shared_edge_resize)
+
+    if json_val(text, "snap_distance_px") is .Some(v) {
+        cfg.fusion_threshold_px = (std.num.parse_i64(v) ?? cfg.fusion_threshold_px.to_i64()).to_i32()
+    }
+    if json_val(text, "fusion_threshold_px") is .Some(v) {
+        cfg.fusion_threshold_px = (std.num.parse_i64(v) ?? cfg.fusion_threshold_px.to_i64()).to_i32()
+    }
+    if json_val(text, "fuse_distance_px") is .Some(v) {
+        cfg.fuse_distance_px = (std.num.parse_i64(v) ?? cfg.fuse_distance_px.to_i64()).to_i32()
+    }
+    if json_val(text, "breakaway_distance_px") is .Some(v) {
+        cfg.breakaway_threshold_px = (std.num.parse_i64(v) ?? cfg.breakaway_threshold_px.to_i64()).to_i32()
+    }
+    if json_val(text, "breakaway_threshold_px") is .Some(v) {
+        cfg.breakaway_threshold_px = (std.num.parse_i64(v) ?? cfg.breakaway_threshold_px.to_i64()).to_i32()
+    }
+    if json_val(text, "divider_min_ratio_bp") is .Some(v) {
+        cfg.divider_min_ratio_bp = (std.num.parse_i64(v) ?? cfg.divider_min_ratio_bp.to_i64()).to_i32()
+    }
+    if json_val(text, "shell_padding_px") is .Some(v) {
+        cfg.shell_padding_px = (std.num.parse_i64(v) ?? cfg.shell_padding_px.to_i64()).to_i32()
+    }
+    if json_val(text, "inner_divider_px") is .Some(v) {
+        cfg.inner_divider_px = (std.num.parse_i64(v) ?? cfg.inner_divider_px.to_i64()).to_i32()
+    }
+    if json_val(text, "corner_radius_px") is .Some(v) {
+        cfg.corner_radius_px = (std.num.parse_i64(v) ?? cfg.corner_radius_px.to_i64()).to_i32()
+    }
+    if json_val(text, "metaball_tension") is .Some(v) {
+        let f = std.num.parse_f64(v) ?? -1.0
+        if f >= 0.0 {
+            cfg.metaball_tension_milli = (f * 1000.0 + 0.5).to_i64().to_i32()
+        }
+    }
+    if json_val(text, "metaball_tension_milli") is .Some(v) {
+        cfg.metaball_tension_milli = (std.num.parse_i64(v) ?? cfg.metaball_tension_milli.to_i64()).to_i32()
+    }
+    cfg.clamped()
+}
+
+/// Loads `~/.config/osmund/morphglass.json` (or `/usr/share/osmund/morphglass.json`) if present.
+pub fn load_morphglass_config(home: str) -> MorphGlassConfig needs { std.sys.Fs } {
+    let candidates: [str; 2] = [
+        if !home.is_empty() { "${home}/.config/osmund/morphglass.json" } else { "" },
+        "/usr/share/osmund/morphglass.json",
+    ]
+    for i in 0..candidates.len() {
+        let p = candidates[i]
+        if p.is_empty() { continue }
+        let exists = try { std.sys.Fs.exists(p)? } catch { _ => false }
+        if !exists { continue }
+        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch { _ => .None }
+        if text_opt is .Some(text) {
+            return parse_morphglass_json(text)
+        }
+    }
+    MorphGlassConfig.default_config()
+}
+
+priv fn push_milli_decimal(mut out: std.bytes.Bytes, milli: i32) {
+    let m = std.num.clamp(milli, 0i32, 1000i32)
+    let whole = m / 1000i32
+    let frac = m % 1000i32
+    osmund_wm_core.semantic.push_i32_ascii(mut out, whole)
+    out.push_byte(46u8) // '.'
+    out.push_byte((48i32 + (frac / 100i32)).to_u8())
+    out.push_byte((48i32 + ((frac / 10i32) % 10i32)).to_u8())
+    out.push_byte((48i32 + (frac % 10i32)).to_u8())
+}
+
+priv fn push_centi_decimal(mut out: std.bytes.Bytes, milli: i32) {
+    let m = std.num.clamp((milli + 5i32) / 10i32, 0i32, 100i32)
+    let whole = m / 100i32
+    let frac = m % 100i32
+    osmund_wm_core.semantic.push_i32_ascii(mut out, whole)
+    out.push_byte(46u8)
+    out.push_byte((48i32 + (frac / 10i32)).to_u8())
+    out.push_byte((48i32 + (frac % 10i32)).to_u8())
+}
+
+priv fn push_rect_json(mut out: std.bytes.Bytes, r: osmund_wm_core.layout.Rect) {
+    out.push_str("{\"x\":")
+    osmund_wm_core.semantic.push_i32_ascii(mut out, r.x)
+    out.push_str(",\"y\":")
+    osmund_wm_core.semantic.push_i32_ascii(mut out, r.y)
+    out.push_str(",\"w\":")
+    osmund_wm_core.semantic.push_i32_ascii(mut out, r.w)
+    out.push_str(",\"h\":")
+    osmund_wm_core.semantic.push_i32_ascii(mut out, r.h)
+    out.push_byte(125u8)
+}
+
+/// Serializes `MorphGlassConfig` to canonical Core `osmund.morphglass/v1` JSON.
+pub fn MorphGlassConfig.to_json(cfg: MorphGlassConfig) -> str {
+    let c = cfg.clamped()
+    let out = std.bytes.Bytes.with_capacity(280u64)
+    out.push_str("{\"schema\":\"osmund.morphglass/v1\",\"enabled\":")
+    osmund_wm_core.semantic.push_bool_ascii(mut out, c.enabled)
+    out.push_str(",\"snap_distance_px\":")
+    osmund_wm_core.semantic.push_i32_ascii(mut out, c.fusion_threshold_px)
+    out.push_str(",\"fuse_distance_px\":")
+    osmund_wm_core.semantic.push_i32_ascii(mut out, c.fuse_distance_px)
+    out.push_str(",\"breakaway_distance_px\":")
+    osmund_wm_core.semantic.push_i32_ascii(mut out, c.breakaway_threshold_px)
+    out.push_str(",\"shell_padding_px\":")
+    osmund_wm_core.semantic.push_i32_ascii(mut out, c.shell_padding_px)
+    out.push_str(",\"inner_divider_px\":")
+    osmund_wm_core.semantic.push_i32_ascii(mut out, c.inner_divider_px)
+    out.push_str(",\"corner_radius_px\":")
+    osmund_wm_core.semantic.push_i32_ascii(mut out, c.corner_radius_px)
+    out.push_str(",\"metaball_tension\":")
+    push_centi_decimal(mut out, c.metaball_tension_milli)
+    out.push_str(",\"group_minimize\":")
+    osmund_wm_core.semantic.push_bool_ascii(mut out, c.group_minimize)
+    out.push_str(",\"shared_edge_resize\":")
+    osmund_wm_core.semantic.push_bool_ascii(mut out, c.shared_edge_resize)
+    out.push_byte(125u8)
+    out.to_str() ?? "{}"
+}
+
+// ---- Deterministic zero-unsafe MorphGlass Cluster & Fusion Engine ----
+
+pub struct MorphGlassEngine {
+    pub config: MorphGlassConfig
+    pub next_cluster_id: u32
+    pub windows: Vec<MorphWindow>
+    pub clusters: Vec<MorphGlassCluster>
+    pub active_bridge: Option<MorphGlassPreview>
+}
+
+pub fn MorphGlassEngine.new(config: MorphGlassConfig) -> MorphGlassEngine {
+    MorphGlassEngine {
+        config: config.clamped()
+        next_cluster_id: 1u32
+        windows: Vec.with_capacity(16u64)
+        clusters: Vec.with_capacity(8u64)
+        active_bridge: .None
+    }
+}
+
+pub fn MorphGlassEngine.default_engine() -> MorphGlassEngine {
+    MorphGlassEngine.new(MorphGlassConfig.default_config())
+}
+
+pub fn MorphGlassEngine.set_config(mut eng: MorphGlassEngine, config: MorphGlassConfig) {
+    eng.config = config.clamped()
+    if !eng.config.enabled {
+        eng.active_bridge = .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn MorphGlassEngine.find_window_idx(eng: MorphGlassEngine, id: u32) -> Option<u64> {
+    for i in 0..eng.windows.len() {
+        if eng.windows[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn MorphGlassEngine.find_cluster_idx(eng: MorphGlassEngine, cluster_id: u32) -> Option<u64> {
+    if cluster_id == 0u32 { return .None }
+    for i in 0..eng.clusters.len() {
+        if eng.clusters[i].id == cluster_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn MorphGlassEngine.register_window(mut eng: MorphGlassEngine, win: MorphWindow) {
+    if eng.find_window_idx(win.id) is .Some(wi) {
+        let cur_cid = eng.windows[wi].cluster_id
+        let cur_min = eng.windows[wi].minimized
+        eng.windows[wi] = MorphWindow {
+            id: win.id
+            rect: win.rect
+            cluster_id: cur_cid
+            min_w: win.min_w
+            min_h: win.min_h
+            minimized: cur_min
+        }
+        return
+    }
+    eng.windows.push(win)
+}
+
+pub fn MorphGlassEngine.unregister_window(mut eng: MorphGlassEngine, id: u32) {
+    if eng.find_window_idx(id) is .Some(wi) {
+        let cid = eng.windows[wi].cluster_id
+        let _ = try { let _ = eng.windows.remove(wi)?; true } catch { _ => false }
+        if cid != 0u32 {
+            eng.remove_member_from_cluster(cid, id)
+        }
+    }
+    if eng.active_bridge is .Some(br) {
+        if br.from_id == id || br.to_id == id {
+            eng.active_bridge = .None
+        }
+    }
+}
+
+/// Clears all active bridges and dissolves all clusters (matches `MorphGlassOverlay.qml` `clear()`).
+pub fn MorphGlassEngine.clear(mut eng: MorphGlassEngine) {
+    eng.active_bridge = .None
+    eng.clusters.clear()
+    for i in 0..eng.windows.len() {
+        eng.windows[i].cluster_id = 0u32
+        eng.windows[i].minimized = false
+    }
+}
+
+/// Matches `MorphGlassOverlay.qml` `isActive()` (`hasActiveVisuals`).
+@inline @budget(max_heap_allocs: 0)
+pub fn MorphGlassEngine.is_active(eng: MorphGlassEngine) -> bool {
+    if !eng.config.enabled { return false }
+    if eng.active_bridge is .Some(_) { return true }
+    eng.clusters.len() > 0u64
+}
+
+/// Zero-allocation magnetic metaball proximity preview while dragging `win_id`.
+@budget(max_heap_allocs: 0)
+pub fn MorphGlassEngine.preview_drag(
+    mut eng: MorphGlassEngine,
+    win_id: u32,
+    drag_rect: osmund_wm_core.layout.Rect,
+    safe_wa: osmund_wm_core.layout.Rect,
+) -> Option<MorphGlassPreview> {
+    if !eng.config.enabled {
+        eng.active_bridge = .None
+        return .None
+    }
+    let .Some(d_idx) = eng.find_window_idx(win_id) else {
+        eng.active_bridge = .None
+        return .None
+    }
+    let dragged = eng.windows[d_idx]
+    let clamped_cand = clamp_rect_to_safe(drag_rect, safe_wa)
+    let snap_px = eng.config.fusion_threshold_px
+    let fuse_px = eng.config.fuse_distance_px
+    let gap = eng.config.inner_divider_px
+
+    let found = false
+    let best_dist = 0i32
+    let best_preview = MorphGlassPreview {
+        from_id: win_id, to_id: 0u32, target_cluster_id: 0u32, edge: .Right
+        tension_milli: 0i32, control_neck_px: 12i32, bridge_rect: clamped_cand, snapped_rect: clamped_cand
+    }
+
+    for i in 0..eng.windows.len() {
+        let other = eng.windows[i]
+        if other.id == win_id || other.minimized { continue }
+        if dragged.cluster_id != 0u32 && dragged.cluster_id == other.cluster_id { continue }
+        let params = BridgeParams {
+            from_id: win_id
+            to_id: other.id
+            target_cluster_id: other.cluster_id
+            max_snap_px: snap_px
+            fuse_px: fuse_px
+            gap: gap
+            tension_cfg_milli: eng.config.metaball_tension_milli
+        }
+        if compute_bridge_candidate(params, clamped_cand, other.rect, safe_wa) is .Some((dist, br)) {
+            if !found || dist < best_dist {
+                found = true
+                best_dist = dist
+                best_preview = br
+            }
+        }
+    }
+
+    if found {
+        eng.active_bridge = .Some(best_preview)
+        return .Some(best_preview)
+    }
+    eng.active_bridge = .None
+    .None
+}
+
+/// Commits a window drop: fuses 2 or 3+ windows into a live bento `MorphGlassCluster`,
+/// performs breakaway tear-off past `breakaway_threshold_px`, or updates free position.
+pub fn MorphGlassEngine.commit_drop(
+    mut eng: MorphGlassEngine,
+    win_id: u32,
+    drag_rect: osmund_wm_core.layout.Rect,
+    safe_wa: osmund_wm_core.layout.Rect,
+) -> Option<FusionOutcome> {
+    let .Some(d_idx) = eng.find_window_idx(win_id) else { return .None }
+    let existing = eng.windows[d_idx]
+    let clamped_drop = clamp_rect_to_safe(drag_rect, safe_wa)
+    eng.active_bridge = .None
+
+    if !eng.config.enabled {
+        eng.windows[d_idx].rect = clamped_drop
+        return .Some(.Free { id: win_id, rect: clamped_drop })
+    }
+
+    // 1. Check breakaway tear-off if currently inside a cluster
+    if existing.cluster_id != 0u32 {
+        if eng.find_cluster_idx(existing.cluster_id) is .Some(ci) {
+            let min_sibling_dist = -1i32
+            let mlen = eng.clusters[ci].members.len()
+            for mi in 0..mlen {
+                let sib_id = eng.clusters[ci].members[mi]
+                if sib_id == win_id { continue }
+                if eng.find_window_idx(sib_id) is .Some(si) {
+                    let sd = rect_gap_distance(clamped_drop, eng.windows[si].rect)
+                    if min_sibling_dist < 0i32 || sd < min_sibling_dist {
+                        min_sibling_dist = sd
+                    }
+                }
+            }
+            if min_sibling_dist >= eng.config.breakaway_threshold_px {
+                let old_cid = existing.cluster_id
+                eng.remove_member_from_cluster(old_cid, win_id)
+                if eng.find_window_idx(win_id) is .Some(wi2) {
+                    eng.windows[wi2].rect = clamped_drop
+                    eng.windows[wi2].cluster_id = 0u32
+                }
+                return .Some(.Detached { id: win_id, former_cluster_id: old_cid, rect: clamped_drop })
+            }
+        }
+    }
+
+    // 2. Check magnetic fusion against any other non-minimized window / cluster
+    let fuse_px = eng.config.fuse_distance_px
+    let gap = eng.config.inner_divider_px
+    let found = false
+    let best_dist = 0i32
+    let best_bridge = MorphGlassPreview {
+        from_id: win_id, to_id: 0u32, target_cluster_id: 0u32, edge: .Right
+        tension_milli: 1000i32, control_neck_px: 12i32, bridge_rect: clamped_drop, snapped_rect: clamped_drop
+    }
+
+    for i in 0..eng.windows.len() {
+        let other = eng.windows[i]
+        if other.id == win_id || other.minimized { continue }
+        if existing.cluster_id != 0u32 && existing.cluster_id == other.cluster_id { continue }
+        let params = BridgeParams {
+            from_id: win_id
+            to_id: other.id
+            target_cluster_id: other.cluster_id
+            max_snap_px: fuse_px
+            fuse_px: fuse_px
+            gap: gap
+            tension_cfg_milli: eng.config.metaball_tension_milli
+        }
+        if compute_bridge_candidate(params, clamped_drop, other.rect, safe_wa) is .Some((dist, br)) {
+            if dist <= fuse_px && (!found || dist < best_dist) {
+                found = true
+                best_dist = dist
+                best_bridge = br
+            }
+        }
+    }
+
+    if found {
+        if existing.cluster_id != 0u32 {
+            eng.remove_member_from_cluster(existing.cluster_id, win_id)
+        }
+        let target_cid = 0u32
+        if eng.find_window_idx(best_bridge.to_id) is .Some(ti) {
+            target_cid = eng.windows[ti].cluster_id
+        }
+        let cid = if target_cid != 0u32 {
+            target_cid
+        } else {
+            let new_id = eng.next_cluster_id
+            eng.next_cluster_id += 1u32
+            let target_r = clamped_drop
+            if eng.find_window_idx(best_bridge.to_id) is .Some(ti) {
+                target_r = eng.windows[ti].rect
+                eng.windows[ti].cluster_id = new_id
+            }
+            let members: Vec<u32> = [best_bridge.to_id]
+            eng.clusters.push(MorphGlassCluster {
+                id: new_id
+                members: members
+                bounds: target_r
+                dividers: Vec.new()
+                minimized: false
+            })
+            new_id
+        }
+
+        if eng.find_window_idx(win_id) is .Some(wi2) {
+            eng.windows[wi2].rect = best_bridge.snapped_rect
+            eng.windows[wi2].cluster_id = cid
+        }
+        if eng.find_cluster_idx(cid) is .Some(ci) {
+            if !eng.clusters[ci].members.contains(win_id) {
+                eng.clusters[ci].members.push(win_id)
+            }
+        }
+        eng.recompute_cluster(cid)
+        if eng.find_cluster_idx(cid) is .Some(ci2) {
+            return .Some(.Fused {
+                cluster_id: cid
+                member_count: eng.clusters[ci2].members.len().to_u32()
+                bounds: eng.clusters[ci2].bounds
+            })
+        }
+    }
+
+    // Still attached to existing cluster (moved less than breakaway_threshold_px)
+    if existing.cluster_id != 0u32 {
+        if eng.find_cluster_idx(existing.cluster_id) is .Some(ci) {
+            return .Some(.Fused {
+                cluster_id: existing.cluster_id
+                member_count: eng.clusters[ci].members.len().to_u32()
+                bounds: eng.clusters[ci].bounds
+            })
+        }
+    }
+
+    if eng.find_window_idx(win_id) is .Some(wi3) {
+        eng.windows[wi3].rect = clamped_drop
+    }
+    .Some(.Free { id: win_id, rect: clamped_drop })
+}
+
+/// Translates every window in `cluster_id` atomically, strictly clamped inside `DisplaySafeArea` (`safe_wa`).
+pub fn MorphGlassEngine.move_cluster(
+    mut eng: MorphGlassEngine,
+    cluster_id: u32,
+    dx: i32,
+    dy: i32,
+    safe_wa: osmund_wm_core.layout.Rect,
+) -> Option<osmund_wm_core.layout.Rect> {
+    let .Some(ci) = eng.find_cluster_idx(cluster_id) else { return .None }
+    let b = eng.clusters[ci].bounds
+    let (actual_dx, actual_dy) = compute_cluster_move_delta(b, dx, dy, safe_wa)
+    let mlen = eng.clusters[ci].members.len()
+    for mi in 0..mlen {
+        let wid = eng.clusters[ci].members[mi]
+        if eng.find_window_idx(wid) is .Some(wi) {
+            eng.windows[wi].rect.x += actual_dx
+            eng.windows[wi].rect.y += actual_dy
+        }
+    }
+    eng.recompute_cluster(cluster_id)
+    if eng.find_cluster_idx(cluster_id) is .Some(ci2) {
+        return .Some(eng.clusters[ci2].bounds)
+    }
+    .None
+}
+
+/// Proportionally resizes shared-edge member windows along divider 0 while preserving cluster bounds in `safe_wa`.
+pub fn MorphGlassEngine.resize_divider(
+    mut eng: MorphGlassEngine,
+    cluster_id: u32,
+    delta_px: i32,
+    safe_wa: osmund_wm_core.layout.Rect,
+) -> bool {
+    eng.resize_divider_at(cluster_id, 0u64, delta_px, safe_wa)
+}
+
+/// Proportionally resizes shared-edge member windows along `divider_index` (updating aligned seam siblings in 3+ bento grids!).
+pub fn MorphGlassEngine.resize_divider_at(
+    mut eng: MorphGlassEngine,
+    cluster_id: u32,
+    divider_index: u64,
+    delta_px: i32,
+    safe_wa: osmund_wm_core.layout.Rect,
+) -> bool {
+    if !eng.config.shared_edge_resize { return false }
+    let .Some(ci) = eng.find_cluster_idx(cluster_id) else { return false }
+    if divider_index >= eng.clusters[ci].dividers.len() { return false }
+    let div = eng.clusters[ci].dividers[divider_index]
+    let .Some(ai) = eng.find_window_idx(div.first_id) else { return false }
+    let .Some(bi) = eng.find_window_idx(div.second_id) else { return false }
+    let wa_win = eng.windows[ai]
+    let wb_win = eng.windows[bi]
+    let tol = eng.config.inner_divider_px + 4i32
+    let mlen = eng.clusters[ci].members.len()
+
+    match div.axis {
+        .Vertical => {
+            let seam_left = wa_win.rect.x + wa_win.rect.w
+            let seam_right = wb_win.rect.x
+            let .Some(base_d) = clamp_divider_delta(
+                wa_win.rect.w, wb_win.rect.w, wa_win.min_w, wb_win.min_w, eng.config.divider_min_ratio_bp, delta_px,
+            ) else { return false }
+
+            // Tighten delta across any additional bento tiles aligned on the same vertical seam
+            let eff_d = base_d
+            for mi in 0..mlen {
+                let mid = eng.clusters[ci].members[mi]
+                if mid == div.first_id || mid == div.second_id { continue }
+                if eng.find_window_idx(mid) is .Some(wi) {
+                    let mw = eng.windows[wi]
+                    if abs_i32((mw.rect.x + mw.rect.w) - seam_left) <= tol {
+                        if clamp_divider_delta(mw.rect.w, wb_win.rect.w, mw.min_w, wb_win.min_w, eng.config.divider_min_ratio_bp, eff_d) is .Some(cd) {
+                            eff_d = cd
+                        }
+                    } else if abs_i32(mw.rect.x - seam_right) <= tol {
+                        if clamp_divider_delta(wa_win.rect.w, mw.rect.w, wa_win.min_w, mw.min_w, eng.config.divider_min_ratio_bp, eff_d) is .Some(cd) {
+                            eff_d = cd
+                        }
+                    }
+                }
+            }
+
+            for mi in 0..mlen {
+                let mid = eng.clusters[ci].members[mi]
+                if eng.find_window_idx(mid) is .Some(wi) {
+                    let mw = eng.windows[wi]
+                    if mid == div.first_id || abs_i32((mw.rect.x + mw.rect.w) - seam_left) <= tol {
+                        eng.windows[wi].rect.w = std.num.max(mw.rect.w + eff_d, 1i32)
+                    } else if mid == div.second_id || abs_i32(mw.rect.x - seam_right) <= tol {
+                        eng.windows[wi].rect.x = mw.rect.x + eff_d
+                        eng.windows[wi].rect.w = std.num.max(mw.rect.w - eff_d, 1i32)
+                    }
+                }
+            }
+        }
+        .Horizontal => {
+            let seam_top = wa_win.rect.y + wa_win.rect.h
+            let seam_bot = wb_win.rect.y
+            let .Some(base_d) = clamp_divider_delta(
+                wa_win.rect.h, wb_win.rect.h, wa_win.min_h, wb_win.min_h, eng.config.divider_min_ratio_bp, delta_px,
+            ) else { return false }
+
+            let eff_d = base_d
+            for mi in 0..mlen {
+                let mid = eng.clusters[ci].members[mi]
+                if mid == div.first_id || mid == div.second_id { continue }
+                if eng.find_window_idx(mid) is .Some(wi) {
+                    let mw = eng.windows[wi]
+                    if abs_i32((mw.rect.y + mw.rect.h) - seam_top) <= tol {
+                        if clamp_divider_delta(mw.rect.h, wb_win.rect.h, mw.min_h, wb_win.min_h, eng.config.divider_min_ratio_bp, eff_d) is .Some(cd) {
+                            eff_d = cd
+                        }
+                    } else if abs_i32(mw.rect.y - seam_bot) <= tol {
+                        if clamp_divider_delta(wa_win.rect.h, mw.rect.h, wa_win.min_h, mw.min_h, eng.config.divider_min_ratio_bp, eff_d) is .Some(cd) {
+                            eff_d = cd
+                        }
+                    }
+                }
+            }
+
+            for mi in 0..mlen {
+                let mid = eng.clusters[ci].members[mi]
+                if eng.find_window_idx(mid) is .Some(wi) {
+                    let mw = eng.windows[wi]
+                    if mid == div.first_id || abs_i32((mw.rect.y + mw.rect.h) - seam_top) <= tol {
+                        eng.windows[wi].rect.h = std.num.max(mw.rect.h + eff_d, 1i32)
+                    } else if mid == div.second_id || abs_i32(mw.rect.y - seam_bot) <= tol {
+                        eng.windows[wi].rect.y = mw.rect.y + eff_d
+                        eng.windows[wi].rect.h = std.num.max(mw.rect.h - eff_d, 1i32)
+                    }
+                }
+            }
+        }
+    }
+
+    eng.recompute_cluster(cluster_id)
+    // Preserve total cluster bounds strictly inside DisplaySafeArea `safe_wa`
+    let _ = eng.move_cluster(cluster_id, 0i32, 0i32, safe_wa)
+    true
+}
+
+/// Atomically minimizes or restores every member window in `cluster_id`.
+pub fn MorphGlassEngine.toggle_cluster_minimize(mut eng: MorphGlassEngine, cluster_id: u32) -> Option<bool> {
+    if !eng.config.group_minimize { return .None }
+    let .Some(ci) = eng.find_cluster_idx(cluster_id) else { return .None }
+    let next_state = !eng.clusters[ci].minimized
+    eng.clusters[ci].minimized = next_state
+    let mlen = eng.clusters[ci].members.len()
+    for mi in 0..mlen {
+        let wid = eng.clusters[ci].members[mi]
+        if eng.find_window_idx(wid) is .Some(wi) {
+            eng.windows[wi].minimized = next_state
+        }
+    }
+    .Some(next_state)
+}
+
+/// Emits compact JSON matching `MorphGlassOverlay.qml` `statusJson()` (`status` IPC).
+pub fn MorphGlassEngine.status_json(eng: MorphGlassEngine) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("{\"active\":")
+    osmund_wm_core.semantic.push_bool_ascii(mut out, eng.is_active())
+    out.push_str(",\"has_bridge\":")
+    osmund_wm_core.semantic.push_bool_ascii(mut out, eng.active_bridge is .Some(_))
+    out.push_str(",\"cluster_count\":")
+    osmund_wm_core.semantic.push_u64_ascii(mut out, eng.clusters.len())
+    out.push_str(",\"shell_padding_px\":")
+    osmund_wm_core.semantic.push_i32_ascii(mut out, eng.config.shell_padding_px)
+    out.push_str(",\"corner_radius_px\":")
+    osmund_wm_core.semantic.push_i32_ascii(mut out, eng.config.corner_radius_px)
+    out.push_byte(125u8)
+    out.to_str() ?? "{}"
+}
+
+/// Emits canonical JSON snapshot matching `MorphGlassOverlay.qml` `applyStateJson` (`setState` / `clear` / `status` / `isActive`).
+pub fn MorphGlassEngine.overlay_state_json(eng: MorphGlassEngine) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"enabled\":")
+    osmund_wm_core.semantic.push_bool_ascii(mut out, eng.config.enabled)
+    out.push_str(",\"active\":")
+    osmund_wm_core.semantic.push_bool_ascii(mut out, eng.is_active())
+    out.push_str(",\"has_bridge\":")
+    osmund_wm_core.semantic.push_bool_ascii(mut out, eng.active_bridge is .Some(_))
+    out.push_str(",\"cluster_count\":")
+    osmund_wm_core.semantic.push_u64_ascii(mut out, eng.clusters.len())
+    out.push_str(",\"shell_padding_px\":")
+    osmund_wm_core.semantic.push_i32_ascii(mut out, eng.config.shell_padding_px)
+    out.push_str(",\"corner_radius_px\":")
+    osmund_wm_core.semantic.push_i32_ascii(mut out, eng.config.corner_radius_px)
+    out.push_str(",\"bridge\":")
+    match eng.active_bridge {
+        .None => out.push_str("null")
+        .Some(b) => {
+            out.push_str("{\"from_id\":")
+            osmund_wm_core.semantic.push_u64_ascii(mut out, b.from_id.to_u64())
+            out.push_str(",\"to_id\":")
+            osmund_wm_core.semantic.push_u64_ascii(mut out, b.to_id.to_u64())
+            out.push_str(",\"target_cluster_id\":")
+            osmund_wm_core.semantic.push_u64_ascii(mut out, b.target_cluster_id.to_u64())
+            out.push_str(",\"edge\":\"")
+            out.push_str(dock_edge_str(b.edge))
+            out.push_str("\",\"strength\":")
+            push_milli_decimal(mut out, b.tension_milli)
+            out.push_str(",\"tension_milli\":")
+            osmund_wm_core.semantic.push_i32_ascii(mut out, b.tension_milli)
+            out.push_str(",\"control_neck_px\":")
+            osmund_wm_core.semantic.push_i32_ascii(mut out, b.control_neck_px)
+            out.push_str(",\"rect\":")
+            push_rect_json(mut out, b.bridge_rect)
+            out.push_str(",\"snapped_rect\":")
+            push_rect_json(mut out, b.snapped_rect)
+            out.push_byte(125u8)
+        }
+    }
+    out.push_str(",\"clusters\":[")
+    for ci in 0..eng.clusters.len() {
+        if ci > 0u64 { out.push_byte(44u8) }
+        let c = eng.clusters[ci]
+        out.push_str("{\"id\":")
+        osmund_wm_core.semantic.push_u64_ascii(mut out, c.id.to_u64())
+        out.push_str(",\"minimized\":")
+        osmund_wm_core.semantic.push_bool_ascii(mut out, c.minimized)
+        out.push_str(",\"bounds\":")
+        push_rect_json(mut out, c.bounds)
+        out.push_str(",\"members\":[")
+        for mi in 0..c.members.len() {
+            if mi > 0u64 { out.push_byte(44u8) }
+            osmund_wm_core.semantic.push_u64_ascii(mut out, c.members[mi].to_u64())
+        }
+        out.push_str("],\"dividers\":[")
+        for di in 0..c.dividers.len() {
+            if di > 0u64 { out.push_byte(44u8) }
+            let d = c.dividers[di]
+            out.push_str("{\"axis\":\"")
+            out.push_str(divider_axis_str(d.axis))
+            out.push_str("\",\"first_id\":")
+            osmund_wm_core.semantic.push_u64_ascii(mut out, d.first_id.to_u64())
+            out.push_str(",\"second_id\":")
+            osmund_wm_core.semantic.push_u64_ascii(mut out, d.second_id.to_u64())
+            out.push_str(",\"rect\":")
+            push_rect_json(mut out, d.rect)
+            out.push_byte(125u8)
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+priv fn MorphGlassEngine.remove_member_from_cluster(mut eng: MorphGlassEngine, cluster_id: u32, member_id: u32) {
+    let .Some(ci) = eng.find_cluster_idx(cluster_id) else { return }
+    let i = 0u64
+    while i < eng.clusters[ci].members.len() {
+        if eng.clusters[ci].members[i] == member_id {
+            let _ = try { let _ = eng.clusters[ci].members.remove(i)?; true } catch { _ => false }
+            break
+        }
+        i += 1u64
+    }
+    let rem = eng.clusters[ci].members.len()
+    if rem <= 1u64 {
+        let sole_id = if rem == 1u64 { eng.clusters[ci].members[0u64] } else { 0u32 }
+        let _ = try { let _ = eng.clusters.remove(ci)?; true } catch { _ => false }
+        if sole_id != 0u32 {
+            if eng.find_window_idx(sole_id) is .Some(si) {
+                eng.windows[si].cluster_id = 0u32
+                eng.windows[si].minimized = false
+            }
+        }
+    } else {
+        eng.recompute_cluster(cluster_id)
+    }
+}
+
+priv fn MorphGlassEngine.recompute_cluster(mut eng: MorphGlassEngine, cluster_id: u32) {
+    let .Some(ci) = eng.find_cluster_idx(cluster_id) else { return }
+    let mlen = eng.clusters[ci].members.len()
+    if mlen == 0u64 {
+        let _ = try { let _ = eng.clusters.remove(ci)?; true } catch { _ => false }
+        return
+    }
+
+    let have_any = false
+    let min_x = 0i32
+    let min_y = 0i32
+    let max_r = 0i32
+    let max_b = 0i32
+
+    for mi in 0..mlen {
+        let id = eng.clusters[ci].members[mi]
+        if eng.find_window_idx(id) is .Some(wi) {
+            let r = eng.windows[wi].rect
+            if !have_any {
+                have_any = true
+                min_x = r.x
+                min_y = r.y
+                max_r = r.x + r.w
+                max_b = r.y + r.h
+            } else {
+                min_x = std.num.min(min_x, r.x)
+                min_y = std.num.min(min_y, r.y)
+                max_r = std.num.max(max_r, r.x + r.w)
+                max_b = std.num.max(max_b, r.y + r.h)
+            }
+        }
+    }
+
+    let tol = eng.config.inner_divider_px + 4i32
+    let div_w = std.num.max(eng.config.inner_divider_px, 2i32)
+    eng.clusters[ci].dividers.clear()
+
+    for i in 0..mlen {
+        let id_a = eng.clusters[ci].members[i]
+        let .Some(ai) = eng.find_window_idx(id_a) else { continue }
+        let a = eng.windows[ai].rect
+        let a_r = a.x + a.w
+        let a_b = a.y + a.h
+
+        let j = i + 1u64
+        while j < mlen {
+            let id_b = eng.clusters[ci].members[j]
+            if eng.find_window_idx(id_b) is .Some(bi) {
+                let b = eng.windows[bi].rect
+                let b_r = b.x + b.w
+                let b_b = b.y + b.h
+
+                let y_ov_start = std.num.max(a.y, b.y)
+                let y_ov_end = std.num.min(a_b, b_b)
+                if y_ov_end - y_ov_start >= 40i32 {
+                    let span = y_ov_end - y_ov_start
+                    if abs_i32(b.x - a_r) <= tol {
+                        eng.clusters[ci].dividers.push(ClusterDivider {
+                            axis: .Vertical
+                            rect: osmund_wm_core.layout.Rect { x: a_r, y: y_ov_start, w: div_w, h: span }
+                            first_id: id_a
+                            second_id: id_b
+                        })
+                    } else if abs_i32(a.x - b_r) <= tol {
+                        eng.clusters[ci].dividers.push(ClusterDivider {
+                            axis: .Vertical
+                            rect: osmund_wm_core.layout.Rect { x: b_r, y: y_ov_start, w: div_w, h: span }
+                            first_id: id_b
+                            second_id: id_a
+                        })
+                    }
+                }
+
+                let x_ov_start = std.num.max(a.x, b.x)
+                let x_ov_end = std.num.min(a_r, b_r)
+                if x_ov_end - x_ov_start >= 40i32 {
+                    let span = x_ov_end - x_ov_start
+                    if abs_i32(b.y - a_b) <= tol {
+                        eng.clusters[ci].dividers.push(ClusterDivider {
+                            axis: .Horizontal
+                            rect: osmund_wm_core.layout.Rect { x: x_ov_start, y: a_b, w: span, h: div_w }
+                            first_id: id_a
+                            second_id: id_b
+                        })
+                    } else if abs_i32(a.y - b_b) <= tol {
+                        eng.clusters[ci].dividers.push(ClusterDivider {
+                            axis: .Horizontal
+                            rect: osmund_wm_core.layout.Rect { x: x_ov_start, y: b_b, w: span, h: div_w }
+                            first_id: id_b
+                            second_id: id_a
+                        })
+                    }
+                }
+            }
+            j += 1u64
+        }
+    }
+
+    if have_any {
+        eng.clusters[ci].bounds = osmund_wm_core.layout.Rect {
+            x: min_x
+            y: min_y
+            w: std.num.max(max_r - min_x, 0i32)
+            h: std.num.max(max_b - min_y, 0i32)
+        }
+    }
+}
+
+test "MorphGlass config loads from ~/.config/osmund/morphglass.json, clamps bounds, and round-trips canonical Core JSON" {
+    let raw = "{\"enabled\":true,\"snap_distance_px\":999,\"fuse_distance_px\":1,\"breakaway_distance_px\":48,\"shell_padding_px\":8,\"inner_divider_px\":2,\"corner_radius_px\":18,\"metaball_tension\":0.62,\"group_minimize\":true,\"shared_edge_resize\":true}"
+    let parsed = parse_morphglass_json(raw)
+    assert parsed.enabled && parsed.fusion_threshold_px == 96i32 && parsed.fuse_distance_px == 4i32
+    assert parsed.breakaway_threshold_px == 48i32 && parsed.metaball_tension_milli == 620i32
+    let rt = parse_morphglass_json(parsed.to_json())
+    assert rt.fusion_threshold_px == parsed.fusion_threshold_px && rt.fuse_distance_px == parsed.fuse_distance_px && rt.metaball_tension_milli == 620i32
+
+    provide { std.sys.MemFs } {
+        let cfg_s = "{\"enabled\":true,\"fusion_threshold_px\":42,\"breakaway_threshold_px\":64,\"divider_min_ratio_bp\":2000,\"metaball_tension_milli\":750}"
+        let jb: Vec<u8> = Vec.with_capacity(cfg_s.len())
+        let rb: [u8] = cfg_s
+        for i in 0..rb.len() { jb.push(rb[i]) }
+        let ok = try {
+            std.sys.Fs.make_dir_all("/home/mgtest/.config/osmund")?
+            std.sys.Fs.write("/home/mgtest/.config/osmund/morphglass.json", jb)?
+            true
+        } catch { _ => false }
+        assert ok
+        let loaded = load_morphglass_config("/home/mgtest")
+        assert loaded.loaded_from_file && loaded.fusion_threshold_px == 42i32 && loaded.breakaway_threshold_px == 64i32
+        assert loaded.divider_min_ratio_bp == 2000i32 && loaded.metaball_tension_milli == 750i32
+    }
+}
+
+test "MorphGlass lifecycle: preview_drag -> 2 & 3-window bento fusion -> resize_divider -> move_cluster clamped to DisplaySafeArea -> minimize -> breakaway -> MorphGlassOverlay JSON" {
+    let safe_wa = osmund_wm_core.layout.Rect { x: 160i32, y: 28i32, w: 1760i32, h: 1052i32 }
+    let eng = MorphGlassEngine.default_engine()
+    assert !eng.is_active()
+
+    eng.register_window(MorphWindow.new(1u32, osmund_wm_core.layout.Rect { x: 200i32, y: 100i32, w: 640i32, h: 600i32 }))
+    eng.register_window(MorphWindow.new(2u32, osmund_wm_core.layout.Rect { x: 1000i32, y: 100i32, w: 420i32, h: 300i32 }))
+    eng.register_window(MorphWindow.new(3u32, osmund_wm_core.layout.Rect { x: 1000i32, y: 500i32, w: 420i32, h: 298i32 }))
+
+    // 1. Live magnetic metaball bridge preview (zero-alloc)
+    let br_opt = eng.preview_drag(2u32, osmund_wm_core.layout.Rect { x: 866i32, y: 100i32, w: 420i32, h: 300i32 }, safe_wa)
+    assert br_opt is .Some(br) && br.edge == .Right && br.to_id == 1u32 && br.tension_milli > 0i32 && br.tension_milli < 1000i32
+    assert eng.is_active()
+    let prev_json = eng.overlay_state_json()
+    assert prev_json.contains("\"enabled\":true") && prev_json.contains("\"edge\":\"right\"") && prev_json.contains("\"has_bridge\":true")
+    let st_json = eng.status_json()
+    assert st_json.contains("\"active\":true") && st_json.contains("\"has_bridge\":true") && st_json.contains("\"cluster_count\":0")
+
+    // 2. Commit 2-window fusion
+    let out1 = eng.commit_drop(2u32, osmund_wm_core.layout.Rect { x: 850i32, y: 100i32, w: 420i32, h: 300i32 }, safe_wa)
+    let cid = 0u32
+    if out1 is .Some(.Fused { cluster_id, member_count, bounds }) {
+        assert member_count == 2u32 && bounds.x == 200i32
+        cid = cluster_id
+    } else {
+        assert false
+    }
+    assert cid == 1u32
+
+    // 3. Commit 3-window bento fusion into same cluster
+    let out2 = eng.commit_drop(3u32, osmund_wm_core.layout.Rect { x: 842i32, y: 402i32, w: 420i32, h: 298i32 }, safe_wa)
+    if out2 is .Some(.Fused { cluster_id, member_count, .. }) {
+        assert cluster_id == cid && member_count == 3u32
+    } else {
+        assert false
+    }
+    assert eng.clusters[0u64].dividers.len() >= 2u64
+
+    // 4. Shared-edge divider resize updates both adjacent tiles & aligned bento sibling while preserving total cluster width
+    let total_w_before = eng.clusters[0u64].bounds.w
+    let w1_before = eng.windows[0u64].rect.w
+    assert eng.resize_divider(cid, 40i32, safe_wa)
+    assert eng.windows[0u64].rect.w == w1_before + 40i32
+    assert eng.windows[1u64].rect.x == eng.windows[0u64].rect.x + eng.windows[0u64].rect.w + 2i32
+    assert eng.windows[2u64].rect.x == eng.windows[1u64].rect.x
+    assert eng.clusters[0u64].bounds.w == total_w_before
+
+    // 5. Move cluster atomically — clamped strictly inside DisplaySafeArea (never enters cracked 160px left strip!)
+    let moved = eng.move_cluster(cid, -500i32, -200i32, safe_wa)
+    assert moved is .Some(mb) && mb.x == 160i32 && mb.y == 28i32
+    assert eng.windows[0u64].rect.x == 160i32 && eng.windows[0u64].rect.y == 28i32
+
+    // 6. Toggle whole-cluster minimize / restore atomically
+    assert eng.toggle_cluster_minimize(cid) == .Some(true)
+    assert eng.windows[0u64].minimized && eng.windows[1u64].minimized && eng.windows[2u64].minimized && eng.clusters[0u64].minimized
+    assert eng.toggle_cluster_minimize(cid) == .Some(false)
+    assert !eng.windows[0u64].minimized && !eng.windows[1u64].minimized && !eng.windows[2u64].minimized && !eng.clusters[0u64].minimized
+
+    // 7. Overlay JSON matches MorphGlassOverlay.qml setState schema
+    let ov = eng.overlay_state_json()
+    assert ov.contains("\"clusters\":[{\"id\":1") && ov.contains("\"members\":[1,2,3]") && ov.contains("\"dividers\":[")
+
+    // 8. Breakaway tear-off past breakaway_threshold_px detaches window 3 cleanly leaving [1, 2]
+    let det = eng.commit_drop(3u32, osmund_wm_core.layout.Rect { x: 1400i32, y: 700i32, w: 420i32, h: 298i32 }, safe_wa)
+    assert det is .Some(.Detached { id, former_cluster_id, .. }) && id == 3u32 && former_cluster_id == cid
+    assert eng.clusters[0u64].members.len() == 2u64 && eng.windows[2u64].cluster_id == 0u32
+
+    // 9. Clear resets overlay state (`MorphGlassOverlay.qml` clear / isActive)
+    eng.clear()
+    assert !eng.is_active()
+    assert eng.overlay_state_json().contains("\"clusters\":[]")
+    assert eng.status_json().contains("\"active\":false")
+}

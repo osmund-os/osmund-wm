@@ -23,12 +23,17 @@ pub enum AeroSnapEdge {
     BottomRight
     Maximize
     Restore
+    LeftThird
+    CenterThird
+    RightThird
+    LeftTwoThirds
+    RightTwoThirds
 }
 
 pub struct DeclarativeLayout {
     pub id: str
     pub package_id: str              // "osmund-layout-windows" | "osmund-layout-macos" | ""
-    pub wm_mode: str                 // "dwindle" | "master" | "freedom"
+    pub wm_mode: str                 // "dwindle" | "master" | "freedom" | "morphglass"
     pub gaps_in: i32
     pub gaps_out: i32
     pub border_size: i32
@@ -161,6 +166,30 @@ pub fn DeclarativeLayout.for_preset(name: str) -> DeclarativeLayout {
             loaded_from_file: false
         }
     }
+    if key == "morphglass" {
+        return DeclarativeLayout {
+            id: "morphglass"
+            package_id: ""
+            wm_mode: "morphglass"
+            gaps_in: 2i32
+            gaps_out: 8i32
+            border_size: 1i32
+            rounding: 18i32
+            titlebar_buttons_style: "right-icons"
+            titlebar_buttons_side: "right"
+            bar_top: 0i32
+            bar_bottom: 0i32
+            bar_left: 0i32
+            bar_right: 0i32
+            dock_floating: false
+            dock_height: 0i32
+            dock_margin: 0i32
+            aero_snap: true
+            blur_enabled: true
+            shadow_enabled: true
+            loaded_from_file: false
+        }
+    }
     DeclarativeLayout {
         id: "osmund"
         package_id: ""
@@ -248,11 +277,13 @@ pub fn parse_layout_json(text: str) -> DeclarativeLayout {
     }
 
     if json_find_value(text, "wm_mode") is .Some(m) {
-        if m == "freedom" || m == "dwindle" || m == "master" { dl.wm_mode = m }
+        if is_valid_wm_mode(m) { dl.wm_mode = m }
+    } else if json_find_value(text, "window_layout") is .Some(m) {
+        if is_valid_wm_mode(m) { dl.wm_mode = m }
     } else if json_find_value(text, "window_behavior") is .Some(m) {
-        if m == "freedom" || m == "dwindle" || m == "master" { dl.wm_mode = m }
+        if is_valid_wm_mode(m) { dl.wm_mode = m }
     } else if json_find_value(text, "tiling_mode") is .Some(m) {
-        if m == "freedom" || m == "dwindle" || m == "master" { dl.wm_mode = m }
+        if is_valid_wm_mode(m) { dl.wm_mode = m }
     }
     if json_find_value(text, "gaps_in") is .Some(v) {
         let n = std.num.parse_i64(v) ?? -1i64
@@ -396,22 +427,125 @@ pub fn layout_preset_json(cfg: osmund_wm_core.hypr_config.HyprConfig) -> str {
     "{\"id\":\"${cfg.layout_preset_id}\",\"package_id\":\"${cfg.layout_package_id}\",\"wm_mode\":\"${cfg.layout_name}\",\"gaps_in\":${cfg.palette.gaps_in},\"gaps_out\":${cfg.palette.gaps_out},\"border_size\":${cfg.palette.border_size},\"rounding\":${cfg.palette.rounding},\"titlebar_buttons_style\":\"${cfg.titlebar_buttons_style}\",\"titlebar_buttons_side\":\"${cfg.titlebar_buttons_side}\",\"bar_top\":${cfg.layout_bar_top},\"bar_bottom\":${cfg.layout_bar_bottom},\"bar_left\":${cfg.layout_bar_left},\"bar_right\":${cfg.layout_bar_right},\"dock_floating\":${cfg.layout_dock_floating},\"dock_height\":${cfg.layout_dock_height},\"dock_margin\":${cfg.layout_dock_margin},\"aero_snap\":${cfg.aero_snap_enabled},\"blur_enabled\":${cfg.blur_enabled},\"shadow_enabled\":${cfg.shadow_enabled}}"
 }
 
+/// Returns true when `m` is one of the 4 supported window manager layout modes.
+@inline
+pub fn is_valid_wm_mode(m: str) -> bool {
+    m == "freedom" || m == "dwindle" || m == "master" || m == "morphglass"
+}
+
+/// MorphGlass liquid window fusion is native in `morphglass` mode and interactively supported in `freedom` mode.
+@inline
+pub fn supports_morphglass(wm_mode: str) -> bool {
+    wm_mode == "morphglass" || wm_mode == "freedom"
+}
+
+/// Canonical wire name for each of the 15 `AeroSnapEdge` zones (1:1 with `osmund_core::snap::SnapZone::as_str`).
+pub fn aero_snap_edge_name(edge: AeroSnapEdge) -> str {
+    match edge {
+        .Left => "left"
+        .Right => "right"
+        .Top => "top"
+        .Bottom => "bottom"
+        .TopLeft => "top-left"
+        .TopRight => "top-right"
+        .BottomLeft => "bottom-left"
+        .BottomRight => "bottom-right"
+        .Maximize => "maximize"
+        .Restore => "center"
+        .LeftThird => "left-third"
+        .CenterThird => "center-third"
+        .RightThird => "right-third"
+        .LeftTwoThirds => "left-two-thirds"
+        .RightTwoThirds => "right-two-thirds"
+    }
+}
+
+/// Human-readable overlay label for each of the 15 `AeroSnapEdge` zones (`SnapOverlay.qml` 1:1).
+pub fn aero_snap_edge_label(edge: AeroSnapEdge) -> str {
+    match edge {
+        .Left => "Left Half"
+        .Right => "Right Half"
+        .Top => "Top Half"
+        .Bottom => "Bottom Half"
+        .TopLeft => "Top Left"
+        .TopRight => "Top Right"
+        .BottomLeft => "Bottom Left"
+        .BottomRight => "Bottom Right"
+        .Maximize => "Maximize"
+        .Restore => "Center"
+        .LeftThird => "Left Third"
+        .CenterThird => "Center Third"
+        .RightThird => "Right Third"
+        .LeftTwoThirds => "Left Two-Thirds"
+        .RightTwoThirds => "Right Two-Thirds"
+    }
+}
+
+priv fn eq_icase(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let ab: [u8] = a
+    let bb: [u8] = b
+    for i in 0..ab.len() {
+        let ca = if ab[i] >= 65u8 && ab[i] <= 90u8 { ab[i] + 32u8 } else { ab[i] }
+        let cb = if bb[i] >= 65u8 && bb[i] <= 90u8 { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+/// Parses all 15 canonical snap zone names and aliases (case-insensitive).
 pub fn parse_aero_snap_edge(arg: str) -> Option<AeroSnapEdge> {
     let a = arg.trim()
-    if a == "left" || a == "l" { return .Some(.Left) }
-    if a == "right" || a == "r" { return .Some(.Right) }
-    if a == "top" || a == "u" || a == "up" { return .Some(.Top) }
-    if a == "bottom" || a == "d" || a == "down" { return .Some(.Bottom) }
-    if a == "topleft" || a == "tl" { return .Some(.TopLeft) }
-    if a == "topright" || a == "tr" { return .Some(.TopRight) }
-    if a == "bottomleft" || a == "bl" { return .Some(.BottomLeft) }
-    if a == "bottomright" || a == "br" { return .Some(.BottomRight) }
-    if a == "max" || a == "maximize" { return .Some(.Maximize) }
-    if a == "restore" || a == "center" { return .Some(.Restore) }
+    if eq_icase(a, "left") || eq_icase(a, "l") || eq_icase(a, "lefthalf") || eq_icase(a, "left-half") || eq_icase(a, "left_half") {
+        return .Some(.Left)
+    }
+    if eq_icase(a, "right") || eq_icase(a, "r") || eq_icase(a, "righthalf") || eq_icase(a, "right-half") || eq_icase(a, "right_half") {
+        return .Some(.Right)
+    }
+    if eq_icase(a, "top") || eq_icase(a, "u") || eq_icase(a, "up") || eq_icase(a, "tophalf") || eq_icase(a, "top-half") || eq_icase(a, "top_half") {
+        return .Some(.Top)
+    }
+    if eq_icase(a, "bottom") || eq_icase(a, "d") || eq_icase(a, "down") || eq_icase(a, "bottomhalf") || eq_icase(a, "bottom-half") || eq_icase(a, "bottom_half") {
+        return .Some(.Bottom)
+    }
+    if eq_icase(a, "topleft") || eq_icase(a, "top-left") || eq_icase(a, "top_left") || eq_icase(a, "tl") {
+        return .Some(.TopLeft)
+    }
+    if eq_icase(a, "topright") || eq_icase(a, "top-right") || eq_icase(a, "top_right") || eq_icase(a, "tr") {
+        return .Some(.TopRight)
+    }
+    if eq_icase(a, "bottomleft") || eq_icase(a, "bottom-left") || eq_icase(a, "bottom_left") || eq_icase(a, "bl") {
+        return .Some(.BottomLeft)
+    }
+    if eq_icase(a, "bottomright") || eq_icase(a, "bottom-right") || eq_icase(a, "bottom_right") || eq_icase(a, "br") {
+        return .Some(.BottomRight)
+    }
+    if eq_icase(a, "max") || eq_icase(a, "maximize") || eq_icase(a, "full") {
+        return .Some(.Maximize)
+    }
+    if eq_icase(a, "restore") || eq_icase(a, "center") {
+        return .Some(.Restore)
+    }
+    if eq_icase(a, "leftthird") || eq_icase(a, "left-third") || eq_icase(a, "left_third") || eq_icase(a, "third_left") || eq_icase(a, "third-left") || a == "1/3" {
+        return .Some(.LeftThird)
+    }
+    if eq_icase(a, "centerthird") || eq_icase(a, "center-third") || eq_icase(a, "center_third") || eq_icase(a, "third_center") || eq_icase(a, "third-center") || eq_icase(a, "middlethird") || eq_icase(a, "middle-third") || eq_icase(a, "middle_third") {
+        return .Some(.CenterThird)
+    }
+    if eq_icase(a, "rightthird") || eq_icase(a, "right-third") || eq_icase(a, "right_third") || eq_icase(a, "third_right") || eq_icase(a, "third-right") {
+        return .Some(.RightThird)
+    }
+    if eq_icase(a, "lefttwothirds") || eq_icase(a, "left-two-thirds") || eq_icase(a, "left_two_thirds") || eq_icase(a, "twothirds_left") || eq_icase(a, "two-thirds-left") || a == "2/3" {
+        return .Some(.LeftTwoThirds)
+    }
+    if eq_icase(a, "righttwothirds") || eq_icase(a, "right-two-thirds") || eq_icase(a, "right_two_thirds") || eq_icase(a, "twothirds_right") || eq_icase(a, "two-thirds-right") {
+        return .Some(.RightTwoThirds)
+    }
     .None
 }
 
-/// Zero-allocation Aero Snap geometry calculator for `freedom` / Windows 11 / Ubuntu / macOS layouts!
+/// Zero-allocation Aero Snap geometry calculator for all 15 zones inside Display Safe Area `wa`
+/// (`osmund_core::snap::solve_screen_snap_rect` 1:1).
 @budget(max_heap_allocs: 0)
 pub fn aero_snap_rect(
     wa: osmund_wm_core.layout.Rect,
@@ -419,16 +553,23 @@ pub fn aero_snap_rect(
     gap_in: i32,
     gap_out: i32,
 ) -> osmund_wm_core.layout.Rect {
-    let x = wa.x + gap_out
-    let y = wa.y + gap_out
-    let w = std.num.max(wa.w - gap_out * 2i32, 160i32)
-    let h = std.num.max(wa.h - gap_out * 2i32, 120i32)
-    let hw = std.num.max((w - gap_in) / 2i32, 80i32)
-    let hh = std.num.max((h - gap_in) / 2i32, 80i32)
-    let rx = x + hw + gap_in
-    let rw = std.num.max(w - hw - gap_in, 80i32)
-    let by = y + hh + gap_in
-    let bh = std.num.max(h - hh - gap_in, 80i32)
+    let go = std.num.clamp(gap_out, 0i32, 64i32)
+    let gi = std.num.clamp(gap_in, 0i32, 32i32)
+    let x = wa.x + go
+    let y = wa.y + go
+    let w = std.num.max(wa.w - go * 2i32, 160i32)
+    let h = std.num.max(wa.h - go * 2i32, 120i32)
+    let hw = std.num.max((w - gi) / 2i32, 80i32)
+    let hh = std.num.max((h - gi) / 2i32, 60i32)
+    let rx = x + hw + gi
+    let rw = std.num.max(w - hw - gi, 80i32)
+    let by = y + hh + gi
+    let bh = std.num.max(h - hh - gi, 60i32)
+    let tw = std.num.max((w - gi * 2i32) / 3i32, 80i32)
+    let mtw = tw
+    let rtw = std.num.max(w - gi * 2i32 - tw - mtw, 80i32)
+    let l2w = std.num.max(tw + gi + mtw, 160i32)
+    let r2w = std.num.max(w - tw - gi, 160i32)
     match edge {
         .Left => osmund_wm_core.layout.Rect { x: x, y: y, w: hw, h: h }
         .Right => osmund_wm_core.layout.Rect { x: rx, y: y, w: rw, h: h }
@@ -440,11 +581,140 @@ pub fn aero_snap_rect(
         .BottomRight => osmund_wm_core.layout.Rect { x: rx, y: by, w: rw, h: bh }
         .Maximize => osmund_wm_core.layout.Rect { x: x, y: y, w: w, h: h }
         .Restore => {
-            let rw2 = (w * 70i32) / 100i32
-            let rh2 = (h * 72i32) / 100i32
-            osmund_wm_core.layout.Rect { x: x + (w - rw2) / 2i32, y: y + (h - rh2) / 2i32, w: rw2, h: rh2 }
+            let cw = std.num.min(std.num.max((w * 70i32) / 100i32, 320i32), w)
+            let ch = std.num.min(std.num.max((h * 78i32) / 100i32, 240i32), h)
+            osmund_wm_core.layout.Rect { x: x + (w - cw) / 2i32, y: y + (h - ch) / 2i32, w: cw, h: ch }
         }
+        .LeftThird => osmund_wm_core.layout.Rect { x: x, y: y, w: tw, h: h }
+        .CenterThird => osmund_wm_core.layout.Rect { x: x + tw + gi, y: y, w: mtw, h: h }
+        .RightThird => osmund_wm_core.layout.Rect { x: x + tw + gi + mtw + gi, y: y, w: rtw, h: h }
+        .LeftTwoThirds => osmund_wm_core.layout.Rect { x: x, y: y, w: l2w, h: h }
+        .RightTwoThirds => osmund_wm_core.layout.Rect { x: x + tw + gi, y: y, w: r2w, h: h }
     }
+}
+
+/// Zero-allocation dead-zone-safe edge & quarter-corner snap zone detector (`osmund_core::snap` 1:1).
+///
+/// CRITICAL dead-zone-safe invariant: pushing the cursor into an excluded/cracked dead-zone strip
+/// outside `safe_wa` (`cursor_x < safe_wa.x`, `cursor_x >= safe_wa.x + safe_wa.w`, `cursor_y < safe_wa.y`,
+/// or `cursor_y >= safe_wa.y + safe_wa.h`) clamps into `safe_wa` and STILL triggers the edge or corner snap —
+/// NEVER cancelling the snap!
+@budget(max_heap_allocs: 0)
+pub fn detect_snap_zone_dead_zone_safe(
+    cursor_x: i32,
+    cursor_y: i32,
+    safe_wa: osmund_wm_core.layout.Rect,
+    threshold_px: i32,
+) -> Option<AeroSnapEdge> {
+    detect_snap_zone_dead_zone_safe_with_mods(cursor_x, cursor_y, safe_wa, threshold_px, 0u32)
+}
+
+/// Dead-zone-safe snap zone detector with modifier-assisted thirds (`MOD_SHIFT` -> thirds,
+/// `MOD_ALT` -> two-thirds, `MOD_CTRL` -> top half) while preserving exact 1:1 standard detection
+/// when `mods == 0` or `mods == MOD_SUPER`.
+@budget(max_heap_allocs: 0)
+pub fn detect_snap_zone_dead_zone_safe_with_mods(
+    cursor_x: i32,
+    cursor_y: i32,
+    safe_wa: osmund_wm_core.layout.Rect,
+    threshold_px: i32,
+    mods: u32,
+) -> Option<AeroSnapEdge> {
+    if safe_wa.w < 320i32 || safe_wa.h < 240i32 {
+        return .None
+    }
+    let edge = std.num.clamp(if threshold_px > 0i32 { threshold_px } else { 20i32 }, 4i32, 96i32)
+    let corner = std.num.max(edge * 3i32, 64i32)
+    let left = safe_wa.x
+    let right = safe_wa.x + safe_wa.w
+    let top = safe_wa.y
+    let bottom = safe_wa.y + safe_wa.h
+
+    // Clamp into Display Safe Area so dragging into a dead-zone strip NEVER cancels snap!
+    let cx = std.num.clamp(cursor_x, left, right)
+    let cy = std.num.clamp(cursor_y, top, bottom)
+
+    let near_left = cx <= left + edge
+    let near_right = cx >= right - edge
+    let near_top = cy <= top + edge
+    let near_bottom = cy >= bottom - edge
+
+    let shift_held = (mods & osmund_wm_core.hypr_config.MOD_SHIFT) != 0u32
+    let alt_held = (mods & osmund_wm_core.hypr_config.MOD_ALT) != 0u32
+    let ctrl_held = (mods & osmund_wm_core.hypr_config.MOD_CTRL) != 0u32
+
+    // Modifier-assisted two-thirds (`Alt` held near any safe edge)
+    if alt_held && (near_left || near_right || near_top || near_bottom) {
+        if near_left { return .Some(.LeftTwoThirds) }
+        if near_right { return .Some(.RightTwoThirds) }
+        let rel_x = cx - left
+        if rel_x < safe_wa.w / 2i32 { return .Some(.LeftTwoThirds) }
+        return .Some(.RightTwoThirds)
+    }
+
+    // Modifier-assisted thirds (`Shift` held near any safe edge — 3 horizontal bands along top/bottom)
+    if shift_held && (near_left || near_right || near_top || near_bottom) {
+        if near_left { return .Some(.LeftThird) }
+        if near_right { return .Some(.RightThird) }
+        let rel_x = cx - left
+        let one_third = safe_wa.w / 3i32
+        if rel_x < one_third { return .Some(.LeftThird) }
+        if rel_x < one_third * 2i32 { return .Some(.CenterThird) }
+        return .Some(.RightThird)
+    }
+
+    // Quarter corners take priority over straight edges (exact 1:1 with `osmund_core::snap`)
+    if (near_left && cy <= top + corner) || (near_top && cx <= left + corner) {
+        return .Some(.TopLeft)
+    }
+    if (near_right && cy <= top + corner) || (near_top && cx >= right - corner) {
+        return .Some(.TopRight)
+    }
+    if (near_left && cy >= bottom - corner) || (near_bottom && cx <= left + corner) {
+        return .Some(.BottomLeft)
+    }
+    if (near_right && cy >= bottom - corner) || (near_bottom && cx >= right - corner) {
+        return .Some(.BottomRight)
+    }
+    if near_left { return .Some(.Left) }
+    if near_right { return .Some(.Right) }
+    if near_top {
+        if ctrl_held { return .Some(.Top) }
+        return .Some(.Maximize)
+    }
+    if near_bottom { return .Some(.Bottom) }
+    .None
+}
+
+/// Live snap preview overlay state queried via `j/snappreview` by `SnapOverlay.qml` / `osmund-shell`.
+@derive(Copy, Eq)
+pub struct SnapPreviewState {
+    pub active: bool
+    pub win_id: u32
+    pub edge: AeroSnapEdge
+    pub rect: osmund_wm_core.layout.Rect
+    pub cursor_x: i32
+    pub cursor_y: i32
+}
+
+pub fn SnapPreviewState.inactive() -> SnapPreviewState {
+    SnapPreviewState {
+        active: false
+        win_id: 0u32
+        edge: .Maximize
+        rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+        cursor_x: 0i32
+        cursor_y: 0i32
+    }
+}
+
+pub fn SnapPreviewState.to_json(sp: SnapPreviewState) -> str {
+    if !sp.active {
+        return "{\"active\":false,\"win_id\":0,\"zone\":\"\",\"label\":\"\",\"x\":0,\"y\":0,\"w\":0,\"h\":0,\"rect\":{\"x\":0,\"y\":0,\"w\":0,\"h\":0},\"cursor_x\":${sp.cursor_x},\"cursor_y\":${sp.cursor_y}}"
+    }
+    let zn = aero_snap_edge_name(sp.edge)
+    let lbl = aero_snap_edge_label(sp.edge)
+    "{\"active\":true,\"win_id\":${sp.win_id},\"zone\":\"$zn\",\"label\":\"$lbl\",\"x\":${sp.rect.x},\"y\":${sp.rect.y},\"w\":${sp.rect.w},\"h\":${sp.rect.h},\"rect\":{\"x\":${sp.rect.x},\"y\":${sp.rect.y},\"w\":${sp.rect.w},\"h\":${sp.rect.h}},\"cursor_x\":${sp.cursor_x},\"cursor_y\":${sp.cursor_y}}"
 }
 
 test "Declarative layout.json supports modular 1:1 layout packages, presets, bar insets, and zero-alloc Aero Snap" {
@@ -549,4 +819,88 @@ test "Declarative layout.json supports modular 1:1 layout packages, presets, bar
         assert cfg.titlebar_buttons_style == "right-icons" && cfg.titlebar_buttons_side == "right"
         assert cfg.layout_bar_top == 0i32 && cfg.layout_bar_bottom == 0i32 && !cfg.layout_dock_floating && cfg.layout_dock_height == 0i32 && cfg.layout_dock_margin == 0i32
     }
+}
+
+test "All 15 dead-zone-safe snap zones parse aliases, solve exact geometry inside DisplaySafeArea, and never cancel in dead zones" {
+    // 1. All 15 canonical names & aliases
+    assert parse_aero_snap_edge("left") == .Some(.Left) && parse_aero_snap_edge("lefthalf") == .Some(.Left) && parse_aero_snap_edge("left-half") == .Some(.Left)
+    assert parse_aero_snap_edge("right") == .Some(.Right) && parse_aero_snap_edge("righthalf") == .Some(.Right)
+    assert parse_aero_snap_edge("top") == .Some(.Top) && parse_aero_snap_edge("tophalf") == .Some(.Top)
+    assert parse_aero_snap_edge("bottom") == .Some(.Bottom) && parse_aero_snap_edge("bottomhalf") == .Some(.Bottom)
+    assert parse_aero_snap_edge("topleft") == .Some(.TopLeft) && parse_aero_snap_edge("tl") == .Some(.TopLeft) && parse_aero_snap_edge("top-left") == .Some(.TopLeft)
+    assert parse_aero_snap_edge("topright") == .Some(.TopRight) && parse_aero_snap_edge("tr") == .Some(.TopRight)
+    assert parse_aero_snap_edge("bottomleft") == .Some(.BottomLeft) && parse_aero_snap_edge("bl") == .Some(.BottomLeft)
+    assert parse_aero_snap_edge("bottomright") == .Some(.BottomRight) && parse_aero_snap_edge("br") == .Some(.BottomRight)
+    assert parse_aero_snap_edge("maximize") == .Some(.Maximize) && parse_aero_snap_edge("max") == .Some(.Maximize)
+    assert parse_aero_snap_edge("center") == .Some(.Restore) && parse_aero_snap_edge("restore") == .Some(.Restore)
+    assert parse_aero_snap_edge("leftthird") == .Some(.LeftThird) && parse_aero_snap_edge("third_left") == .Some(.LeftThird) && parse_aero_snap_edge("1/3") == .Some(.LeftThird) && parse_aero_snap_edge("left-third") == .Some(.LeftThird)
+    assert parse_aero_snap_edge("centerthird") == .Some(.CenterThird) && parse_aero_snap_edge("third_center") == .Some(.CenterThird) && parse_aero_snap_edge("middlethird") == .Some(.CenterThird)
+    assert parse_aero_snap_edge("rightthird") == .Some(.RightThird) && parse_aero_snap_edge("third_right") == .Some(.RightThird)
+    assert parse_aero_snap_edge("lefttwothirds") == .Some(.LeftTwoThirds) && parse_aero_snap_edge("twothirds_left") == .Some(.LeftTwoThirds) && parse_aero_snap_edge("2/3") == .Some(.LeftTwoThirds)
+    assert parse_aero_snap_edge("righttwothirds") == .Some(.RightTwoThirds) && parse_aero_snap_edge("twothirds_right") == .Some(.RightTwoThirds)
+    assert parse_aero_snap_edge("unknown-zone") is .None
+
+    // 2. Exact pixel-accurate non-overlapping geometry for all 15 zones inside Display Safe Area (160px cracked left strip + 28px top bar)
+    let safe_wa = osmund_wm_core.layout.Rect { x: 160i32, y: 28i32, w: 1760i32, h: 1052i32 }
+    let gi = 6i32
+    let go = 8i32
+    let l = aero_snap_rect(safe_wa, .Left, gi, go)
+    let r = aero_snap_rect(safe_wa, .Right, gi, go)
+    let t = aero_snap_rect(safe_wa, .Top, gi, go)
+    let b = aero_snap_rect(safe_wa, .Bottom, gi, go)
+    let tl = aero_snap_rect(safe_wa, .TopLeft, gi, go)
+    let tr = aero_snap_rect(safe_wa, .TopRight, gi, go)
+    let bl = aero_snap_rect(safe_wa, .BottomLeft, gi, go)
+    let br = aero_snap_rect(safe_wa, .BottomRight, gi, go)
+    let mx = aero_snap_rect(safe_wa, .Maximize, gi, go)
+    let ct = aero_snap_rect(safe_wa, .Restore, gi, go)
+    let l3 = aero_snap_rect(safe_wa, .LeftThird, gi, go)
+    let c3 = aero_snap_rect(safe_wa, .CenterThird, gi, go)
+    let r3 = aero_snap_rect(safe_wa, .RightThird, gi, go)
+    let l23 = aero_snap_rect(safe_wa, .LeftTwoThirds, gi, go)
+    let r23 = aero_snap_rect(safe_wa, .RightTwoThirds, gi, go)
+
+    assert l.x == 168i32 && l.y == 36i32 && l.x + l.w + gi == r.x && r.x + r.w == safe_wa.x + safe_wa.w - go
+    assert t.x == 168i32 && t.y == 36i32 && t.y + t.h + gi == b.y && b.y + b.h == safe_wa.y + safe_wa.h - go
+    assert tl.x == 168i32 && tl.y == 36i32 && tl.x + tl.w + gi == tr.x && tl.y + tl.h + gi == bl.y && br.x == tr.x && br.y == bl.y
+    assert mx.x == 168i32 && mx.y == 36i32 && mx.w == safe_wa.w - go * 2i32 && mx.h == safe_wa.h - go * 2i32
+    assert ct.x > mx.x && ct.y > mx.y && ct.x + ct.w < mx.x + mx.w && ct.y + ct.h < mx.y + mx.h
+    assert l3.x == 168i32 && l3.x + l3.w + gi == c3.x && c3.x + c3.w + gi == r3.x && r3.x + r3.w == safe_wa.x + safe_wa.w - go
+    assert l23.x == 168i32 && l23.x + l23.w + gi == r3.x
+    assert l3.x + l3.w + gi == r23.x && r23.x + r23.w == safe_wa.x + safe_wa.w - go
+
+    // 3. CRITICAL dead-zone-safe detection: dragging PAST safe_wa edges into dead zones MUST STILL trigger snap!
+    assert detect_snap_zone_dead_zone_safe(164i32, 500i32, safe_wa, 20i32) == .Some(.Left)
+    assert detect_snap_zone_dead_zone_safe(40i32, 500i32, safe_wa, 20i32) == .Some(.Left)        // cracked left dead strip!
+    assert detect_snap_zone_dead_zone_safe(-50i32, 500i32, safe_wa, 20i32) == .Some(.Left)       // past monitor left!
+    assert detect_snap_zone_dead_zone_safe(40i32, 10i32, safe_wa, 20i32) == .Some(.TopLeft)      // top-left dead corner!
+    assert detect_snap_zone_dead_zone_safe(40i32, 1095i32, safe_wa, 20i32) == .Some(.BottomLeft) // bottom-left dead corner!
+    assert detect_snap_zone_dead_zone_safe(1950i32, 500i32, safe_wa, 20i32) == .Some(.Right)     // right dead strip!
+    assert detect_snap_zone_dead_zone_safe(1950i32, 5i32, safe_wa, 20i32) == .Some(.TopRight)    // top-right dead corner!
+    assert detect_snap_zone_dead_zone_safe(1950i32, 1095i32, safe_wa, 20i32) == .Some(.BottomRight)
+    assert detect_snap_zone_dead_zone_safe(1000i32, 10i32, safe_wa, 20i32) == .Some(.Maximize)   // top dead strip!
+    assert detect_snap_zone_dead_zone_safe(1000i32, 1095i32, safe_wa, 20i32) == .Some(.Bottom)   // bottom dead strip!
+    assert detect_snap_zone_dead_zone_safe(1000i32, 540i32, safe_wa, 20i32) is .None
+
+    // 4. Modifier-assisted thirds & two-thirds + top-half (all dead-zone-safe)
+    let sh = osmund_wm_core.hypr_config.MOD_SHIFT
+    let al = osmund_wm_core.hypr_config.MOD_ALT
+    let ct_m = osmund_wm_core.hypr_config.MOD_CTRL
+    assert detect_snap_zone_dead_zone_safe_with_mods(40i32, 500i32, safe_wa, 20i32, sh) == .Some(.LeftThird)
+    assert detect_snap_zone_dead_zone_safe_with_mods(1040i32, 10i32, safe_wa, 20i32, sh) == .Some(.CenterThird)
+    assert detect_snap_zone_dead_zone_safe_with_mods(1950i32, 500i32, safe_wa, 20i32, sh) == .Some(.RightThird)
+    assert detect_snap_zone_dead_zone_safe_with_mods(40i32, 500i32, safe_wa, 20i32, al) == .Some(.LeftTwoThirds)
+    assert detect_snap_zone_dead_zone_safe_with_mods(1950i32, 500i32, safe_wa, 20i32, al) == .Some(.RightTwoThirds)
+    assert detect_snap_zone_dead_zone_safe_with_mods(1040i32, 10i32, safe_wa, 20i32, ct_m) == .Some(.Top)
+
+    // 5. MorphGlass wm_mode accepted in declarative layout.json & preset
+    let mg = parse_layout_json("{\"id\":\"osmund\",\"wm_mode\":\"morphglass\"}")
+    assert mg.wm_mode == "morphglass" && supports_morphglass(mg.wm_mode) && supports_morphglass("freedom") && !supports_morphglass("dwindle")
+    let mg_p = DeclarativeLayout.for_preset("morphglass")
+    assert mg_p.id == "morphglass" && mg_p.wm_mode == "morphglass" && mg_p.rounding == 18i32 && mg_p.aero_snap
+
+    // 6. SnapPreviewState JSON formatting
+    let sp = SnapPreviewState { active: true, win_id: 7u32, edge: .LeftTwoThirds, rect: l23, cursor_x: 40i32, cursor_y: 500i32 }
+    let sj = sp.to_json()
+    assert sj.contains("\"active\":true") && sj.contains("\"zone\":\"left-two-thirds\"") && sj.contains("\"label\":\"Left Two-Thirds\"")
 }

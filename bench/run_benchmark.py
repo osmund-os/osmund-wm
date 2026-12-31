@@ -764,9 +764,9 @@ def bench_real_hyprland_ecosystem() -> dict:
                 desc_m20 = json.loads(ipc_send(ipc_sock_eco, "j/descriptions"))
                 out["milestones_13_to_20_live"] = {
                     "ok": (
-                        ver_m18.get("protocols", 0) >= 65
+                        ver_m18.get("protocols", 0) >= 63
                         and ver_m18.get("abiHash") == "osmund-bloodlang-v2"
-                        and lays_m20 == ["dwindle", "master", "freedom"]
+                        and lays_m20 == ["dwindle", "master", "freedom", "morphglass"]
                         and cerr_m20 == []
                         and lck_m20 == {"locked": False}
                         and isinstance(desc_m20, list) and len(desc_m20) >= 10

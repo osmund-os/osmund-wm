@@ -274,7 +274,7 @@ priv fn run_mcp_bench(iters: u64) needs { std.sys.Stdio } fails { std.sys.IoErro
             win_id: wi, pid: 1000i32 + wi.to_i32(), workspace: 1u32, monitor_id: 0u32
             title: "OSmund Window $wi", initial_title: "OSmund Window $wi"
             app_id: "foot", initial_class: "foot"
-            floating: false, fullscreen: false, pseudo: false, pinned: false
+            floating: false, minimized: false, fullscreen: false, pseudo: false, pinned: false
             stay_focused: false, no_focus: false, no_follow_mouse: false, no_anim: true
             opacity: 255u8, rule_opacity_q8: 0u32, rounding: 8i32, group_id: 0u32
             fullscreen_mode: 0u32, force_rgbx: false, tags: Vec.new()
@@ -482,6 +482,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
             if cli.virtual_outputs > 1u32 { comp.add_virtual_outputs(cli.virtual_outputs) }
             if comp.config_path == "auto" {
                 comp.safe_areas = osmund_wm_core.safe_area.load_safe_areas(comp.home_dir)
+                comp.morphglass.set_config(osmund_wm_core.morphglass.load_morphglass_config(comp.home_dir))
                 if comp.safe_areas.monitors.len() > 0u64 { comp.recompute_layers() }
             }
             if cli.run_exec_once { comp.run_exec_once_list() }

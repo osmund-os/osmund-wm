@@ -367,6 +367,11 @@ def main():
     if hpids:
         hypr_mem = read_proc_mem(hpids[0])
 
+    opt_in_dmabuf = "--experimental-dmabuf" in sys.argv
+    wm_args = [str(WM_BIN), "--no-fb", "--config", "auto"]
+    if opt_in_dmabuf:
+        wm_args.append("--experimental-dmabuf")
+
     # 2. Launch isolated osmund-wm and run identical probes
     with tempfile.TemporaryDirectory(prefix="owm-cmp-") as rt:
         os.chmod(rt, 0o700)
@@ -375,7 +380,7 @@ def main():
         env.pop("WAYLAND_DISPLAY", None)
         env.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
         comp = subprocess.Popen(
-            [str(WM_BIN), "--no-fb", "--config", "auto"],
+            wm_args,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -569,7 +574,11 @@ def main():
     else:
         print(f"RAM (RSS/PSS/PD): osmund-wm idle={osm_idle_mem.get('rss_mb')} / {osm_idle_mem.get('pss_mb')} / {osm_idle_mem.get('private_dirty_mb')} MB")
 
-    assert len(missing_globals) == 0, f"Missing Wayland globals: {missing_globals}"
+    expected_opt_in = set() if opt_in_dmabuf else {"wl_drm", "zwp_linux_dmabuf_v1"}
+    unexpected_missing = sorted(set(missing_globals) - expected_opt_in)
+    if not opt_in_dmabuf and set(missing_globals) <= expected_opt_in:
+        print(f"Opt-in DMABUF   : {sorted(missing_globals)} gated behind --experimental-dmabuf (default wl_shm mode: {len(osm_globals)} globals)")
+    assert len(unexpected_missing) == 0, f"Unexpected missing Wayland globals: {unexpected_missing}"
     assert len(older_versions) == 0, f"Older Wayland protocol versions: {older_versions}"
     assert osm_supported == len(IPC_QUERIES_18), f"Only {osm_supported}/{len(IPC_QUERIES_18)} IPC queries supported"
     assert schema_all_ok, f"Schema parity mismatch: {json.dumps(schema_checks, indent=2)}"

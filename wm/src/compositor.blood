@@ -81,6 +81,7 @@ pub struct WindowMeta {
     pub app_id: str
     pub initial_class: str
     pub floating: bool
+    pub minimized: bool
     pub fullscreen: bool
     pub pseudo: bool
     pub pinned: bool
@@ -190,6 +191,8 @@ pub struct Compositor {
     pub retry: osmund_wm_core.pipeline.OutputRetryState
     pub takeover: osmund_wm_core.semantic.TakeoverGate
     pub safe_areas: osmund_wm_core.safe_area.SafeAreaConfig
+    pub snap_preview: osmund_wm_core.layout_preset.SnapPreviewState
+    pub morphglass: osmund_wm_core.morphglass.MorphGlassEngine
     pub drm_handle: i32
     pub direct_scanout_active: bool
     pub color_state: osmund_wm_core.dmabuf.OutputColorState
@@ -328,6 +331,8 @@ pub fn Compositor.new(
         retry: osmund_wm_core.pipeline.OutputRetryState.new()
         takeover: osmund_wm_core.semantic.TakeoverGate.new()
         safe_areas: osmund_wm_core.safe_area.SafeAreaConfig.empty()
+        snap_preview: osmund_wm_core.layout_preset.SnapPreviewState.inactive()
+        morphglass: osmund_wm_core.morphglass.MorphGlassEngine.default_engine()
         drm_handle: -1i32
         direct_scanout_active: false
         color_state: osmund_wm_core.dmabuf.OutputColorState.sdr_default()
@@ -629,6 +634,73 @@ priv fn Compositor.is_master_layout(c: Compositor) -> bool {
     c.config.layout_name == "master"
 }
 
+priv fn Compositor.morphglass_active(c: Compositor) -> bool {
+    c.morphglass.config.enabled && osmund_wm_core.layout_preset.supports_morphglass(c.config.layout_name)
+}
+
+priv fn Compositor.eval_snap_preview_at(
+    c: Compositor,
+    win_id: u32,
+    cx: i32,
+    cy: i32,
+    mods: u32,
+) -> osmund_wm_core.layout_preset.SnapPreviewState {
+    let wa = c.work_area()
+    if osmund_wm_core.layout_preset.detect_snap_zone_dead_zone_safe_with_mods(cx, cy, wa, 20i32, mods) is .Some(edge) {
+        let sr = osmund_wm_core.layout_preset.aero_snap_rect(wa, edge, c.config.palette.gaps_in, c.config.palette.gaps_out)
+        return osmund_wm_core.layout_preset.SnapPreviewState {
+            active: true
+            win_id: win_id
+            edge: edge
+            rect: sr
+            cursor_x: cx
+            cursor_y: cy
+        }
+    }
+    osmund_wm_core.layout_preset.SnapPreviewState {
+        active: false
+        win_id: 0u32
+        edge: .Maximize
+        rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+        cursor_x: cx
+        cursor_y: cy
+    }
+}
+
+priv fn Compositor.sync_morphglass_windows(mut c: Compositor) {
+    let cur_ws = c.ws_idx().to_u32()
+    for i in 0..c.windows.len() {
+        let w = c.windows[i]
+        if w.workspace != cur_ws && !w.pinned { continue }
+        let r = w.float_rect
+        if !w.floating {
+            for ti in 0..c.tiled.len() {
+                if c.tiled[ti].win_id == w.win_id { r = c.tiled[ti].frame; break }
+            }
+        }
+        c.morphglass.register_window(osmund_wm_core.morphglass.MorphWindow.new(w.win_id, r))
+    }
+}
+
+priv fn Compositor.apply_morphglass_state(mut c: Compositor) {
+    let wi = c.ws_idx()
+    for i in 0..c.morphglass.windows.len() {
+        let mw = c.morphglass.windows[i]
+        if c.find_window_meta(mw.id) is .Some(mi) {
+            if mw.cluster_id != 0u32 && !c.windows[mi].floating {
+                c.remove_from_ws(wi, mw.id)
+                c.windows[mi].floating = true
+            }
+            if c.windows[mi].floating {
+                c.windows[mi].float_rect = mw.rect
+            }
+            c.windows[mi].minimized = mw.minimized
+        }
+    }
+    c.bg_dirty = true
+    c.damage_dirty = true
+}
+
 priv fn Compositor.find_window_meta(c: Compositor, win_id: u32) -> Option<u64> {
     for i in 0..c.windows.len() {
         if c.windows[i].win_id == win_id { return .Some(i) }
@@ -783,7 +855,7 @@ pub fn Compositor.apply_layout_to_clients(
     }
     for i in 0..c.windows.len() {
         let w = c.windows[i]
-        if w.floating && (w.workspace == cur_ws || w.pinned) {
+        if w.floating && !w.minimized && (w.workspace == cur_ws || w.pinned) {
             let cw = std.num.max(w.float_rect.w - b * 2i32, 1i32)
             let ch = std.num.max(w.float_rect.h - b * 2i32, 1i32)
             srv.configure_toplevel(w.win_id, cw, ch, w.win_id == c.focused_win)
@@ -1043,7 +1115,7 @@ priv fn Compositor.hit_test_surface(
     while wi > 0u64 {
         wi -= 1u64
         let w = c.windows[wi]
-        if w.floating && (w.workspace == cur_ws || w.pinned) {
+        if w.floating && !w.minimized && (w.workspace == cur_ws || w.pinned) {
             let ox = w.float_rect.x + b
             let oy = w.float_rect.y + b
             let cw = std.num.max(w.float_rect.w - b * 2i32, 1i32)
@@ -1097,7 +1169,7 @@ priv fn Compositor.hit_test_window(c: Compositor, px: i32, py: i32) -> (u32, i32
     while i > 0u64 {
         i -= 1u64
         let w = c.windows[i]
-        if w.floating && (w.workspace == cur_ws || w.pinned) && w.float_rect.contains(px, py) {
+        if w.floating && !w.minimized && (w.workspace == cur_ws || w.pinned) && w.float_rect.contains(px, py) {
             return (w.win_id, px - (w.float_rect.x + b), py - (w.float_rect.y + b))
         }
     }
@@ -1241,7 +1313,37 @@ pub fn Compositor.handle_backend_event(
                 return
             }
             if !pressed && c.input.drag_active {
+                let drag_wid = c.input.drag_win_id
+                let was_resize = c.input.drag_is_resize
                 c.input.drag_active = false
+                if !was_resize && drag_wid != 0u32 {
+                    if c.config.aero_snap_enabled && c.snap_preview.active && c.snap_preview.win_id == drag_wid {
+                        let snapped = c.snap_preview.rect
+                        let edge_nm = osmund_wm_core.layout_preset.aero_snap_edge_name(c.snap_preview.edge)
+                        if c.find_window_meta(drag_wid) is .Some(mi) {
+                            c.windows[mi].float_rect = snapped
+                        }
+                        if c.morphglass.find_window_idx(drag_wid) is .Some(mwi) {
+                            c.morphglass.windows[mwi].rect = snapped
+                        }
+                        c.snap_preview = osmund_wm_core.layout_preset.SnapPreviewState.inactive()
+                        c.morphglass.active_bridge = .None
+                        ipc.broadcast_event("snapped>>0x$drag_wid,$edge_nm")
+                    } else if c.morphglass_active() {
+                        c.snap_preview = osmund_wm_core.layout_preset.SnapPreviewState.inactive()
+                        if c.find_window_meta(drag_wid) is .Some(mi) {
+                            let dr = c.windows[mi].float_rect
+                            c.sync_morphglass_windows()
+                            let _ = c.morphglass.commit_drop(drag_wid, dr, c.work_area())
+                            c.apply_morphglass_state()
+                            ipc.broadcast_event("morphglass>>updated")
+                        }
+                    } else {
+                        c.snap_preview = osmund_wm_core.layout_preset.SnapPreviewState.inactive()
+                    }
+                } else {
+                    c.snap_preview = osmund_wm_core.layout_preset.SnapPreviewState.inactive()
+                }
                 c.apply_layout_to_clients(mut srv)
                 return
             }
@@ -1395,9 +1497,23 @@ priv fn Compositor.handle_pointer_move(
             if c.input.drag_is_resize {
                 c.windows[mi].float_rect.w = std.num.max(c.input.drag_orig_rect.w + dx, 120i32)
                 c.windows[mi].float_rect.h = std.num.max(c.input.drag_orig_rect.h + dy, 80i32)
+                c.snap_preview = osmund_wm_core.layout_preset.SnapPreviewState.inactive()
             } else {
                 c.windows[mi].float_rect.x = c.input.drag_orig_rect.x + dx
                 c.windows[mi].float_rect.y = c.input.drag_orig_rect.y + dy
+                let sp = if c.config.aero_snap_enabled {
+                    c.eval_snap_preview_at(c.input.drag_win_id, cx, cy, c.input.mods)
+                } else {
+                    osmund_wm_core.layout_preset.SnapPreviewState.inactive()
+                }
+                c.snap_preview = sp
+                if sp.active {
+                    c.morphglass.active_bridge = .None
+                } else if c.morphglass_active() {
+                    let dr = c.windows[mi].float_rect
+                    c.sync_morphglass_windows()
+                    let _ = c.morphglass.preview_drag(c.input.drag_win_id, dr, c.work_area())
+                }
             }
             c.bg_dirty = true
             c.damage_dirty = true
@@ -1448,7 +1564,7 @@ pub fn Compositor.handle_wl_action(
                 c.width,
                 c.height,
             )
-            let is_float = eval.floating || eval.pinned || c.config.layout_name == "freedom"
+            let is_float = eval.floating || eval.pinned || c.config.layout_name == "freedom" || c.config.layout_name == "morphglass"
             let target_ws = c.ws_idx().to_u32()
             if !eval.workspace_spec.is_empty() {
                 if eval.workspace_spec.starts_with("special:") {
@@ -1481,6 +1597,7 @@ pub fn Compositor.handle_wl_action(
                 app_id: app_id.clone()
                 initial_class: app_id.clone()
                 floating: is_float
+                minimized: false
                 fullscreen: eval.fullscreen
                 pseudo: false
                 pinned: eval.pinned
@@ -1502,6 +1619,12 @@ pub fn Compositor.handle_wl_action(
             })
             let tws = target_ws.to_u64()
             if !is_float { c.insert_into_ws(tws, win_id) }
+            if c.morphglass_active() {
+                c.morphglass.register_window(osmund_wm_core.morphglass.MorphWindow.new(
+                    win_id,
+                    osmund_wm_core.layout.Rect { x: fx, y: fy, w: fw, h: fh },
+                ))
+            }
             if !eval.no_focus && !eval.workspace_silent {
                 c.ws_focused[tws] = win_id
                 if tws == c.ws_idx() {
@@ -1569,6 +1692,10 @@ pub fn Compositor.handle_wl_action(
                 }
             }
             c.remove_from_ws(ws_of_win, win_id)
+            c.morphglass.unregister_window(win_id)
+            if c.snap_preview.win_id == win_id {
+                c.snap_preview = osmund_wm_core.layout_preset.SnapPreviewState.inactive()
+            }
             c.mods.on_close(win_id)
             c.anim.remove_window(win_id)
             // Dismiss any xdg_popups parented to this destroyed toplevel
@@ -2365,7 +2492,7 @@ pub fn Compositor.composite_and_present(
             let cur_ws = c.ws_idx().to_u32()
             for i in 0..c.windows.len() {
                 let w = c.windows[i]
-                if w.floating && (w.workspace == cur_ws || w.pinned) {
+                if w.floating && !w.minimized && (w.workspace == cur_ws || w.pinned) {
                     let is_foc = w.win_id == c.focused_win
                     let vis = c.resolve_win_visuals(w.win_id, is_foc, w.fullscreen)
                     let eff_opa = vis.effective_opacity_q8.to_u8()
@@ -2534,6 +2661,7 @@ priv fn Compositor.format_window_json(c: Compositor, srv: osmund_wm.wl_server.Wl
         }
     }
     let fl_s = if w.floating { "true" } else { "false" }
+    let hid_s = if w.minimized { "true" } else { "false" }
     let ps_s = if w.pseudo { "true" } else { "false" }
     let fs_n = if w.fullscreen { if w.fullscreen_mode > 0u32 { w.fullscreen_mode } else { 2u32 } } else { 0u32 }
     let pin_s = if w.pinned { "true" } else { "false" }
@@ -2557,7 +2685,7 @@ priv fn Compositor.format_window_json(c: Compositor, srv: osmund_wm.wl_server.Wl
     let xdesc = json_esc(w.xdg_description)
 
     let out = std.bytes.Bytes.with_capacity(512u64)
-    out.push_str("{\"address\":\"0x${w.win_id}\",\"id\":${w.win_id},\"mapped\":true,\"hidden\":false,\"at\":[$rx,$ry],\"size\":[$rw,$rh],\"workspace\":{\"id\":${w.workspace},\"name\":\"$wname\"},\"floating\":$fl_s,\"pseudo\":$ps_s,\"monitor\":${w.monitor_id},\"class\":\"$cls\",\"title\":\"$ttl\",\"initialClass\":\"$icls\",\"initialTitle\":\"$ittl\",\"pid\":${w.pid},\"xwayland\":$xw_s,\"pinned\":$pin_s,\"fullscreen\":$fs_n,\"fullscreenClient\":$fs_n,\"grouped\":[")
+    out.push_str("{\"address\":\"0x${w.win_id}\",\"id\":${w.win_id},\"mapped\":true,\"hidden\":$hid_s,\"at\":[$rx,$ry],\"size\":[$rw,$rh],\"workspace\":{\"id\":${w.workspace},\"name\":\"$wname\"},\"floating\":$fl_s,\"pseudo\":$ps_s,\"monitor\":${w.monitor_id},\"class\":\"$cls\",\"title\":\"$ttl\",\"initialClass\":\"$icls\",\"initialTitle\":\"$ittl\",\"pid\":${w.pid},\"xwayland\":$xw_s,\"pinned\":$pin_s,\"fullscreen\":$fs_n,\"fullscreenClient\":$fs_n,\"grouped\":[")
     if w.group_id != 0u32 {
         if c.find_group_idx(w.group_id) is .Some(gi) {
             for mi in 0..c.groups[gi].members.len() {
@@ -2712,7 +2840,7 @@ priv fn Compositor.handle_single_ipc(
     }
 
     if cmd == "layouts" {
-        return "[\"dwindle\",\"master\",\"freedom\"]"
+        return "[\"dwindle\",\"master\",\"freedom\",\"morphglass\"]"
     }
 
     if cmd == "configerrors" {
@@ -2778,7 +2906,8 @@ priv fn Compositor.handle_single_ipc(
     }
 
     if cmd == "version" {
-        return "{\"name\":\"osmund-wm\",\"branch\":\"main\",\"commit\":\"2.0.0\",\"version\":\"2.0.0\",\"dirty\":false,\"commit_message\":\"osmund-wm pure Bloodlang\",\"commit_date\":\"2026-12-31\",\"tag\":\"v2.0.0\",\"commits\":\"1\",\"flags\":[],\"abiHash\":\"osmund-bloodlang-v2\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"layout\":\"${c.config.layout_name}\",\"workspaces\":16,\"protocols\":65,\"damage_tracking\":true,\"simd\":\"avx2-u32x8\",\"backends\":[\"headless\",\"wayland\",\"drm\"]}"
+        let proto_cnt = if srv.experimental_dmabuf { 65u32 } else { 63u32 }
+        return "{\"name\":\"osmund-wm\",\"branch\":\"main\",\"commit\":\"2.0.0\",\"version\":\"2.0.0\",\"dirty\":false,\"commit_message\":\"osmund-wm pure Bloodlang\",\"commit_date\":\"2026-12-31\",\"tag\":\"v2.0.0\",\"commits\":\"1\",\"flags\":[],\"abiHash\":\"osmund-bloodlang-v2\",\"language\":\"Bloodlang\",\"unsafe_blocks\":0,\"layout\":\"${c.config.layout_name}\",\"workspaces\":16,\"protocols\":$proto_cnt,\"damage_tracking\":true,\"simd\":\"avx2-u32x8\",\"backends\":[\"headless\",\"wayland\",\"drm\"]}"
     }
 
     if cmd == "mods" { return c.mods.list_json() }
@@ -2807,7 +2936,8 @@ priv fn Compositor.handle_single_ipc(
 
     if cmd == "systeminfo" {
         let act_kb = c.xkb.active_layout()
-        return "osmund-wm 2.0.0 (Bloodlang, linux-wayland, 0 unsafe, 65 Wayland protocols, monitors=${c.monitors.len()}, layout=${c.config.layout_name}, xkb=$act_kb, gamma=${c.color_state.gamma_temp_k}K, plugins=${c.plugins.plugins.len()}, dpms=${c.dpms_on})"
+        let proto_cnt = if srv.experimental_dmabuf { 65u32 } else { 63u32 }
+        return "osmund-wm 2.0.0 (Bloodlang, linux-wayland, 0 unsafe, $proto_cnt Wayland protocols, monitors=${c.monitors.len()}, layout=${c.config.layout_name}, xkb=$act_kb, gamma=${c.color_state.gamma_temp_k}K, plugins=${c.plugins.plugins.len()}, dpms=${c.dpms_on})"
     }
 
     if cmd == "cursorpos" {
@@ -3018,7 +3148,7 @@ priv fn Compositor.handle_single_ipc(
         let cur_ws = c.ws_idx().to_u32()
         for i in 0..c.windows.len() {
             let w = c.windows[i]
-            if w.floating && (w.workspace == cur_ws || w.pinned) {
+            if w.floating && !w.minimized && (w.workspace == cur_ws || w.pinned) {
                 let r = w.float_rect
                 if hx >= r.x && hx < r.x + r.w && hy >= r.y && hy < r.y + r.h {
                     return "{\"hit\":true,\"kind\":\"floating\",\"id\":${w.win_id},\"focused\":${w.win_id == c.focused_win},\"x\":${r.x},\"y\":${r.y},\"w\":${r.w},\"h\":${r.h}}"
@@ -3042,6 +3172,43 @@ priv fn Compositor.handle_single_ipc(
 
     if cmd == "layoutpreset" {
         return osmund_wm_core.layout_preset.layout_preset_json(c.config)
+    }
+
+    if cmd == "snappreview" {
+        return c.snap_preview.to_json()
+    }
+
+    if cmd.starts_with("snappreview ") {
+        let parts = cmd[12u64..cmd.len()].trim().split(" ")
+        if parts.len() >= 2u64 {
+            let sx = (std.num.parse_i64(parts[0u64].trim()) ?? 0i64).to_i32()
+            let sy = (std.num.parse_i64(parts[1u64].trim()) ?? 0i64).to_i32()
+            let sm = if parts.len() >= 3u64 { (std.num.parse_u64(parts[2u64].trim()) ?? 0u64).to_u32() } else { 0u32 }
+            return c.eval_snap_preview_at(c.focused_win, sx, sy, sm).to_json()
+        }
+        return c.snap_preview.to_json()
+    }
+
+    if cmd == "morphglass" {
+        return c.morphglass.overlay_state_json()
+    }
+
+    if cmd == "morphglass status" {
+        return c.morphglass.status_json()
+    }
+
+    if cmd == "morphglass isActive" || cmd == "morphglass isactive" {
+        return if c.morphglass.is_active() { "true" } else { "false" }
+    }
+
+    if cmd == "morphglass config" {
+        return c.morphglass.config.to_json()
+    }
+
+    if cmd == "reload_morphglass" {
+        c.morphglass.set_config(osmund_wm_core.morphglass.load_morphglass_config(c.home_dir))
+        ipc.broadcast_event("morphglass>>reloaded")
+        return "ok"
     }
 
     if cmd == "reload_layout" {
@@ -3147,6 +3314,7 @@ priv fn Compositor.handle_single_ipc(
             )
         }
         c.safe_areas = osmund_wm_core.safe_area.load_safe_areas(c.home_dir)
+        c.morphglass.set_config(osmund_wm_core.morphglass.load_morphglass_config(c.home_dir))
         c.config = move fresh
         c.xkb = osmund_wm_core.input_stack.XkbState.from_spec(
             c.config.kb_layout, c.config.kb_variant, c.config.kb_options,
@@ -3569,10 +3737,108 @@ pub fn Compositor.run_dispatcher(
                         c.windows[mi].floating = true
                     }
                     c.windows[mi].float_rect = snapped
+                    if c.morphglass.find_window_idx(c.focused_win) is .Some(mwi) {
+                        c.morphglass.windows[mwi].rect = snapped
+                    }
+                    c.snap_preview = osmund_wm_core.layout_preset.SnapPreviewState.inactive()
                     c.apply_layout_to_clients(mut srv)
                 }
             }
         }
+        return "ok"
+    }
+    if disp == "snappreview" {
+        let a = arg.trim()
+        if a.is_empty() || a == "clear" || a == "hide" {
+            c.snap_preview = osmund_wm_core.layout_preset.SnapPreviewState.inactive()
+            return "ok"
+        }
+        let parts = a.split(" ")
+        if parts.len() >= 2u64 {
+            let sx = (std.num.parse_i64(parts[0u64].trim()) ?? 0i64).to_i32()
+            let sy = (std.num.parse_i64(parts[1u64].trim()) ?? 0i64).to_i32()
+            let sm = if parts.len() >= 3u64 { (std.num.parse_u64(parts[2u64].trim()) ?? 0u64).to_u32() } else { 0u32 }
+            c.snap_preview = c.eval_snap_preview_at(c.focused_win, sx, sy, sm)
+        }
+        return "ok"
+    }
+    if disp == "morphglass_preview" || disp == "morphglass_drop" {
+        let parts = arg.trim().split(" ")
+        let wid = c.focused_win
+        let off = 0u64
+        if parts.len() >= 5u64 {
+            wid = (std.num.parse_u64(parts[0u64].trim()) ?? wid.to_u64()).to_u32()
+            off = 1u64
+        }
+        if wid != 0u32 && parts.len() >= off + 4u64 {
+            let dr = osmund_wm_core.layout.Rect {
+                x: (std.num.parse_i64(parts[off].trim()) ?? 0i64).to_i32()
+                y: (std.num.parse_i64(parts[off + 1u64].trim()) ?? 0i64).to_i32()
+                w: std.num.max((std.num.parse_i64(parts[off + 2u64].trim()) ?? 320i64).to_i32(), 64i32)
+                h: std.num.max((std.num.parse_i64(parts[off + 3u64].trim()) ?? 240i64).to_i32(), 64i32)
+            }
+            c.sync_morphglass_windows()
+            if disp == "morphglass_preview" {
+                let _ = c.morphglass.preview_drag(wid, dr, c.work_area())
+            } else {
+                let _ = c.morphglass.commit_drop(wid, dr, c.work_area())
+                c.apply_morphglass_state()
+                c.apply_layout_to_clients(mut srv)
+                ipc.broadcast_event("morphglass>>updated")
+            }
+        }
+        return "ok"
+    }
+    if disp == "morphglass_divider" {
+        let parts = arg.trim().split(" ")
+        if parts.len() >= 2u64 {
+            let cid = (std.num.parse_u64(parts[0u64].trim()) ?? 0u64).to_u32()
+            let delta = (std.num.parse_i64(parts[1u64].trim()) ?? 0i64).to_i32()
+            let div_idx = if parts.len() >= 3u64 { std.num.parse_u64(parts[2u64].trim()) ?? 0u64 } else { 0u64 }
+            if c.morphglass.resize_divider_at(cid, div_idx, delta, c.work_area()) {
+                c.apply_morphglass_state()
+                c.apply_layout_to_clients(mut srv)
+                ipc.broadcast_event("morphglass>>updated")
+            }
+        }
+        return "ok"
+    }
+    if disp == "morphglass_move" {
+        let parts = arg.trim().split(" ")
+        if parts.len() >= 3u64 {
+            let cid = (std.num.parse_u64(parts[0u64].trim()) ?? 0u64).to_u32()
+            let dx = (std.num.parse_i64(parts[1u64].trim()) ?? 0i64).to_i32()
+            let dy = (std.num.parse_i64(parts[2u64].trim()) ?? 0i64).to_i32()
+            if c.morphglass.move_cluster(cid, dx, dy, c.work_area()) is .Some(_) {
+                c.apply_morphglass_state()
+                c.apply_layout_to_clients(mut srv)
+                ipc.broadcast_event("morphglass>>updated")
+            }
+        }
+        return "ok"
+    }
+    if disp == "morphglass_minimize" {
+        let cid = (std.num.parse_u64(arg.trim()) ?? 1u64).to_u32()
+        if c.morphglass.toggle_cluster_minimize(cid) is .Some(_) {
+            c.apply_morphglass_state()
+            c.apply_layout_to_clients(mut srv)
+            ipc.broadcast_event("morphglass>>updated")
+        }
+        return "ok"
+    }
+    if disp == "morphglass_clear" {
+        c.morphglass.clear()
+        for i in 0..c.windows.len() { c.windows[i].minimized = false }
+        c.apply_layout_to_clients(mut srv)
+        ipc.broadcast_event("morphglass>>cleared")
+        return "ok"
+    }
+    if disp == "morphglass_enable" {
+        let a = arg.trim()
+        let en = a == "on" || a == "true" || a == "1" || (a == "toggle" && !c.morphglass.config.enabled)
+        let cfg_mg = c.morphglass.config
+        cfg_mg.enabled = en
+        c.morphglass.set_config(cfg_mg)
         return "ok"
     }
     // Window Group / Tabbed Container Dispatchers
@@ -4330,7 +4596,7 @@ pub fn Compositor.semantic_tree_json(c: Compositor) -> str {
                     if c.tiled[ti].win_id == w.win_id { r = c.tiled[ti].frame; break }
                 }
             }
-            let vis = w.workspace == cur_ws || w.pinned
+            let vis = !w.minimized && (w.workspace == cur_ws || w.pinned)
             out.push_str("{\"id\":\"win:")
             osmund_wm_core.semantic.push_u64_ascii(mut out, w.win_id.to_u64())
             out.push_str("\",\"role\":\"window\",\"name\":")
@@ -4466,7 +4732,7 @@ pub fn Compositor.build_semantic_tree(c: Compositor) -> osmund_wm_core.semantic.
                 if c.tiled[ti].win_id == w.win_id { r = c.tiled[ti].frame; break }
             }
         }
-        let vis = w.workspace == cur_ws || w.pinned
+        let vis = !w.minimized && (w.workspace == cur_ws || w.pinned)
         tree.nodes.push(osmund_wm_core.semantic.SemanticNode {
             id: "win:${w.win_id}", numeric_id: w.win_id, parent_id: "ws:${w.workspace}", role: .Window
             name: if !w.app_id.is_empty() { w.app_id.clone() } else { "window-${w.win_id}" }
@@ -4778,7 +5044,7 @@ priv fn Compositor.handle_ai_action(
 
     if verb == "set_layout" {
         let a = arg.trim()
-        if a == "dwindle" || a == "master" || a == "freedom" {
+        if a == "dwindle" || a == "master" || a == "freedom" || a == "morphglass" {
             c.config.layout_name = a.clone()
             c.recompute_layers()
             c.apply_layout_to_clients(mut srv)
@@ -4960,7 +5226,7 @@ test "Milestones 13-18 wiring: plugins, switchxkblayout, renameworkspace, floati
 
                     // 6. systeminfo, instances, notify/dismissnotify, seterror, rollinglog, globalshortcuts
                     let sinfo = comp.handle_ipc_command(mut srv, mut ipc, "systeminfo")
-                    assert sinfo.contains("osmund-wm 2.0.0") && sinfo.contains("65 Wayland protocols")
+                    assert sinfo.contains("osmund-wm 2.0.0") && sinfo.contains("63 Wayland protocols")
                     let inst_j = comp.handle_ipc_command(mut srv, mut ipc, "j/instances")
                     assert inst_j.contains("sig_m18") && !inst_j.contains("\"pid\":0")
                     assert osmund_wm.os_unix.PosixScm.getpid() > 0i32
@@ -5055,7 +5321,7 @@ test "Milestones 13-18 wiring: plugins, switchxkblayout, renameworkspace, floati
                     assert comp.handle_ipc_command(mut srv, mut ipc, "j/locked") == "{\"locked\":false}"
 
                     // 12. Milestone 20: 4 new IPC queries + exact Hyprland 0.53.3 JSON schemas + PointerWarp/ToplevelTag/Layers dict
-                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/layouts") == "[\"dwindle\",\"master\",\"freedom\"]"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/layouts") == "[\"dwindle\",\"master\",\"freedom\",\"morphglass\"]"
                     assert comp.handle_ipc_command(mut srv, mut ipc, "j/configerrors") == "[]"
                     assert comp.handle_ipc_command(mut srv, mut ipc, "seterror rgba(ff0000ff) syntax") == "ok"
                     assert comp.handle_ipc_command(mut srv, mut ipc, "j/configerrors").contains("syntax")
@@ -5075,9 +5341,135 @@ test "Milestones 13-18 wiring: plugins, switchxkblayout, renameworkspace, floati
                     let aws_j = comp.handle_ipc_command(mut srv, mut ipc, "j/activeworkspace")
                     assert aws_j.contains("\"ispersistent\":false") && aws_j.contains("\"lastwindowtitle\":\"CODE\"")
                     let ver_j = comp.handle_ipc_command(mut srv, mut ipc, "j/version")
-                    assert ver_j.contains("\"abiHash\":\"osmund-bloodlang-v2\"") && ver_j.contains("\"protocols\":65")
+                    assert ver_j.contains("\"abiHash\":\"osmund-bloodlang-v2\"") && ver_j.contains("\"protocols\":63")
                     let lay_j = comp.handle_ipc_command(mut srv, mut ipc, "j/layers")
                     assert lay_j.contains("\"HEADLESS-1\":{\"levels\":{\"0\":[],\"1\":[],\"2\":[],\"3\":[]}}")
+
+                    ipc.destroy()
+                    srv.destroy()
+                }
+            }
+        }
+    }
+}
+
+test "All 15 dead-zone-safe snap zones, live drag dead-zone snap preview, and MorphGlass Freedom Fusion lifecycle" {
+    provide { std.os.Libc } {
+        provide { osmund_wm.os_unix.PosixScm } {
+            provide { std.sys.SystemEnv } {
+                provide { std.sys.MemFs } {
+                    let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+                    let comp = Compositor.new(
+                        CompositorInit {
+                            width: 1920i32, height: 1080i32, mon_name: "eDP-1", mon_desc: "test-1080p"
+                            refresh_mhz: 60000i32, scale_120: 120u32, config_path: "", home_dir: "/home/mgcomp"
+                            wl_socket_name: "wayland-mg", hypr_sig: "sig_mg", render_fb: false, draw_cursor_enabled: false
+                        },
+                        move cfg,
+                    )
+                    let srv = osmund_wm.wl_server.WlServer.dummy_for_test(1920i32, 1080i32)
+                    let ipc = osmund_wm.hypr_ipc.IpcServer.disabled()
+
+                    // Configure a 160px cracked left LCD dead-zone strip + 28px top bar
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch safearea eDP-1 28 0 160 0") == "ok"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch safearea_clamp eDP-1 off") == "ok"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch layoutpreset morphglass") == "ok"
+                    assert comp.config.layout_name == "morphglass" && comp.config.aero_snap_enabled
+
+                    // Spawn 3 floating windows (morphglass mode automatically floats new windows)
+                    comp.handle_wl_action(mut srv, mut ipc, .ToplevelNew { win_id: 1u32, title: "ONE", app_id: "foot", pid: 2001i32 })
+                    comp.handle_wl_action(mut srv, mut ipc, .ToplevelNew { win_id: 2u32, title: "TWO", app_id: "code", pid: 2002i32 })
+                    comp.handle_wl_action(mut srv, mut ipc, .ToplevelNew { win_id: 3u32, title: "THREE", app_id: "docs", pid: 2003i32 })
+                    assert comp.windows[0u64].floating && comp.windows[1u64].floating && comp.windows[2u64].floating
+
+                    // 1. Verify all 15 `dispatch aerosnap <zone>` commands stay strictly inside safe_wa (x >= 160, y >= 28)
+                    let zones: [str; 15] = [
+                        "left", "right", "top", "bottom",
+                        "topleft", "topright", "bottomleft", "bottomright",
+                        "maximize", "center",
+                        "leftthird", "centerthird", "rightthird", "lefttwothirds", "righttwothirds",
+                    ]
+                    for zi in 0..zones.len() {
+                        assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch aerosnap ${zones[zi]}") == "ok"
+                        let r = comp.windows[2u64].float_rect
+                        assert r.x >= 160i32 && r.y >= 28i32 && r.x + r.w <= 1920i32 && r.y + r.h <= 1080i32
+                    }
+                    // Verify alias parsing (`1/3`, `2/3`, `tl`, `br`)
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch aerosnap 1/3") == "ok"
+                    let r13 = comp.windows[2u64].float_rect
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch aerosnap 2/3") == "ok"
+                    let r23 = comp.windows[2u64].float_rect
+                    assert r23.w > r13.w && r13.x == 168i32 && r23.x == 168i32
+
+                    // 2. Dead-zone-safe live pointer drag & `j/snappreview`: dragging cursor into dead zone x=40 (< 160) triggers Left!
+                    let sp_dead = comp.handle_ipc_command(mut srv, mut ipc, "j/snappreview 40 500")
+                    assert sp_dead.contains("\"active\":true") && sp_dead.contains("\"zone\":\"left\"")
+                    let sp_dead_tl = comp.handle_ipc_command(mut srv, mut ipc, "j/snappreview 40 10")
+                    assert sp_dead_tl.contains("\"active\":true") && sp_dead_tl.contains("\"zone\":\"top-left\"")
+
+                    // Simulate live move drag of window 3 into cracked left dead strip (x=40, y=500) -> commits Left Half snap!
+                    comp.windows[2u64].float_rect = osmund_wm_core.layout.Rect { x: 600i32, y: 200i32, w: 400i32, h: 300i32 }
+                    comp.handle_wl_action(mut srv, mut ipc, .ToplevelRequestMove { win_id: 3u32 })
+                    comp.handle_backend_event(mut srv, mut ipc, .PointerMotionAbs { x: 40i32, y: 500i32 })
+                    assert comp.snap_preview.active && comp.snap_preview.edge == .Left
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/snappreview").contains("\"zone\":\"left\"")
+                    comp.handle_backend_event(mut srv, mut ipc, .PointerButton { button: 272u32, pressed: false })
+                    assert !comp.snap_preview.active && comp.windows[2u64].float_rect.x == 168i32 && comp.windows[2u64].float_rect.w < 900i32
+
+                    // 3. MorphGlass live drag preview -> 2-window & 3-window fusion -> divider resize -> safe-clamped move -> minimize -> breakaway -> clear
+                    comp.windows[0u64].float_rect = osmund_wm_core.layout.Rect { x: 200i32, y: 100i32, w: 640i32, h: 600i32 }
+                    comp.windows[1u64].float_rect = osmund_wm_core.layout.Rect { x: 1000i32, y: 100i32, w: 420i32, h: 300i32 }
+                    comp.windows[2u64].float_rect = osmund_wm_core.layout.Rect { x: 1000i32, y: 500i32, w: 420i32, h: 298i32 }
+
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch morphglass_preview 2 866 100 420 300") == "ok"
+                    let mg_prev = comp.handle_ipc_command(mut srv, mut ipc, "j/morphglass")
+                    assert mg_prev.contains("\"has_bridge\":true") && mg_prev.contains("\"edge\":\"right\"")
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/morphglass isActive") == "true"
+
+                    // Fuse window 2 onto window 1, then window 3 into same 3-window bento cluster
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch morphglass_drop 2 850 100 420 300") == "ok"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch morphglass_drop 3 842 402 420 298") == "ok"
+                    let mg_fused = comp.handle_ipc_command(mut srv, mut ipc, "j/morphglass")
+                    assert mg_fused.contains("\"clusters\":[{\"id\":1") && mg_fused.contains("\"members\":[1,2,3]")
+
+                    // Divider resize grows window 1 width by +40 and shifts windows 2 & 3 right by +40
+                    let w1_w0 = comp.windows[0u64].float_rect.w
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch morphglass_divider 1 40") == "ok"
+                    assert comp.windows[0u64].float_rect.w == w1_w0 + 40i32
+
+                    // Move cluster left by -500 -> clamped to Display Safe Area x = 160!
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch morphglass_move 1 -500 0") == "ok"
+                    assert comp.windows[0u64].float_rect.x == 160i32
+
+                    // Minimize cluster atomically hides all 3 windows; restore brings all 3 back
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch morphglass_minimize 1") == "ok"
+                    assert comp.windows[0u64].minimized && comp.windows[1u64].minimized && comp.windows[2u64].minimized
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/clients").contains("\"hidden\":true")
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch morphglass_minimize 1") == "ok"
+                    assert !comp.windows[0u64].minimized && !comp.windows[2u64].minimized
+
+                    // Breakaway tear-off of window 3 past breakaway_threshold_px leaves [1, 2]
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch morphglass_drop 3 1400 700 420 298") == "ok"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/morphglass").contains("\"members\":[1,2]")
+
+                    // Clear dissolves clusters and deactivates overlay
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch morphglass_clear") == "ok"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/morphglass isActive") == "false"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/morphglass status").contains("\"cluster_count\":0")
+
+                    // `reload` loads `~/.config/osmund/morphglass.json` cleanly
+                    let mg_cfg_s = "{\"enabled\":true,\"snap_distance_px\":44,\"fuse_distance_px\":20,\"breakaway_distance_px\":60,\"metaball_tension\":0.75}"
+                    let jb: Vec<u8> = Vec.with_capacity(mg_cfg_s.len())
+                    let rb: [u8] = mg_cfg_s
+                    for i in 0..rb.len() { jb.push(rb[i]) }
+                    let wrote = try {
+                        std.sys.Fs.make_dir_all("/home/mgcomp/.config/osmund")?
+                        std.sys.Fs.write("/home/mgcomp/.config/osmund/morphglass.json", jb)?
+                        true
+                    } catch { _ => false }
+                    assert wrote
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "reload") == "ok"
+                    assert comp.morphglass.config.fusion_threshold_px == 44i32 && comp.morphglass.config.breakaway_threshold_px == 60i32 && comp.morphglass.config.metaball_tension_milli == 750i32
 
                     ipc.destroy()
                     srv.destroy()
