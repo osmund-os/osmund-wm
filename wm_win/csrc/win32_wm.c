@@ -20,6 +20,8 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "keys.h"
+
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
 #define DWMWA_WINDOW_CORNER_PREFERENCE 33
 #endif
@@ -638,31 +640,125 @@ void osw_win_set_dwm_theme(uint64_t hwnd_raw, uint32_t argb_color, uint32_t corn
     DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref, sizeof(pref));
 }
 
-/* ---------------- Global Hotkeys & Process Spawn ---------------- */
+/* ---------------- Keyboard shortcuts ----------------
+ * A hook, because Windows keeps many Win+key combinations from RegisterHotKey. It has its own thread:
+ * Windows waits for the hook on every key press, so it must never wait for window management. */
+static SRWLOCK g_keys_lock = SRWLOCK_INIT;
+static osw_keys g_keys;
+static HHOOK g_key_hook = NULL;
+static DWORD g_key_thread = 0;
+static volatile LONG g_fired[32];
+static volatile LONG g_fired_head = 0, g_fired_tail = 0;
+#define OSW_INJECTED 0x4F534D44u /* marks our own key press */
+#define OSW_WM_MASK_WIN (WM_APP + 1)
 
-uint32_t osw_win_register_hotkey(int32_t id, uint32_t hypr_mods, uint32_t vk) {
-    UINT fs = MOD_NOREPEAT;
-    if (hypr_mods & 1u) fs |= MOD_SHIFT;
-    if (hypr_mods & 2u) fs |= MOD_CONTROL;
-    if (hypr_mods & 4u) fs |= MOD_ALT;
-    if (hypr_mods & 8u) fs |= MOD_WIN;
-    return RegisterHotKey(NULL, id, fs, vk) ? 1u : 0u;
-}
-
-int32_t osw_win_poll_hotkey(void) {
-    MSG msg;
-    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
-        if (msg.message == WM_HOTKEY) return (int32_t)msg.wParam;
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+static LRESULT CALLBACK on_key(int code, WPARAM wp, LPARAM lp) {
+    const KBDLLHOOKSTRUCT *e = (const KBDLLHOOKSTRUCT *)lp;
+    if (code != HC_ACTION || e->dwExtraInfo == OSW_INJECTED) return CallNextHookEx(NULL, code, wp, lp);
+    uint32_t down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) ? 1u : 0u;
+    uint32_t win = ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) ? 1u : 0u;
+    AcquireSRWLockExclusive(&g_keys_lock);
+    uint32_t r = osw_keys_step(&g_keys, e->vkCode, down, held_mods(), win, e->time);
+    uint32_t win_held = g_keys.win_keys;
+    ReleaseSRWLockExclusive(&g_keys_lock);
+    if (r & OSW_KEY_FIRE) {
+        LONG head = g_fired_head;
+        if (head - g_fired_tail < 32) {
+            g_fired[head & 31] = (LONG)(r >> 16);
+            InterlockedIncrement(&g_fired_head);
+        }
+        if (win_held) PostThreadMessageW(GetCurrentThreadId(), OSW_WM_MASK_WIN, 0, 0);
     }
-    return -1;
+    return (r & OSW_KEY_SWALLOW) ? 1 : CallNextHookEx(NULL, code, wp, lp);
 }
+
+static DWORD WINAPI key_thread(LPVOID ready) {
+    MSG msg;
+    PeekMessageW(&msg, NULL, WM_USER, WM_USER, PM_NOREMOVE); /* creates the message queue */
+    g_key_hook = SetWindowsHookExW(WH_KEYBOARD_LL, on_key, GetModuleHandleW(NULL), 0);
+    SetEvent((HANDLE)ready);
+    if (!g_key_hook) return 1;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (msg.message == OSW_WM_MASK_WIN) {
+            /* A key Windows knows nothing about, so releasing Win does not open the Start menu. */
+            INPUT in[2];
+            memset(in, 0, sizeof(in));
+            in[0].type = in[1].type = INPUT_KEYBOARD;
+            in[0].ki.wVk = in[1].ki.wVk = 0xE8;
+            in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+            in[0].ki.dwExtraInfo = in[1].ki.dwExtraInfo = OSW_INJECTED;
+            SendInput(2, in, sizeof(INPUT));
+        }
+    }
+    UnhookWindowsHookEx(g_key_hook);
+    g_key_hook = NULL;
+    return 0;
+}
+
+/* Replaces the shortcuts; returns how many are active. */
+uint32_t osw_win_keys_set(const uint32_t *mods, size_t n_mods, const uint32_t *vks, size_t n_vks,
+                          const uint32_t *repeat, size_t n_repeat) {
+    size_t n = n_mods < n_vks ? n_mods : n_vks;
+    if (n_repeat < n) n = n_repeat;
+    AcquireSRWLockExclusive(&g_keys_lock);
+    uint32_t active = osw_keys_load(&g_keys, mods, vks, repeat, n);
+    ReleaseSRWLockExclusive(&g_keys_lock);
+    InterlockedExchange(&g_fired_tail, g_fired_head); /* their numbers belonged to the old list */
+    return active;
+}
+
+uint32_t osw_win_keys_start(void) {
+    if (g_key_thread) return 1u;
+    HANDLE ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ready) return 0u;
+    HANDLE t = CreateThread(NULL, 0, key_thread, ready, 0, &g_key_thread);
+    if (t) {
+        SetThreadPriority(t, THREAD_PRIORITY_HIGHEST);
+        WaitForSingleObject(ready, 3000);
+        CloseHandle(t);
+    }
+    CloseHandle(ready);
+    if (!g_key_hook) g_key_thread = 0;
+    return g_key_hook ? 1u : 0u;
+}
+
+void osw_win_keys_stop(void) {
+    if (g_key_thread) PostThreadMessageW(g_key_thread, WM_QUIT, 0, 0);
+    g_key_thread = 0;
+}
+
+/* Index of the next shortcut that was pressed, or -1. */
+int32_t osw_win_keys_poll(void) {
+    LONG tail = g_fired_tail;
+    if (tail == g_fired_head) return -1;
+    int32_t i = (int32_t)g_fired[tail & 31];
+    InterlockedIncrement(&g_fired_tail);
+    return i;
+}
+
+/* While the user records a new shortcut in Settings, every key goes to Settings. */
+void osw_win_keys_pause(uint32_t ms) {
+    AcquireSRWLockExclusive(&g_keys_lock);
+    g_keys.paused_from = GetTickCount();
+    g_keys.paused_ms = ms;
+    ReleaseSRWLockExclusive(&g_keys_lock);
+}
+
+/* For tests: one key event, without a keyboard. */
+uint32_t osw_win_keys_event(uint32_t vk, uint32_t down, uint32_t held, uint32_t win_down, uint32_t now) {
+    AcquireSRWLockExclusive(&g_keys_lock);
+    uint32_t r = osw_keys_step(&g_keys, vk, down, held, win_down, now);
+    ReleaseSRWLockExclusive(&g_keys_lock);
+    return r;
+}
+
+/* ---------------- Process Spawn ---------------- */
 
 int32_t osw_win_spawn_cmd(const uint8_t *cmd, size_t cmd_len) {
     if (!cmd || cmd_len == 0u || cmd_len > 2048u) return -1;
     char full_u8[2100];
-    snprintf(full_u8, sizeof(full_u8), "cmd.exe /C %.*s", (int)cmd_len, (const char *)cmd);
+    /* /S and the outer quotes keep the quotes inside the command, as in "C:\\Program Files\\x.exe" "a b". */
+    snprintf(full_u8, sizeof(full_u8), "cmd.exe /S /C \"%.*s\"", (int)cmd_len, (const char *)cmd);
     wchar_t full_w[2100];
     int wn = MultiByteToWideChar(CP_UTF8, 0, full_u8, -1, full_w, 2099);
     if (wn <= 0) return -1;

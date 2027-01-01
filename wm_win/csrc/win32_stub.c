@@ -18,6 +18,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "keys.h"
+
 static volatile sig_atomic_t g_quit = 0;
 static void on_sig(int s) { (void)s; g_quit = 1; }
 
@@ -91,10 +93,19 @@ void osw_win_set_window_rect(uint64_t hwnd_raw, int32_t x, int32_t y, int32_t w,
 void osw_win_set_dwm_theme(uint64_t hwnd_raw, uint32_t argb_color, uint32_t corner_pref) {
     (void)hwnd_raw; (void)argb_color; (void)corner_pref;
 }
-uint32_t osw_win_register_hotkey(int32_t id, uint32_t hypr_mods, uint32_t vk) {
-    (void)id; (void)hypr_mods; (void)vk; return 0u;
+static osw_keys g_keys;
+uint32_t osw_win_keys_set(const uint32_t *mods, size_t n_mods, const uint32_t *vks, size_t n_vks,
+                          const uint32_t *repeat, size_t n_repeat) {
+    (void)n_vks; (void)n_repeat;
+    return osw_keys_load(&g_keys, mods, vks, repeat, n_mods);
 }
-int32_t osw_win_poll_hotkey(void) { return -1; }
+uint32_t osw_win_keys_start(void) { return 1u; }
+void osw_win_keys_stop(void) {}
+int32_t osw_win_keys_poll(void) { return -1; }
+void osw_win_keys_pause(uint32_t ms) { g_keys.paused_from = 0u; g_keys.paused_ms = ms; }
+uint32_t osw_win_keys_event(uint32_t vk, uint32_t down, uint32_t held, uint32_t win_down, uint32_t now) {
+    return osw_keys_step(&g_keys, vk, down, held, win_down, now);
+}
 int32_t osw_win_spawn_cmd(const uint8_t *cmd, size_t cmd_len) { (void)cmd; (void)cmd_len; return -1; }
 
 int64_t osw_win_ipc_listen(uint16_t port, uint16_t *bound_port_out) {
