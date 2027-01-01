@@ -55,7 +55,7 @@ pub fn ScreenDamage.load(mut s: ScreenDamage, home: str) -> bool needs { std.sys
         s.set_marked(Vec.new(), false)
         return true
     }
-    let .Some((marked, _)) = read_marks(text) else { return false }
+    let .Some((marked, _)) = read_marks(text, 0.0) else { return false }
     s.set_marked(move marked, true)
     true
 }
@@ -78,7 +78,7 @@ priv fn file_text(home: str) -> Option<str> needs { std.sys.Fs } {
 }
 
 /// Everything marked in the file, and the marks being tried. `.None` when it isn't valid.
-priv fn read_marks(text: str) -> Option<(Vec<Marked>, Vec<Marked>)> {
+priv fn read_marks(text: str, unix_now: f64) -> Option<(Vec<Marked>, Vec<Marked>)> {
     let .Some(root) = parse_json(text) else { return .None }
     if !(root is .Object { .. }) { return .None }
     let marked: Vec<Marked> = Vec.new()
@@ -88,14 +88,14 @@ priv fn read_marks(text: str) -> Option<(Vec<Marked>, Vec<Marked>)> {
     for i in 0..sections.len() {
         let .Some(sec) = root.get_view(sections[i]) else { continue }
         if sec is .List { items } {
-            for k in 0..items.len() { add_marks(mut marked, mut trying, entry_name(items[k]), items[k]) }
+            for k in 0..items.len() { add_marks(mut marked, mut trying, entry_name(items[k]), items[k], unix_now) }
         } else if sec is .Object { keys, values } {
-            for k in 0..keys.len() { add_marks(mut marked, mut trying, keys[k], values[k]) }
+            for k in 0..keys.len() { add_marks(mut marked, mut trying, keys[k], values[k], unix_now) }
         }
     }
     // One screen's margins with no name
     if marked.is_empty() && (root.get_view("top") is .Some(_) || root.get_view("left") is .Some(_) || root.get_view("dead_zones") is .Some(_)) {
-        add_marks(mut marked, mut trying, "*", root)
+        add_marks(mut marked, mut trying, "*", root, unix_now)
     }
     .Some((move marked, move trying))
 }
@@ -108,11 +108,16 @@ priv fn entry_name(v: Json) -> str {
     "*"
 }
 
-priv fn add_marks(mut marked: Vec<Marked>, mut trying: Vec<Marked>, name: str, v: Json) {
+priv fn add_marks(mut marked: Vec<Marked>, mut trying: Vec<Marked>, name: str, v: Json, unix_now: f64) {
     if name.is_empty() || name.len() > 128u64 || !(v is .Object { .. }) { return }
     for i in 0..marked.len() { if marked[i].output == name { return } }
-    marked.push(read_entry(name, v))
-    if v.get_view("trying") is .Some(t) { if t is .Object { .. } { trying.push(read_entry(name, t)) } }
+    // Nothing is kept for this screen yet, only tried: margins from an older program still count
+    if !(flag(v, "only_trying") ?? false) { marked.push(read_entry(name, v)) }
+    let .Some(t) = v.get_view("trying") else { return }
+    if !(t is .Object { .. }) { return }
+    // Over, as whoever started it said
+    if t.get_view("until") is .Some(u) { if (u.as_f64() ?? std.f64.MAX) <= unix_now { return } }
+    trying.push(read_entry(name, t))
 }
 
 priv fn read_entry(name: str, v: Json) -> Marked {
@@ -401,9 +406,9 @@ pub fn ScreenDamage.use_whole(mut s: ScreenDamage, output: str, now: u64) {
 }
 
 /// Tries the marks the file has under `trying` for a while. `false` when it has none for this screen.
-pub fn ScreenDamage.try_marks(mut s: ScreenDamage, output: str, home: str, until: u64) -> bool needs { std.sys.Fs } {
+pub fn ScreenDamage.try_marks(mut s: ScreenDamage, output: str, home: str, until: u64, unix_now: f64) -> bool needs { std.sys.Fs } {
     let .Some(text) = file_text(home) else { return false }
-    let .Some((_, trying)) = read_marks(text) else { return false }
+    let .Some((_, trying)) = read_marks(text, unix_now) else { return false }
     let .Some(k) = find_marked(trying, output) else { return false }
     let i = s.live_of(output)
     s.live[i].trial = .Some(Marked {
@@ -500,7 +505,7 @@ pub fn ScreenDamage.clear(mut s: ScreenDamage, output: str) {
 
 priv fn test_file(text: str) -> ScreenDamage {
     let s = ScreenDamage.none()
-    if read_marks(text) is .Some((m, _)) { s.set_marked(move m, true) }
+    if read_marks(text, 0.0) is .Some((m, _)) { s.set_marked(move m, true) }
     s
 }
 
@@ -512,14 +517,22 @@ test "damage file: displays win over monitors, older files still work, broken on
     assert dp.good.rect == osmund_wm_core.screen_damage.Area.of(0i32, 30i32, 1920i32, 1050i32) && !dp.mask
     let old = test_file("{\"monitors\":[{\"monitor\":\"*\",\"insets\":{\"right\":100}}]}")
     assert old.part("any", 1920i32, 1080i32).good.rect.x1 == 1820i32
-    assert read_marks("") is .None && read_marks("{\"displays\":[") is .None && read_marks("[1]") is .None
-    assert read_marks("{}") is .Some(_)
+    assert read_marks("", 0.0) is .None && read_marks("{\"displays\":[", 0.0) is .None && read_marks("[1]", 0.0) is .None
+    assert read_marks("{}", 0.0) is .Some(_)
     let bad: [str; 9] = ["{\"a\":1,}", "{\"a\" 1}", "{} x", "{\"a\":tru}", "{\"a\":1x}", "{\"a", "{\"a\":[1 2]}", "{'a':1}", "{\"a\":\"b\\"]
-    for i in 0..bad.len() { assert read_marks(bad[i]) is .None }
-    assert read_marks(" {\"a\" : [ -1.5e2 , null, \"q\\\"}\", {} ], \"b\":true }\n") is .Some(_)
+    for i in 0..bad.len() { assert read_marks(bad[i], 0.0) is .None }
+    assert read_marks(" {\"a\" : [ -1.5e2 , null, \"q\\\"}\", {} ], \"b\":true }\n", 0.0) is .Some(_)
     let deep = ""
     for _ in 0..5000u32 { deep = "$deep[" }
-    assert read_marks(deep) is .None
+    assert read_marks(deep, 0.0) is .None
+}
+
+test "damage file: a trial that is over is ignored, and a screen with only a trial keeps its older margins" {
+    let text = "{\"displays\":[{\"output\":\"A\",\"only_trying\":true,\"trying\":{\"until\":1000,\"token\":\"x\",\"insets\":{\"left\":300}}}],\"monitors\":{\"A\":{\"left\":90}}}"
+    let .Some((marked, trying)) = read_marks(text, 999.0) else { assert false; return }
+    assert marked.len() == 1u64 && marked[0u64].damage.left == 90i32 && trying.len() == 1u64 && trying[0u64].damage.left == 300i32
+    let .Some((_, over)) = read_marks(text, 1000.0) else { assert false; return }
+    assert over.is_empty()
 }
 
 test "damage file: whole and trial end by themselves, and switching by hand overrides the file" {

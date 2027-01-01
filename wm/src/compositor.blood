@@ -3751,7 +3751,7 @@ pub fn Compositor.handle_ipc_command(
     mut srv: osmund_wm.wl_server.WlServer,
     mut ipc: osmund_wm.hypr_ipc.IpcServer,
     raw_cmd: str,
-) -> str needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Fs, std.sys.Env } {
+) -> str needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let trimmed = raw_cmd.trim()
     if trimmed.starts_with("[[BATCH]]") {
         let rest = trimmed[9u64..trimmed.len()].trim()
@@ -3864,7 +3864,7 @@ priv fn Compositor.handle_single_ipc(
     mut srv: osmund_wm.wl_server.WlServer,
     mut ipc: osmund_wm.hypr_ipc.IpcServer,
     raw_cmd: str,
-) -> str needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Fs, std.sys.Env } {
+) -> str needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     c.telemetry.ipc_commands += 1u64
     // Support both `/j/cmd`, `j/cmd`, `/cmd`, and bare `cmd` (exact hyprctl wire format!)
     let cmd = raw_cmd.trim()
@@ -4509,7 +4509,7 @@ priv fn Compositor.handle_single_ipc(
         if c.session_lock.is_locked() { return "err: not while locked" }
         let secs = if parts.len() > 1u64 { std.num.clamp(std.num.parse_u64(parts[1u64].trim()) ?? 15u64, 1u64, 120u64) } else { 15u64 }
         let name = c.monitors[mi].name.clone()
-        if !c.damaged.try_marks(name, c.home_dir, std.perf.now_ns() + secs * 1_000_000_000u64) { return "err: the file has nothing to try for $name" }
+        if !c.damaged.try_marks(name, c.home_dir, std.perf.now_ns() + secs * 1_000_000_000u64, std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0) { return "err: the file has nothing to try for $name" }
         c.refit_all(mut srv, mut ipc)
         return "ok"
     }
@@ -6496,7 +6496,7 @@ priv fn Compositor.handle_ai_action(
     mut srv: osmund_wm.wl_server.WlServer,
     mut ipc: osmund_wm.hypr_ipc.IpcServer,
     raw: str,
-) -> str needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Fs, std.sys.Env } {
+) -> str needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let sp = raw.find(" ") ?? raw.len()
     let verb = if sp < raw.len() { raw[0u64..sp].trim() } else { raw.trim() }
     let arg = if sp < raw.len() { raw[sp + 1u64..raw.len()].trim() } else { "" }
@@ -6878,7 +6878,7 @@ test "Compositor handles layer exclusive zones, Master+Dwindle layouts, and name
 test "Milestones 13-18 wiring: plugins, switchxkblayout, renameworkspace, floating/tiled, cursor, outputs, dpms, xwayland, fail-closed lock & groupbar 5x7 glyphs" {
     provide { std.os.Libc } {
         provide { osmund_wm.os_unix.PosixScm } {
-            provide { std.sys.SystemEnv } {
+            provide { std.sys.SystemEnv, std.sys.Clock.Live } {
                 provide { std.sys.MemFs } {
                     let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
                     cfg.kb_layout = "us,gb,de"
@@ -7087,7 +7087,7 @@ test "Milestones 13-18 wiring: plugins, switchxkblayout, renameworkspace, floati
 test "All 15 dead-zone-safe snap zones, live drag dead-zone snap preview, and MorphGlass Freedom Fusion lifecycle" {
     provide { std.os.Libc } {
         provide { osmund_wm.os_unix.PosixScm } {
-            provide { std.sys.SystemEnv } {
+            provide { std.sys.SystemEnv, std.sys.Clock.Live } {
                 provide { std.sys.MemFs } {
                     let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
                     let comp = Compositor.new(
@@ -7243,7 +7243,7 @@ priv fn test_drag(
 test "MorphGlass with real pointer drags in morphglass and freedom: bridge, fuse, group move, shared edge, tear out, minimise, layout switch" {
     provide { std.os.Libc } {
         provide { osmund_wm.os_unix.PosixScm } {
-            provide { std.sys.SystemEnv } {
+            provide { std.sys.SystemEnv, std.sys.Clock.Live } {
                 provide { std.sys.MemFs } {
                     let layouts: [str; 2] = ["morphglass", "freedom"]
                     for li in 0..layouts.len() {

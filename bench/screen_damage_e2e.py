@@ -189,6 +189,11 @@ def main() -> int:
             check("a page can have the whole panel", ipc(f"dispatch safearea whole {name}") == "ok" and size() == (W, H) and "goodPart" in mon(), mon())
             end = until(size, cut, 8)
             check("for five seconds, unless it asks again", end == cut and 4 < time.time() - t < 7.5, (end, time.time() - t))
+            mark(only_trying=True, trying={"until": time.time() - 1, "token": "t", "dead_zones": [zone(0, 0, 150, H)]})
+            check("a trial whose time has passed isn't started", ipc(f"dispatch safearea try {name} 5").startswith("err") and size() == (W, H), size())
+            mark(only_trying=True, trying={"until": time.time() + 60, "token": "t", "dead_zones": [zone(0, 0, 150, H)]})
+            check("one that hasn't is, with nothing kept yet", size() == (W, H) and ipc(f"dispatch safearea try {name} 5") == "ok" and size() == cut, size())
+            ipc(f"dispatch safearea back {name}")
             check("nothing to try is an error", mark(dead_zones=[zone(0, 0, 150, H)]) == "ok" and ipc(f"dispatch safearea try {name} 5").startswith("err"))
 
             # Blind, and locked
