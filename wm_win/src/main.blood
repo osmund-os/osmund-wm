@@ -767,7 +767,7 @@ priv fn WinCompositor.open_windows(c: WinCompositor) -> Vec<ShellWin> needs { Wi
     for i in 0..count { out.push(look_at(hwnds[i], Win32Platform.window_state(hwnds[i]) == WIN_MINIMIZED)) }
     for i in 0..c.windows.len() {
         let w = c.windows[i]
-        if !w.hidden_by_wm || Win32Platform.window_state(w.hwnd) == WIN_GONE { continue }
+        if !w.hidden_by_wm || (!c.dry_run && Win32Platform.window_state(w.hwnd) == WIN_GONE) { continue }
         let known = false
         for k in 0..count { if hwnds[k] == w.hwnd { known = true } }
         if !known { out.push(look_at(w.hwnd, w.minimized)) }
