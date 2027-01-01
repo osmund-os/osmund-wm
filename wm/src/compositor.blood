@@ -1386,20 +1386,20 @@ priv fn Compositor.configure_windows(mut c: Compositor, mut srv: osmund_wm.wl_se
     let cur_ws = c.ws_idx().to_u32()
     let fs_win = c.fullscreen_window()
     if fs_win != 0u32 {
-        srv.configure_toplevel(fs_win, vp.w, vp.h, fs_win == c.focused_win || c.monitors.len() == 1u64)
+        srv.configure_toplevel(fs_win, vp.w, vp.h, fs_win == c.focused_win || c.monitors.len() == 1u64, .Fullscreen)
         return
     }
 
     for i in 0..c.tiled.len() {
         let r = c.tiled[i]
-        srv.configure_toplevel(r.win_id, r.client.w, r.client.h, r.win_id == c.focused_win)
+        srv.configure_toplevel(r.win_id, r.client.w, r.client.h, r.win_id == c.focused_win, .Tiled)
     }
     for i in 0..c.windows.len() {
         let w = c.windows[i]
         if w.floating && !w.minimized && (w.workspace == cur_ws || (w.pinned && c.here(w.monitor_id))) {
             let cw = std.num.max(w.float_rect.w - b * 2i32, 1i32)
             let ch = std.num.max(w.float_rect.h - b * 2i32, 1i32)
-            srv.configure_toplevel(w.win_id, cw, ch, w.win_id == c.focused_win)
+            srv.configure_toplevel(w.win_id, cw, ch, w.win_id == c.focused_win, .Tiled)
         }
     }
     if c.popups.len() > 0u64 {
@@ -2656,6 +2656,11 @@ pub fn Compositor.handle_wl_action(
                 })
             }
             c.damage_dirty = true
+        }
+        .ToplevelShown { .. } => {
+            // Its size once more. mpv takes what it hears before it has a picture as a mere hint, which it
+            // doesn't scale: without this its video fills only part of the window at 1.25x.
+            c.apply_layout_to_clients(mut srv)
         }
         .ToplevelDestroy { win_id } => {
             let ws_of_win = c.ws_idx()

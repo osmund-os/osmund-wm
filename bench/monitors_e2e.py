@@ -158,6 +158,20 @@ def main() -> int:
             check("focusing it by direction", do("focusmonitor r") == "ok" and focus() == "RIGHT-1", focus())
             check("is announced", any(e.startswith("focusedmon>>RIGHT-1,2") for e in heard()))
             app("b")
+            b = apps["b"]
+            b.roundtrip()
+            sizes = [struct.unpack_from("<ii", d) for o, op, d in b.events if op == 0 and len(d) >= 12 and struct.unpack_from("<I", d, 8)[0] == len(d) - 12 and len(d) % 4 == 0 and len(d) >= 28]
+            check("a window hears its size again once it has a picture, as mpv needs", len(sizes) >= 2 and sizes[-1] == sizes[0] and sizes[0][0] > 0, sizes)
+
+            def states() -> list:
+                b.events.clear()
+                do("fullscreen")
+                b.roundtrip()
+                d = [d for o, op, d in b.events if op == 0 and len(d) >= 12 and struct.unpack_from("<I", d, 8)[0] == len(d) - 12][-1]
+                return list(struct.unpack(f"<{(len(d) - 12) // 4}I", d[12:]))
+
+            on, off = states(), states()
+            check("it is told when it is full screen, and when no longer", 2 in on and 4 in on and 2 not in off and 4 in off, (on, off))
             w = where()
             check("a window opens on the focused one", w["a"][:2] == (1, 0) and w["b"][:2] == (2, 1), w)
             check("at that monitor's place", w["b"][2] >= 1000, w)
