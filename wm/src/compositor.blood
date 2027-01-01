@@ -1161,7 +1161,8 @@ priv fn Compositor.place_layers_on(mut c: Compositor, m: u64) {
     // `addreserved`: panels stay out of it too, as on Hyprland. What is left of it counts as reserved below.
     for i in 0..c.config.added_reserved.len() {
         let a = c.config.added_reserved[i]
-        if a.name != mon.name && !a.name.is_empty() { continue }
+        // A damaged screen is already cut to its good part
+        if c.monitors[m].marked || (a.name != mon.name && !a.name.is_empty()) { continue }
         let (l, t) = (std.num.min(a.left, free.w - 1i32), std.num.min(a.top, free.h - 1i32))
         free.x += l
         free.y += t
@@ -3987,7 +3988,7 @@ priv fn Compositor.handle_single_ipc(
         return out.to_str() ?? "[]"
     }
 
-    if cmd == "monitors" {
+    if cmd == "monitors" || cmd == "monitors all" {
         let out = std.bytes.Bytes.new()
         out.push_str("[")
         for i in 0..c.monitors.len() {

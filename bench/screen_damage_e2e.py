@@ -196,6 +196,29 @@ def main() -> int:
             ipc(f"dispatch safearea back {name}")
             check("nothing to try is an error", mark(dead_zones=[zone(0, 0, 150, H)]) == "ok" and ipc(f"dispatch safearea try {name} 5").startswith("err"))
 
+            # The tool that marks screens also writes margins for Hyprland: they must not be counted as well
+            conf = Path(f"{rt}/hypr.conf")
+            plain = conf.read_text()
+            reserved = lambda: mon()["reserved"]  # noqa: E731
+            conf.write_text(plain + f"# BEGIN OSMUND SAFE-AREA\nmonitor = {name}, addreserved, 0, 0, 150, 0\n# END OSMUND SAFE-AREA\n")
+            ipc("reload")
+            check("its margins for Hyprland aren't counted on top", until(size, cut) == cut and reserved() == [0, 0, 0, 0], mon())
+            file.rename(f"{file}.away")
+            ipc("reload_safe_areas")
+            check("nor do they come back when the marks are reset", size() == (W, H) and reserved() == [0, 0, 0, 0], mon())
+            Path(f"{file}.away").rename(file)
+            conf.write_text(plain + f"monitor = {name}, addreserved, 0, 0, 150, 0\n")
+            ipc("reload")
+            check("nor the same line written by hand, on a screen with marks", until(size, cut) == cut and reserved() == [0, 0, 0, 0], mon())
+            file.rename(f"{file}.away")
+            ipc("reload_safe_areas")
+            check("without marks it does what it says", size() == (W, H) and reserved() == [150, 0, 0, 0], mon())
+            Path(f"{file}.away").rename(file)
+            conf.write_text(plain)
+            ipc("reload")
+            until(size, cut)
+            check("`monitors all` lists them, as on Hyprland", json.loads(ipc("j/monitors all")) == json.loads(ipc("j/monitors")))
+
             # Blind, and locked
             for k in (125, 29, 56):
                 hand.req(hand.keys, 1, struct.pack("<III", 0, k, 1))
