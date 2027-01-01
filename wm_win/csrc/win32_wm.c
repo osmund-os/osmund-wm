@@ -36,7 +36,216 @@ static volatile LONG g_win_quit = 0;
 static volatile LONG g_win_event_dirty = 0;
 static HWINEVENTHOOK g_hook_fg = NULL;
 static HWINEVENTHOOK g_hook_obj = NULL;
+static HWINEVENTHOOK g_hook_drag = NULL;
 static int g_wsa_ready = 0;
+
+/* ---------------- Real title-bar / border drags (EVENT_SYSTEM_MOVESIZESTART/END) ----------------
+ * WINEVENT_OUTOFCONTEXT callbacks run on the WM thread while it pumps messages, so this state is
+ * only ever touched by one thread. */
+#define OSW_DRAG_STARTED 1u
+#define OSW_DRAG_ACTIVE  2u
+#define OSW_DRAG_ENDED   4u
+#define OSW_DRAG_KIND_UNKNOWN 0
+#define OSW_DRAG_KIND_MOVE    1
+#define OSW_DRAG_KIND_RESIZE  2
+
+static HWND g_drag_hwnd = NULL;
+static uint32_t g_drag_flags = 0u;
+static int32_t g_drag_kind = OSW_DRAG_KIND_UNKNOWN;
+static RECT g_drag_start = {0, 0, 0, 0};
+static RECT g_drag_end = {0, 0, 0, 0};
+static POINT g_drag_end_pt = {0, 0};
+static uint32_t g_drag_end_mods = 0u;
+
+/* Visible frame, without the invisible DWM resize margins. */
+static BOOL visual_rect(HWND hwnd, RECT *out) {
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out, sizeof(*out)))) return TRUE;
+    return GetWindowRect(hwnd, out);
+}
+
+static uint32_t held_mods(void) {
+    uint32_t m = 0u;
+    if (GetAsyncKeyState(VK_SHIFT) & 0x8000) m |= 1u;
+    if (GetAsyncKeyState(VK_CONTROL) & 0x8000) m |= 2u;
+    if (GetAsyncKeyState(VK_MENU) & 0x8000) m |= 4u;
+    return m;
+}
+
+/* Esc ends a drag with the mouse button still down; a drop ends it with the button up. */
+static BOOL drag_cancelled(void) {
+    int button = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+    return ((GetAsyncKeyState(button) | GetAsyncKeyState(VK_ESCAPE)) & 0x8000) != 0;
+}
+
+static int32_t hit_kind(HWND hwnd) {
+    POINT pt;
+    DWORD_PTR hit = 0;
+    if (!GetCursorPos(&pt)) return OSW_DRAG_KIND_UNKNOWN;
+    if (!SendMessageTimeoutW(hwnd, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y), SMTO_ABORTIFHUNG, 15, &hit)) {
+        return OSW_DRAG_KIND_UNKNOWN;
+    }
+    if (hit >= HTLEFT && hit <= HTBOTTOMRIGHT) return OSW_DRAG_KIND_RESIZE;
+    return hit == HTCAPTION ? OSW_DRAG_KIND_MOVE : OSW_DRAG_KIND_UNKNOWN;
+}
+
+static void CALLBACK on_drag_event(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
+                                   LONG id_obj, LONG id_child, DWORD thread_id, DWORD time_ms) {
+    (void)hook; (void)id_child; (void)thread_id; (void)time_ms;
+    if (id_obj != OBJID_WINDOW || !hwnd) return;
+    if (event == EVENT_SYSTEM_MOVESIZESTART) {
+        g_drag_hwnd = hwnd;
+        g_drag_flags = OSW_DRAG_STARTED | OSW_DRAG_ACTIVE;
+        g_drag_kind = hit_kind(hwnd);
+        if (!visual_rect(hwnd, &g_drag_start)) SetRectEmpty(&g_drag_start);
+    } else if (event == EVENT_SYSTEM_MOVESIZEEND && hwnd == g_drag_hwnd) {
+        g_drag_flags = (g_drag_flags & OSW_DRAG_STARTED) | OSW_DRAG_ENDED;
+        /* On a cancel Windows has not put the window back yet, so its current rect is not where it ends up. */
+        if (drag_cancelled() || !visual_rect(hwnd, &g_drag_end)) g_drag_end = g_drag_start;
+        GetCursorPos(&g_drag_end_pt);
+        g_drag_end_mods = held_mods();
+    }
+}
+
+static void put_rect(int32_t *out, const RECT *r) {
+    out[0] = (int32_t)r->left;
+    out[1] = (int32_t)r->top;
+    out[2] = (int32_t)(r->right - r->left);
+    out[3] = (int32_t)(r->bottom - r->top);
+}
+
+/* out: start x,y,w,h | current x,y,w,h | cursor x,y | modifiers | kind. Returns OSW_DRAG_* flags. */
+uint32_t osw_win_poll_drag(uint64_t *hwnd_out, int32_t *out, size_t out_len) {
+    if (hwnd_out) *hwnd_out = 0u;
+    if (!out || out_len < 12u || g_drag_flags == 0u) return 0u;
+    uint32_t flags = g_drag_flags;
+    if (!IsWindow(g_drag_hwnd)) {
+        /* Closed mid-drag: report the end so previews are cleared. */
+        flags = OSW_DRAG_ENDED;
+        g_drag_end = g_drag_start;
+    }
+    if (hwnd_out) *hwnd_out = (uint64_t)(uintptr_t)g_drag_hwnd;
+    put_rect(out, &g_drag_start);
+    if (flags & OSW_DRAG_ENDED) {
+        put_rect(out + 4, &g_drag_end);
+        out[8] = (int32_t)g_drag_end_pt.x;
+        out[9] = (int32_t)g_drag_end_pt.y;
+        out[10] = (int32_t)g_drag_end_mods;
+    } else {
+        RECT cur;
+        POINT pt = {0, 0};
+        if (!visual_rect(g_drag_hwnd, &cur)) cur = g_drag_start;
+        GetCursorPos(&pt);
+        put_rect(out + 4, &cur);
+        out[8] = (int32_t)pt.x;
+        out[9] = (int32_t)pt.y;
+        out[10] = (int32_t)held_mods();
+    }
+    out[11] = g_drag_kind;
+    if (flags & OSW_DRAG_ENDED) {
+        g_drag_flags = 0u;
+        g_drag_hwnd = NULL;
+    } else {
+        g_drag_flags &= ~OSW_DRAG_STARTED;
+    }
+    return flags;
+}
+
+/* Visible frame of a window that is on screen; 0 if it is gone, hidden or minimized. */
+uint32_t osw_win_get_visual_rect(uint64_t hwnd_raw, int32_t *out, size_t out_len) {
+    HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
+    RECT r;
+    if (!out || out_len < 4u || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return 0u;
+    if (!visual_rect(hwnd, &r)) return 0u;
+    put_rect(out, &r);
+    return 1u;
+}
+
+/* 0 = closed, 1 = hidden, 2 = on screen, 3 = minimized. */
+uint32_t osw_win_window_state(uint64_t hwnd_raw) {
+    HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
+    if (!IsWindow(hwnd)) return 0u;
+    if (!IsWindowVisible(hwnd)) return 1u;
+    return IsIconic(hwnd) ? 3u : 2u;
+}
+
+void osw_win_set_minimized(uint64_t hwnd_raw, uint32_t minimized) {
+    HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
+    if (IsWindow(hwnd)) ShowWindow(hwnd, minimized ? SW_SHOWMINNOACTIVE : SW_SHOWNOACTIVATE);
+}
+
+/* Windows' own Aero Snap may have maximized the window on drop; a sized rect needs it restored. */
+void osw_win_unmaximize(uint64_t hwnd_raw) {
+    HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
+    if (IsWindow(hwnd) && IsZoomed(hwnd)) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+}
+
+/* ---------------- Overlay updates to the shell (named pipe, see `--overlay-pipe`) ----------------
+ * Sent from a worker so a slow shell can never stall window management. One slot per overlay,
+ * latest message wins. */
+#define OSW_QS_SLOTS 2u
+#define OSW_QS_CAP 8192u
+static SRWLOCK g_qs_lock = SRWLOCK_INIT;
+static HANDLE g_qs_event = NULL;
+static wchar_t g_qs_pipe[96] = L"\\\\.\\pipe\\osmund-qs-ipc";
+static char g_qs_msg[OSW_QS_SLOTS][OSW_QS_CAP];
+static DWORD g_qs_len[OSW_QS_SLOTS];
+
+static void qs_send(const char *msg, DWORD len) {
+    HANDLE h = CreateFileW(g_qs_pipe, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD n = 0;
+    char reply[512];
+    if (WriteFile(h, msg, len, &n, NULL)) ReadFile(h, reply, sizeof(reply), &n, NULL);
+    CloseHandle(h);
+}
+
+static DWORD WINAPI qs_worker(LPVOID arg) {
+    static char local[OSW_QS_CAP];
+    (void)arg;
+    for (;;) {
+        WaitForSingleObject(g_qs_event, INFINITE);
+        for (uint32_t i = 0; i < OSW_QS_SLOTS; i++) {
+            AcquireSRWLockExclusive(&g_qs_lock);
+            DWORD len = g_qs_len[i];
+            if (len) memcpy(local, g_qs_msg[i], len);
+            g_qs_len[i] = 0;
+            ReleaseSRWLockExclusive(&g_qs_lock);
+            if (len) qs_send(local, len);
+        }
+    }
+}
+
+/* Call before the first post. Letters, digits, '-', '_' and '.' only, so it can only name a local pipe. */
+void osw_win_set_overlay_pipe(const uint8_t *name, size_t len) {
+    static const wchar_t prefix[] = L"\\\\.\\pipe\\";
+    size_t base = sizeof(prefix) / sizeof(prefix[0]) - 1u;
+    if (!name || len == 0u || len > 64u) return;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '-' || c == '_' || c == '.')) return;
+    }
+    memcpy(g_qs_pipe, prefix, base * sizeof(wchar_t));
+    for (size_t i = 0; i < len; i++) g_qs_pipe[base + i] = (wchar_t)name[i];
+    g_qs_pipe[base + len] = L'\0';
+}
+
+void osw_win_qs_post(uint32_t slot, const uint8_t *data, size_t len) {
+    if (slot >= OSW_QS_SLOTS || !data || len == 0u || len >= OSW_QS_CAP) return;
+    if (!g_qs_event) {
+        g_qs_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!g_qs_event) return;
+        HANDLE t = CreateThread(NULL, 0, qs_worker, NULL, 0, NULL);
+        if (!t) { CloseHandle(g_qs_event); g_qs_event = NULL; return; }
+        CloseHandle(t);
+    }
+    AcquireSRWLockExclusive(&g_qs_lock);
+    memcpy(g_qs_msg[slot], data, len);
+    g_qs_msg[slot][len] = '\n';
+    g_qs_len[slot] = (DWORD)len + 1u;
+    ReleaseSRWLockExclusive(&g_qs_lock);
+    SetEvent(g_qs_event);
+}
 
 static void CALLBACK on_win_event(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
                                   LONG id_obj, LONG id_child, DWORD thread_id, DWORD time_ms) {
@@ -65,12 +274,18 @@ uint32_t osw_win_install_event_hooks(void) {
                                      NULL, on_win_event, 0, 0,
                                      WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     }
+    if (!g_hook_drag) {
+        g_hook_drag = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND,
+                                      NULL, on_drag_event, 0, 0,
+                                      WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    }
     return (g_hook_fg != NULL || g_hook_obj != NULL) ? 1u : 0u;
 }
 
 void osw_win_uninstall_event_hooks(void) {
     if (g_hook_fg) { UnhookWinEvent(g_hook_fg); g_hook_fg = NULL; }
     if (g_hook_obj) { UnhookWinEvent(g_hook_obj); g_hook_obj = NULL; }
+    if (g_hook_drag) { UnhookWinEvent(g_hook_drag); g_hook_drag = NULL; }
 }
 
 uint32_t osw_win_take_event_dirty(void) {
