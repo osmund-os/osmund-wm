@@ -395,7 +395,8 @@ priv fn expand_tilde(path: str, home: str) -> str {
     path.clone()
 }
 
-/// `monitor = NAME, addreserved, TOP, BOTTOM, LEFT, RIGHT`: space windows keep free, on top of what panels reserve.
+/// `monitor = NAME, addreserved, TOP, BOTTOM, LEFT, RIGHT`: space that panels and windows keep out of, except panels that ask for the
+/// whole screen (zone -1).
 pub struct AddedReserved {
     pub name: str
     pub top: i32

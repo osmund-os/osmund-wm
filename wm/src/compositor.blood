@@ -866,14 +866,6 @@ pub fn Compositor.work_area(c: Compositor) -> osmund_wm_core.layout.Rect {
     let eff_b = std.num.max(m.reserved_b, c.config.layout_bar_bottom)
     let eff_l = std.num.max(m.reserved_l, c.config.layout_bar_left)
     let eff_r = std.num.max(m.reserved_r, c.config.layout_bar_right)
-    for i in 0..c.config.added_reserved.len() {
-        let a = c.config.added_reserved[i]
-        if a.name != m.name && !a.name.is_empty() { continue }
-        eff_t += a.top
-        eff_b += a.bottom
-        eff_l += a.left
-        eff_r += a.right
-    }
     osmund_wm_core.layout_preset.apply_bar_insets(sr, eff_t, eff_b, eff_l, eff_r)
 }
 
@@ -1141,6 +1133,16 @@ priv fn Compositor.place_layers_on(mut c: Compositor, m: u64) {
     let screen = osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: unscale_px(pw, mon.scale_120), h: unscale_px(ph, mon.scale_120) }
     let safe = osmund_wm_core.safe_area.safe_rect_for(screen.w, screen.h, c.safe_areas.insets_for(mon.name))
     let free = safe
+    // `addreserved`: panels stay out of it too, as on Hyprland. What is left of it counts as reserved below.
+    for i in 0..c.config.added_reserved.len() {
+        let a = c.config.added_reserved[i]
+        if a.name != mon.name && !a.name.is_empty() { continue }
+        let (l, t) = (std.num.min(a.left, free.w - 1i32), std.num.min(a.top, free.h - 1i32))
+        free.x += l
+        free.y += t
+        free.w = std.num.max(free.w - l - a.right, 1i32)
+        free.h = std.num.max(free.h - t - a.bottom, 1i32)
+    }
     for pass in 0..2u32 {
         for k in 0..4u32 {
             let level = 3u32 - k
@@ -4398,6 +4400,7 @@ priv fn Compositor.handle_single_ipc(
             if k == "monitor" {
                 if osmund_wm_core.hypr_config.parse_added_reserved(v) is .Some(_) {
                     let _ = osmund_wm_core.hypr_config.apply_keyword(mut c.config, k, v)
+                    c.recompute_layers()
                     c.apply_layout_to_clients(mut srv)
                     return "ok"
                 }
