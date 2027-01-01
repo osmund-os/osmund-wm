@@ -2862,7 +2862,7 @@ test "The dock hears of every open app: its program, minimised or not, and where
         provide { std.sys.SystemEnv } {
             provide { Win32Platform } {
             let comp = WinCompositor.new(move cfg, "", "", true)
-            comp.refresh_monitors()
+            comp.use_test_screen()
             let here = ManagedWin {
                 win_id: 1u32, hwnd: 525022u64, pid: 7u32, workspace: 1u32, title: "old title", class_name: "MozillaWindowClass"
                 floating: true, minimized: false, fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, mode_float: false
