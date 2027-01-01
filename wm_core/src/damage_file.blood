@@ -492,6 +492,11 @@ pub fn ScreenDamage.set_mask(mut s: ScreenDamage, output: str, on: bool) {
     s.marked[i].mask = on
 }
 
+pub fn ScreenDamage.set_touch(mut s: ScreenDamage, output: str, on: bool) {
+    let i = s.own(output)
+    s.marked[i].touch_works = on
+}
+
 /// Forgets the marks on one screen, or on all.
 pub fn ScreenDamage.clear(mut s: ScreenDamage, output: str) {
     let all = output.is_empty() || output == "*" || output == "all"
