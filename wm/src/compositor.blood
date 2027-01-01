@@ -69,6 +69,7 @@ pub struct Monitor {
     /// Its picture, where its tiled windows are, and whether the picture is out of date. In `Compositor` while current.
     pub fb: Vec<u32>
     tiled: Vec<osmund_wm_core.layout.TiledRect>
+    behind: Vec<osmund_wm_core.layout.TiledRect>
     stale: bool
     /// It has a new picture to show.
     pub drawn: bool
@@ -161,6 +162,8 @@ pub struct WindowMeta {
     pub snapped_to: osmund_wm_core.layout.Rect
     pub free_w: i32
     pub free_h: i32
+    /// A dialog that opened while another window was full screen: shown above it.
+    pub above_full: bool
 }
 
 pub struct LayerMeta {
@@ -237,7 +240,9 @@ pub struct Compositor {
     ws_monitor: [u32; 16]
     pub groups: Vec<osmund_wm_core.layout.WindowGroup>
     pub next_group_id: u32
+    /// What fills the current workspace. A full-screen or maximised window is the only one here; the others are in `behind`.
     pub tiled: Vec<osmund_wm_core.layout.TiledRect>
+    behind: Vec<osmund_wm_core.layout.TiledRect>
     pub windows: Vec<WindowMeta>
     pub layers: Vec<LayerMeta>
     pub popups: Vec<PopupMeta>
@@ -373,6 +378,7 @@ pub fn Compositor.new(
         special_ws_name: ""
         fb: Vec.new()
         tiled: Vec.new()
+        behind: Vec.new()
         stale: true
         drawn: false
         drm_handle: -1i32
@@ -416,6 +422,7 @@ pub fn Compositor.new(
         groups: Vec.with_capacity(8u64)
         next_group_id: 1u32
         tiled: Vec.with_capacity(64u64)
+        behind: Vec.new()
         windows: Vec.with_capacity(32u64)
         layers: Vec.with_capacity(8u64)
         popups: Vec.with_capacity(8u64)
@@ -507,6 +514,7 @@ pub fn Compositor.add_virtual_outputs(mut c: Compositor, total_count: u32) {
             special_ws_name: ""
             fb: Vec.new()
             tiled: Vec.new()
+            behind: Vec.new()
             stale: true
             drawn: false
             drm_handle: -1i32
@@ -1076,6 +1084,7 @@ priv fn Compositor.unsnap(mut c: Compositor, mi: u64, cx: i32, cy: i32) -> bool 
 
 priv fn Compositor.begin_window_drag(mut c: Compositor, win_id: u32, resize: bool) {
     let .Some(mi) = c.find_window_meta(win_id) else { return }
+    if c.windows[mi].fullscreen { return }
     c.morph_drag = osmund_wm_core.morphglass.MorphDrag.free()
     c.input.drag_win_id = win_id
     if c.morphglass_active() {
@@ -1281,6 +1290,20 @@ pub fn Compositor.recompute_layout(mut c: Compositor) {
     } else {
         c.ws_trees[wi].recompute(vp, g_in, g_out, c.config.palette.border_size, mut c.tiled)
     }
+    c.behind.clear()
+    let fs_win = c.fullscreen_window()
+    if fs_win != 0u32 {
+        for i in 0..c.tiled.len() { if c.tiled[i].win_id != fs_win { c.behind.push(c.tiled[i]) } }
+        c.tiled.clear()
+        let b = c.config.palette.border_size
+        // Full screen has its border outside the screen
+        let (a, by) = if c.covering() == 2u32 { (c.viewport(), -b) } else { (vp, g_out) }
+        let frame = osmund_wm_core.layout.Rect { x: a.x + by, y: a.y + by, w: std.num.max(a.w - by * 2i32, 1i32), h: std.num.max(a.h - by * 2i32, 1i32) }
+        c.tiled.push(osmund_wm_core.layout.TiledRect {
+            win_id: fs_win, node_idx: std.u32.MAX, node_gen: std.u32.MAX, frame: frame
+            client: osmund_wm_core.layout.Rect { x: frame.x + b, y: frame.y + b, w: std.num.max(frame.w - b * 2i32, 1i32), h: std.num.max(frame.h - b * 2i32, 1i32) }
+        })
+    }
     let dt = std.perf.now_ns() - t0
     c.telemetry.layout_runs += 1u64
     c.telemetry.layout_total_ns += dt
@@ -1371,6 +1394,42 @@ pub fn Compositor.apply_layout_to_clients(
     if c.top_grabbed_popup_idx() is .None || c.fullscreen_window() != 0u32 { c.refocus_keyboard(mut srv) }
 }
 
+/// Is this a floating window to be shown on the current monitor? Under a full-screen one only what opened above it is.
+priv fn Compositor.floats_on(c: Compositor, w: WindowMeta, ws: u32) -> bool {
+    if !w.floating || w.minimized || w.fullscreen || !(w.workspace == ws || (w.pinned && c.here(w.monitor_id))) { return false }
+    w.above_full || w.pinned || c.covering() != 2u32
+}
+
+/// 2 while a window is full screen on the current monitor, 1 while one is maximised, else 0.
+priv fn Compositor.covering(c: Compositor) -> u32 { c.covering_on(c.ws_idx().to_u32()) }
+
+priv fn Compositor.covering_on(c: Compositor, ws: u32) -> u32 {
+    for i in 0..c.windows.len() {
+        if c.windows[i].workspace == ws && c.windows[i].fullscreen { return if c.windows[i].fullscreen_mode == 1u32 { 1u32 } else { 2u32 } }
+    }
+    0u32
+}
+
+/// Makes a window full screen (2), maximised (1) or neither (0). Only one on a workspace can be either.
+pub fn Compositor.set_fullscreen(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, mut ipc: osmund_wm.hypr_ipc.IpcServer, mi: u64, mode: u32) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    let ws = c.windows[mi].workspace
+    for i in 0..c.windows.len() {
+        if c.windows[i].workspace != ws { continue }
+        if mode > 0u32 && i != mi {
+            c.windows[i].fullscreen = false
+            c.windows[i].fullscreen_mode = 0u32
+        }
+        c.windows[i].above_full = false
+    }
+    c.windows[mi].fullscreen = mode > 0u32
+    c.windows[mi].fullscreen_mode = mode
+    c.apply_layout_to_clients(mut srv)
+    ipc.broadcast_event(osmund_wm_core.plugin_host.evt_fullscreen(if mode > 0u32 { 1u32 } else { 0u32 }))
+}
+
+/// The part of the screen pop-ups stay in: all of it under a full-screen window.
+priv fn Compositor.popup_area(c: Compositor) -> osmund_wm_core.layout.Rect { if c.covering() == 2u32 { c.viewport() } else { c.work_area() } }
+
 /// The fullscreen window on the current monitor, if there is one.
 priv fn Compositor.fullscreen_window(c: Compositor) -> u32 {
     let ws = c.ws_idx().to_u32()
@@ -1380,23 +1439,22 @@ priv fn Compositor.fullscreen_window(c: Compositor) -> u32 {
 
 /// Tells the windows on the current monitor their sizes.
 priv fn Compositor.configure_windows(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer) needs { osmund_wm.os_unix.PosixScm } {
-    let vp = c.viewport()
     let b = c.config.palette.border_size
 
     let cur_ws = c.ws_idx().to_u32()
     let fs_win = c.fullscreen_window()
-    if fs_win != 0u32 {
-        srv.configure_toplevel(fs_win, vp.w, vp.h, fs_win == c.focused_win || c.monitors.len() == 1u64, .Fullscreen)
-        return
-    }
-
+    let cover = c.covering()
     for i in 0..c.tiled.len() {
         let r = c.tiled[i]
-        srv.configure_toplevel(r.win_id, r.client.w, r.client.h, r.win_id == c.focused_win, .Tiled)
+        let active = r.win_id == c.focused_win || (r.win_id == fs_win && c.monitors.len() == 1u64 && c.focused_win == 0u32)
+        let shape: osmund_wm.wl_server.WindowShape = if r.win_id != fs_win { .Tiled } else if cover == 2u32 { .Fullscreen } else { .Maximized }
+        srv.configure_toplevel(r.win_id, r.client.w, r.client.h, active, shape)
     }
+    // Out of sight, but an app that hears nothing waits for ever
+    for i in 0..c.behind.len() { srv.configure_toplevel(c.behind[i].win_id, c.behind[i].client.w, c.behind[i].client.h, false, .Tiled) }
     for i in 0..c.windows.len() {
         let w = c.windows[i]
-        if w.floating && !w.minimized && (w.workspace == cur_ws || (w.pinned && c.here(w.monitor_id))) {
+        if c.floats_on(w, cur_ws) {
             let cw = std.num.max(w.float_rect.w - b * 2i32, 1i32)
             let ch = std.num.max(w.float_rect.h - b * 2i32, 1i32)
             srv.configure_toplevel(w.win_id, cw, ch, w.win_id == c.focused_win, .Tiled)
@@ -1451,7 +1509,7 @@ priv fn Compositor.recompute_popup_rects(
     mut srv: osmund_wm.wl_server.WlServer,
     send_reactive_cfg: bool,
 ) needs { osmund_wm.os_unix.PosixScm } {
-    let wa = c.work_area()
+    let wa = c.popup_area()
     for i in 0..c.popups.len() {
         if !c.here(c.popups[i].monitor_id) { continue }
         let (px, py) = c.resolve_popup_parent_origin(
@@ -1465,6 +1523,27 @@ priv fn Compositor.recompute_popup_rects(
             srv.configure_popup(c.popups[i].client_id, c.popups[i].xdg_popup_id, c.popups[i].xdg_surface_id, rel)
         }
     }
+}
+
+/// The first window that `address:0x…`, `class:`, `title:`, `initialclass:`, `initialtitle:` (regular expressions) or
+/// `pid:` describes, or 0.
+priv fn Compositor.find_window(c: Compositor, spec: str) -> u32 {
+    let t = spec.trim()
+    let colon = t.find(":") ?? return 0u32
+    let kind = t[0u64..colon].clone()
+    let pat = t[colon + 1u64..t.len()].trim().clone()
+    for i in 0..c.windows.len() {
+        let w = c.windows[i]
+        let hit = if kind == "class" { osmund_wm_core.regex.regex_match(pat, w.app_id) }
+            else if kind == "title" { osmund_wm_core.regex.regex_match(pat, w.title) }
+            else if kind == "initialclass" { osmund_wm_core.regex.regex_match(pat, w.initial_class) }
+            else if kind == "initialtitle" { osmund_wm_core.regex.regex_match(pat, w.initial_title) }
+            else if kind == "pid" { "${w.pid}" == pat }
+            else if kind == "address" { "0x${w.win_id}" == pat }
+            else { false }
+        if hit { return w.win_id }
+    }
+    0u32
 }
 
 /// The monitor a popup's parent (another popup, a panel or a window) is on.
@@ -1678,6 +1757,7 @@ priv fn Compositor.hit_test_surface(
     while pi > 0u64 {
         pi -= 1u64
         let p = c.popups[pi]
+        if !c.here(p.monitor_id) { continue }
         if hit_test_surface_tree(srv, p.client_id, p.surface_id, 0u32, p.screen_rect.x, p.screen_rect.y, p.screen_rect.w, p.screen_rect.h, px, py, true, 0u32) is .Some(h) {
             return h
         }
@@ -1685,7 +1765,7 @@ priv fn Compositor.hit_test_surface(
 
     // 2. Overlay and Top layers, drawn above every window
     if c.hit_test_layers(srv, 3u32, px, py) is .Some(h) { return h }
-    if c.hit_test_layers(srv, 2u32, px, py) is .Some(h) { return h }
+    if c.covering() != 2u32 { if c.hit_test_layers(srv, 2u32, px, py) is .Some(h) { return h } }
 
     // 3. Floating & pinned windows (topmost last -> reverse scan)
     let cur_ws = c.ws_idx().to_u32()
@@ -1694,7 +1774,7 @@ priv fn Compositor.hit_test_surface(
     while wi > 0u64 {
         wi -= 1u64
         let w = c.windows[wi]
-        if w.floating && !w.minimized && (w.workspace == cur_ws || (w.pinned && c.here(w.monitor_id))) {
+        if c.floats_on(w, cur_ws) {
             let ox = w.float_rect.x + b
             let oy = w.float_rect.y + b
             let cw = std.num.max(w.float_rect.w - b * 2i32, 1i32)
@@ -1737,7 +1817,7 @@ priv fn Compositor.hit_test_window(c: Compositor, px: i32, py: i32) -> (u32, i32
     while i > 0u64 {
         i -= 1u64
         let w = c.windows[i]
-        if w.floating && !w.minimized && (w.workspace == cur_ws || (w.pinned && c.here(w.monitor_id))) && w.float_rect.contains(px, py) {
+        if c.floats_on(w, cur_ws) && w.float_rect.contains(px, py) {
             return (w.win_id, px - (w.float_rect.x + b), py - (w.float_rect.y + b))
         }
     }
@@ -2510,6 +2590,11 @@ priv fn Compositor.focus_window_id(
     if c.find_window_meta(win_id) is .Some(mi) {
         let ws = c.windows[mi].workspace
         if ws >= 1u32 && ws <= 10u32 && !c.windows[mi].pinned && ws != c.ws_idx().to_u32() { c.switch_workspace(mut srv, mut ipc, ws) }
+        // Nobody should type into a window hidden behind another: that one gives up the screen
+        let front = c.fullscreen_window()
+        if front != 0u32 && front != win_id && !c.floats_on(c.windows[mi], c.ws_idx().to_u32()) {
+            if c.find_window_meta(front) is .Some(fi) { c.set_fullscreen(mut srv, mut ipc, fi, 0u32) }
+        }
     }
     c.focused_win = win_id
     c.ws_focused[c.ws_idx()] = win_id
@@ -2562,6 +2647,7 @@ pub fn Compositor.handle_wl_action(
                 0u32
             }
 
+            let covered = c.covering_on(target_ws)
             let on_mon = c.focused_monitor
             if target_ws >= 1u32 && target_ws <= 10u32 {
                 if c.workspace_home(target_ws) is .Some(h) { on_mon = h }
@@ -2597,7 +2683,7 @@ pub fn Compositor.handle_wl_action(
                 xdg_description: ""
                 is_xwayland: false
                 float_rect: osmund_wm_core.layout.Rect { x: fx, y: fy, w: fw, h: fh }
-                snapped_to: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }, free_w: 0i32, free_h: 0i32
+                snapped_to: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }, free_w: 0i32, free_h: 0i32, above_full: covered == 2u32 && is_float
             })
             let tws = target_ws.to_u64()
             if !is_float { c.insert_into_ws(tws, win_id) }
@@ -2607,7 +2693,9 @@ pub fn Compositor.handle_wl_action(
                     osmund_wm_core.layout.Rect { x: fx, y: fy, w: fw, h: fh },
                 ))
             }
-            if !eval.no_focus && !eval.workspace_silent {
+            // One that opens behind a full-screen or maximised window doesn't take the keyboard
+            let seen = covered == 0u32 || is_float || eval.fullscreen
+            if !eval.no_focus && !eval.workspace_silent && seen {
                 c.ws_focused[tws] = win_id
                 if tws == c.ws_idx() {
                     c.focused_win = win_id
@@ -2618,9 +2706,11 @@ pub fn Compositor.handle_wl_action(
             if total_w > c.telemetry.peak_windows { c.telemetry.peak_windows = total_w }
             srv.notify_win_output_scale(win_id, c.monitors[on_mon].id, c.monitors[on_mon].scale_120)
             c.apply_layout_to_clients(mut srv)
+            // On a hidden workspace: its own choice of size until it is shown
+            if tws != c.ws_idx() && c.shown_on(target_ws) is .None { srv.configure_toplevel(win_id, 0i32, 0i32, false, .Tiled) }
             let wname = c.ws_name(target_ws)
             ipc.broadcast_event("openwindow>>$win_id,$wname,$app_id,$title")
-            if !eval.no_focus {
+            if !eval.no_focus && seen {
                 ipc.broadcast_event("activewindow>>$app_id,$title")
                 ipc.broadcast_event("activewindowv2>>$win_id")
             }
@@ -2715,18 +2805,11 @@ pub fn Compositor.handle_wl_action(
             if c.find_window_meta(win_id) is .Some(wi) { c.windows[wi].app_id = app_id.clone() }
         }
         .ToplevelRequestFullscreen { win_id, enable } => {
-            if c.find_window_meta(win_id) is .Some(wi) {
-                c.windows[wi].fullscreen = enable
-                c.windows[wi].fullscreen_mode = if enable { 2u32 } else { 0u32 }
-                c.apply_layout_to_clients(mut srv)
-                let fs_n = if enable { 1u32 } else { 0u32 }
-                ipc.broadcast_event(osmund_wm_core.plugin_host.evt_fullscreen(fs_n))
-            }
+            if c.find_window_meta(win_id) is .Some(wi) { c.set_fullscreen(mut srv, mut ipc, wi, if enable { 2u32 } else { 0u32 }) }
         }
-        .ToplevelRequestMaximize { win_id } => {
+        .ToplevelRequestMaximize { win_id, enable } => {
             if c.find_window_meta(win_id) is .Some(wi) {
-                c.windows[wi].fullscreen = !c.windows[wi].fullscreen
-                c.apply_layout_to_clients(mut srv)
+                if enable || c.windows[wi].fullscreen_mode == 1u32 { c.set_fullscreen(mut srv, mut ipc, wi, if enable { 1u32 } else { 0u32 }) }
             }
         }
         .ToplevelRequestMove { win_id } => {
@@ -2990,7 +3073,7 @@ pub fn Compositor.handle_wl_action(
             let back = c.focused_monitor
             c.swap_monitor(c.parent_monitor(client_id, parent_surface_id, parent_win_id))
             let (px, py) = c.resolve_popup_parent_origin(client_id, parent_surface_id, parent_win_id)
-            let rel = osmund_wm_core.surface_tree.solve_popup_rect(positioner, px, py, c.work_area())
+            let rel = osmund_wm_core.surface_tree.solve_popup_rect(positioner, px, py, c.popup_area())
             let scr = osmund_wm_core.layout.Rect { x: px + rel.x, y: py + rel.y, w: rel.w, h: rel.h }
             c.popups.push(PopupMeta {
                 client_id: client_id
@@ -3023,7 +3106,7 @@ pub fn Compositor.handle_wl_action(
                     c.swap_monitor(c.parent_monitor(client_id, parent_surface_id, parent_win_id))
                     c.popups[i].monitor_id = c.monitors[c.focused_monitor].id
                     let (px, py) = c.resolve_popup_parent_origin(client_id, parent_surface_id, parent_win_id)
-                    let rel = osmund_wm_core.surface_tree.solve_popup_rect(c.popups[i].positioner, px, py, c.work_area())
+                    let rel = osmund_wm_core.surface_tree.solve_popup_rect(c.popups[i].positioner, px, py, c.popup_area())
                     c.popups[i].rel_rect = rel
                     c.popups[i].screen_rect = osmund_wm_core.layout.Rect { x: px + rel.x, y: py + rel.y, w: rel.w, h: rel.h }
                     srv.configure_popup(client_id, xdg_popup_id, c.popups[i].xdg_surface_id, rel)
@@ -3062,7 +3145,7 @@ pub fn Compositor.handle_wl_action(
                     let (px, py) = c.resolve_popup_parent_origin(
                         client_id, c.popups[i].parent_surface_id, c.popups[i].parent_win_id,
                     )
-                    let rel = osmund_wm_core.surface_tree.solve_popup_rect(positioner, px, py, c.work_area())
+                    let rel = osmund_wm_core.surface_tree.solve_popup_rect(positioner, px, py, c.popup_area())
                     c.popups[i].rel_rect = rel
                     c.popups[i].screen_rect = osmund_wm_core.layout.Rect { x: px + rel.x, y: py + rel.y, w: rel.w, h: rel.h }
                     srv.reposition_popup(client_id, xdg_popup_id, xdg_surface_id, token, rel)
@@ -3636,7 +3719,7 @@ priv fn Compositor.draw_monitor(
     let cur_ws_sc = c.ws_idx().to_u32()
     let fs_win = 0u32
     for wi in 0..c.windows.len() {
-        if c.windows[wi].workspace == cur_ws_sc && c.windows[wi].fullscreen {
+        if c.windows[wi].workspace == cur_ws_sc && c.windows[wi].fullscreen && c.covering() == 2u32 {
             fs_win = c.windows[wi].win_id
             break
         }
@@ -3646,8 +3729,9 @@ priv fn Compositor.draw_monitor(
         else if c.config.vrr >= 3i32 { .FullscreenGameOrVideo }
         else { .Off }
     let has_overlays = c.popups.len() > 0u64 || srv.drag.active
+    for wi in 0..c.windows.len() { if c.floats_on(c.windows[wi], cur_ws_sc) { has_overlays = true; break } }
     for li in 0..c.layers.len() {
-        if c.layers[li].layer >= 2u32 && c.layers[li].monitor_id == c.monitors[c.focused_monitor].id { has_overlays = true; break }
+        if c.layers[li].layer >= 3u32 && c.layers[li].monitor_id == c.monitors[c.focused_monitor].id { has_overlays = true; break }
     }
     let has_dead_zones = c.needs_panel(c.focused_monitor)
     let (has_dma, tear_hint, ctype) = if fs_win != 0u32 {
@@ -3724,6 +3808,8 @@ priv fn Compositor.draw_monitor(
                     gid = c.windows[mi].group_id
                     is_fs = c.windows[mi].fullscreen
                 }
+                let full = is_fs && c.covering() == 2u32
+                if full { rnd = 0i32 }
                 let is_foc = r.win_id == c.focused_win
                 let vis = c.resolve_win_visuals(r.win_id, is_foc, is_fs)
                 let eff_opa = if anim_opa == 255u8 {
@@ -3732,7 +3818,7 @@ priv fn Compositor.draw_monitor(
                     ((anim_opa.to_u32() * vis.effective_opacity_q8) / 255u32).to_u8()
                 }
                 c.paint_border(frame_phys, rnd, is_foc)
-                if gid != 0u32 && c.config.groupbar_enabled && c.mods.group_tabs_enabled {
+                if gid != 0u32 && !full && c.config.groupbar_enabled && c.mods.group_tabs_enabled {
                     if c.find_group_idx(gid) is .Some(gi) {
                         c.draw_groupbar_with_titles(frame, gi)
                     }
@@ -3751,10 +3837,10 @@ priv fn Compositor.draw_monitor(
 
             // 3. Floating & Pinned Windows
             let cur_ws = c.ws_idx().to_u32()
-            c.draw_morph_shells(cur_ws)
+            if c.covering() == 0u32 { c.draw_morph_shells(cur_ws) }
             for i in 0..c.windows.len() {
                 let w = c.windows[i]
-                if w.floating && !w.minimized && (w.workspace == cur_ws || (w.pinned && c.here(w.monitor_id))) {
+                if c.floats_on(w, cur_ws) {
                     let is_foc = w.win_id == c.focused_win
                     let vis = c.resolve_win_visuals(w.win_id, is_foc, w.fullscreen)
                     let eff_opa = vis.effective_opacity_q8.to_u8()
@@ -3777,7 +3863,7 @@ priv fn Compositor.draw_monitor(
             c.draw_morph_bridge_preview()
 
             // 4. Top & Overlay Layer-Shell surfaces (Quickshell bar, dock, mako notifications, fuzzel)
-            let _ = c.draw_layer_band(srv, 2u32, mut had_blur)
+            if c.covering() != 2u32 { let _ = c.draw_layer_band(srv, 2u32, mut had_blur) }
             let _ = c.draw_layer_band(srv, 3u32, mut had_blur)
 
             // 4a. `xdg_popup` stack in top overlay order above parent windows (incl. nested submenus & subsurfaces)
@@ -3906,21 +3992,31 @@ priv fn Compositor.is_window_inhibiting_idle(c: Compositor, srv: osmund_wm.wl_se
     false
 }
 
+/// Where a tiled window is on its monitor, whether that has the focus or not and whether the window is in front or behind.
+priv fn Compositor.place_of(c: Compositor, win_id: u32) -> Option<osmund_wm_core.layout.Rect> {
+    for i in 0..c.tiled.len() { if c.tiled[i].win_id == win_id { return .Some(c.tiled[i].frame) } }
+    for i in 0..c.behind.len() { if c.behind[i].win_id == win_id { return .Some(c.behind[i].frame) } }
+    for m in 0..c.monitors.len() {
+        for i in 0..c.monitors[m].tiled.len() { if c.monitors[m].tiled[i].win_id == win_id { return .Some(c.monitors[m].tiled[i].frame) } }
+        for i in 0..c.monitors[m].behind.len() { if c.monitors[m].behind[i].win_id == win_id { return .Some(c.monitors[m].behind[i].frame) } }
+    }
+    .None
+}
+
 priv fn Compositor.format_window_json(c: Compositor, srv: osmund_wm.wl_server.WlServer, wi: u64) -> str {
     let w = c.windows[wi]
     let rx = w.float_rect.x
     let ry = w.float_rect.y
     let rw = w.float_rect.w
     let rh = w.float_rect.h
-    if !w.floating {
-        for ti in 0..c.tiled.len() {
-            if c.tiled[ti].win_id == w.win_id {
-                rx = c.tiled[ti].frame.x
-                ry = c.tiled[ti].frame.y
-                rw = c.tiled[ti].frame.w
-                rh = c.tiled[ti].frame.h
-                break
-            }
+    if !w.floating || w.fullscreen {
+        if c.place_of(w.win_id) is .Some(r) {
+            // A full-screen window's border is outside the screen
+            let b = if w.fullscreen && w.fullscreen_mode != 1u32 { c.config.palette.border_size } else { 0i32 }
+            rx = r.x + b
+            ry = r.y + b
+            rw = r.w - b * 2i32
+            rh = r.h - b * 2i32
         }
     }
     // `rect`s are relative to the monitor
@@ -4376,7 +4472,7 @@ priv fn Compositor.handle_single_ipc(
         let cur_ws = c.ws_idx().to_u32()
         for i in 0..c.windows.len() {
             let w = c.windows[i]
-            if w.floating && !w.minimized && (w.workspace == cur_ws || (w.pinned && c.here(w.monitor_id))) {
+            if c.floats_on(w, cur_ws) {
                 let r = w.float_rect
                 if hx >= r.x && hx < r.x + r.w && hy >= r.y && hy < r.y + r.h {
                     return "{\"hit\":true,\"kind\":\"floating\",\"id\":${w.win_id},\"focused\":${w.win_id == c.focused_win},\"x\":${r.x},\"y\":${r.y},\"w\":${r.w},\"h\":${r.h}}"
@@ -4859,6 +4955,7 @@ priv fn Compositor.swap_monitor(mut c: Compositor, idx: u64) {
         c.monitors[old].stale = c.bg_dirty
         c.monitors[old].fb = std.mem.replace(mut c.fb, Vec.new())
         c.monitors[old].tiled = std.mem.replace(mut c.tiled, Vec.new())
+        c.monitors[old].behind = std.mem.replace(mut c.behind, Vec.new())
     }
     c.focused_monitor = idx
     c.active_workspace = c.monitors[idx].active_ws
@@ -4870,6 +4967,7 @@ priv fn Compositor.swap_monitor(mut c: Compositor, idx: u64) {
     c.bg_dirty = c.monitors[idx].stale
     c.fb = std.mem.replace(mut c.monitors[idx].fb, Vec.new())
     c.tiled = std.mem.replace(mut c.monitors[idx].tiled, Vec.new())
+    c.behind = std.mem.replace(mut c.monitors[idx].behind, Vec.new())
     c.session_lock.lock_surface_id = c.lock_surface_on(c.monitors[idx].id)
     c.drm_handle = c.monitors[idx].drm_handle
 }
@@ -4955,7 +5053,7 @@ pub fn Compositor.add_monitor(mut c: Compositor, mut srv: osmund_wm.wl_server.Wl
         id: mid, name: spec.name.clone(), desc: desc.clone(), x: at.0, y: at.1, width: spec.width, height: spec.height
         refresh_mhz: spec.refresh_mhz, scale_120: spec.scale_120, transform: 0i32
         active_ws: ws, prev_ws: 1u32, special_visible: false, special_active: "scratchpad", special_ws_name: ""
-        fb: Vec.new(), tiled: Vec.new(), stale: true, drawn: false, drm_handle: spec.drm_handle
+        fb: Vec.new(), tiled: Vec.new(), behind: Vec.new(), stale: true, drawn: false, drm_handle: spec.drm_handle
         panel_w: spec.width, panel_h: spec.height, good: osmund_wm_core.screen_damage.Area.of(0i32, 0i32, 0i32, 0i32), cut_x: 0i32, cut_y: 0i32
         kept: Vec.new(), marked: false, clamped: false, mask: true, touch_works: false
         reserved_l: 0i32, reserved_t: 0i32, reserved_r: 0i32, reserved_b: 0i32
@@ -5385,14 +5483,11 @@ pub fn Compositor.run_dispatcher(
         return "ok"
     }
     if disp == "fullscreen" {
-        if c.focused_win != 0u32 {
-            if c.find_window_meta(c.focused_win) is .Some(mi) {
-                c.windows[mi].fullscreen = !c.windows[mi].fullscreen
-                c.windows[mi].fullscreen_mode = if c.windows[mi].fullscreen { 2u32 } else { 0u32 }
-                c.apply_layout_to_clients(mut srv)
-                let fs_n = if c.windows[mi].fullscreen { 1u32 } else { 0u32 }
-                ipc.broadcast_event(osmund_wm_core.plugin_host.evt_fullscreen(fs_n))
-            }
+        // 0 or nothing: full screen; 1: maximised, beside the panels and with its gaps
+        let mode = if arg.trim().starts_with("1") { 1u32 } else { 2u32 }
+        if c.find_window_meta(c.focused_win) is .Some(mi) {
+            let now = if c.windows[mi].fullscreen { if c.windows[mi].fullscreen_mode == 1u32 { 1u32 } else { 2u32 } } else { 0u32 }
+            c.set_fullscreen(mut srv, mut ipc, mi, if now == mode { 0u32 } else { mode })
         }
         return "ok"
     }
@@ -5884,18 +5979,9 @@ pub fn Compositor.run_dispatcher(
         return "ok"
     }
     if disp == "focuswindow" {
-        if arg.starts_with("address:0x") {
-            let wid = (std.num.parse_u64(arg[10u64..arg.len()]) ?? 0u64).to_u32()
-            c.focus_window_id(mut srv, mut ipc, wid)
-        } else if arg.starts_with("class:") {
-            let pat = arg[6u64..arg.len()].trim()
-            for i in 0..c.windows.len() {
-                if osmund_wm_core.regex.regex_match(pat, c.windows[i].app_id) {
-                    c.focus_window_id(mut srv, mut ipc, c.windows[i].win_id)
-                    break
-                }
-            }
-        }
+        let wid = c.find_window(arg)
+        if wid == 0u32 { return "No such window found" }
+        c.focus_window_id(mut srv, mut ipc, wid)
         return "ok"
     }
     if disp == "focusmonitor" {
@@ -6110,9 +6196,7 @@ pub fn Compositor.run_dispatcher(
                 } else if prop == "pin" {
                     c.windows[mi].pinned = truthy
                 } else if prop == "fullscreen" {
-                    c.windows[mi].fullscreen = truthy
-                    c.windows[mi].fullscreen_mode = if truthy { 2u32 } else { 0u32 }
-                    c.apply_layout_to_clients(mut srv)
+                    c.set_fullscreen(mut srv, mut ipc, mi, if truthy { 2u32 } else { 0u32 })
                 }
                 c.bg_dirty = true
                 c.damage_dirty = true
@@ -6146,10 +6230,7 @@ pub fn Compositor.run_dispatcher(
             let internal_st = if parts.len() >= 1u64 { (std.num.parse_i64(parts[0u64].trim()) ?? 0i64).to_i32() } else { 0i32 }
             if c.find_window_meta(c.focused_win) is .Some(mi) {
                 let mode = if internal_st < 0i32 { c.windows[mi].fullscreen_mode } else { std.num.clamp(internal_st, 0i32, 3i32).to_u32() }
-                c.windows[mi].fullscreen_mode = mode
-                c.windows[mi].fullscreen = mode > 0u32
-                c.apply_layout_to_clients(mut srv)
-                ipc.broadcast_event(osmund_wm_core.plugin_host.evt_fullscreen(if c.windows[mi].fullscreen { 1u32 } else { 0u32 }))
+                c.set_fullscreen(mut srv, mut ipc, mi, mode)
             }
         }
         return "ok"

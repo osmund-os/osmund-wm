@@ -343,6 +343,8 @@ def main() -> int:
             check("nothing opened while locked shows above it, not even an overlay", got == {first: "505080", "RIGHT-1": "805050"}, got)
             over.s.close()
             time.sleep(0.1)
+            do(f"focusmonitor {first}")
+            do("workspace 8")
             lock.s.close()
             time.sleep(0.2)
             got = {n: colour(n)[-6:] for n in (first, "RIGHT-1")}
