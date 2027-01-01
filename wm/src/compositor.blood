@@ -67,9 +67,13 @@ pub struct Monitor {
     special_active: str
     pub special_ws_name: str
     /// Its picture, where its tiled windows are, and whether the picture is out of date. In `Compositor` while current.
-    fb: Vec<u32>
+    pub fb: Vec<u32>
     tiled: Vec<osmund_wm_core.layout.TiledRect>
     stale: bool
+    /// It has a new picture to show.
+    pub drawn: bool
+    /// The real screen it is on, -1 for a virtual one.
+    pub drm_handle: i32
     pub reserved_l: i32
     pub reserved_t: i32
     pub reserved_r: i32
@@ -77,6 +81,14 @@ pub struct Monitor {
     pub dpms: bool
     pub vrr: bool
     pub focused: bool
+}
+
+priv struct AwayMonitor {
+    name: str
+    x: i32
+    y: i32
+    shown: u32
+    workspaces: Vec<u32>
 }
 
 @derive(Copy)
@@ -259,6 +271,8 @@ pub struct Compositor {
     pub global_shortcuts: Vec<str>
     pub notifications: Vec<str>
     pub next_monitor_id: u32
+    /// What was on monitors that have gone, to be put back if they return.
+    away: Vec<AwayMonitor>
     pub telemetry: FrameTelemetry
 }
 
@@ -325,6 +339,8 @@ pub fn Compositor.new(
         fb: Vec.new()
         tiled: Vec.new()
         stale: true
+        drawn: false
+        drm_handle: -1i32
         reserved_l: 0i32
         reserved_t: 0i32
         reserved_r: 0i32
@@ -421,6 +437,7 @@ pub fn Compositor.new(
         global_shortcuts: Vec.new()
         notifications: Vec.new()
         next_monitor_id: 1u32
+        away: Vec.new()
         telemetry: FrameTelemetry.new()
     }
 }
@@ -451,6 +468,8 @@ pub fn Compositor.add_virtual_outputs(mut c: Compositor, total_count: u32) {
             fb: Vec.new()
             tiled: Vec.new()
             stale: true
+            drawn: false
+            drm_handle: -1i32
             reserved_l: 0i32
             reserved_t: 0i32
             reserved_r: 0i32
@@ -505,10 +524,11 @@ pub fn Compositor.apply_gamma_kelvin(
         g_lut[iu] = osmund_wm_core.dmabuf.gamma_lut_entry(i, 256u32, mults.g_q16)
         b_lut[iu] = osmund_wm_core.dmabuf.gamma_lut_entry(i, 256u32, mults.b_q16)
     }
-    if c.drm_handle >= 0i32 {
-        return osmund_wm.os_unix.PosixScm.drm_set_gamma(c.drm_handle, r_lut, g_lut, b_lut) != 0u32
+    let ok = true
+    for i in 0..c.monitors.len() {
+        if c.monitors[i].drm_handle >= 0i32 && osmund_wm.os_unix.PosixScm.drm_set_gamma(c.monitors[i].drm_handle, r_lut, g_lut, b_lut) == 0u32 { ok = false }
     }
-    true
+    ok
 }
 
 priv fn Compositor.notify_user_activity(
@@ -543,26 +563,29 @@ pub fn Compositor.set_screen(
     mut c: Compositor,
     mut srv: osmund_wm.wl_server.WlServer,
     mut ipc: osmund_wm.hypr_ipc.IpcServer,
+    idx: u64,
     name: str,
     width: i32,
     height: i32,
     refresh_mhz: i32,
 ) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
-    c.enter_monitor(0u64)
-    let old = c.monitors[0u64].name.clone()
+    let back = c.focused_monitor
+    c.enter_monitor(idx)
+    let old = c.monitors[idx].name.clone()
     let (lw, lh) = (c.logical_width(), c.logical_height())
     let scale = scale_for(c.config.monitors, name, c.default_scale_120)
     c.width = width
     c.height = height
-    c.monitors[0u64].name = name.clone()
-    c.monitors[0u64].width = width
-    c.monitors[0u64].height = height
-    c.monitors[0u64].refresh_mhz = refresh_mhz
-    c.monitors[0u64].scale_120 = scale
+    c.monitors[idx].name = name.clone()
+    c.monitors[idx].width = width
+    c.monitors[idx].height = height
+    c.monitors[idx].refresh_mhz = refresh_mhz
+    c.monitors[idx].scale_120 = scale
     c.publish_screens(mut srv)
     let (nw, nh) = (c.logical_width(), c.logical_height())
     // Floating windows keep their place relative to the screen, and stay reachable on a smaller one
     for i in 0..c.windows.len() {
+        if c.windows[i].monitor_id != c.monitors[idx].id { continue }
         let r = c.windows[i].float_rect
         if r.w <= 0i32 || r.h <= 0i32 { continue }
         let w = std.num.min(r.w, nw)
@@ -578,10 +601,11 @@ pub fn Compositor.set_screen(
     c.apply_layout_to_clients(mut srv)
     c.bg_dirty = true
     c.damage_dirty = true
+    if back != idx { c.focus_monitor(mut srv, mut ipc, back) }
     if old != name {
         ipc.broadcast_event("monitorremoved>>$old")
         ipc.broadcast_event("monitoradded>>$name")
-        ipc.broadcast_event("monitoraddedv2>>${c.monitors[0u64].id},$name,${c.monitors[0u64].desc}")
+        ipc.broadcast_event("monitoraddedv2>>${c.monitors[idx].id},$name,${c.monitors[idx].desc}")
         ipc.broadcast_event("focusedmon>>$name,${c.active_workspace}")
     }
 }
@@ -595,9 +619,17 @@ priv fn moved_along(pos: i32, len: i32, from: i32, new_len: i32, to: i32) -> i32
 
 /// Switches the screen on or off. The main loop then switches the hardware. Whatever was being touched or held is let go
 /// first: with the screen off, nobody can see what a tap would do, so none reach an app.
-pub fn Compositor.set_dpms(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, mut ipc: osmund_wm.hypr_ipc.IpcServer, on: bool) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
-    for mi in 0..c.monitors.len() { c.monitors[mi].dpms = on }
-    if c.dpms_on == on { return }
+pub fn Compositor.set_dpms(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, mut ipc: osmund_wm.hypr_ipc.IpcServer, on: bool, only: Option<u64>) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    for mi in 0..c.monitors.len() {
+        if only is .Some(k) && k != mi { continue }
+        if c.monitors[mi].dpms != on { c.monitors[mi].stale = true }
+        c.monitors[mi].dpms = on
+    }
+    c.bg_dirty = true
+    c.damage_dirty = true
+    let any = false
+    for mi in 0..c.monitors.len() { if c.monitors[mi].dpms { any = true } }
+    if c.dpms_on == any { return }
     if !on {
         c.handle_backend_event(mut srv, mut ipc, .TouchCancel)
         while c.buttons_down.len() > 0u64 {
@@ -1660,10 +1692,10 @@ pub fn Compositor.handle_backend_event(
         if pointing || touching {
             // Counts as activity, which is how an idle daemon knows to switch the screen back on
             c.notify_user_activity(mut srv, std.perf.now_ns())
-            if c.config.mouse_enables_dpms && pointing { c.set_dpms(mut srv, mut ipc, true) }
+            if c.config.mouse_enables_dpms && pointing { c.set_dpms(mut srv, mut ipc, true, .None) }
             return
         }
-        if c.config.key_enables_dpms && ev is .Key { pressed: true, .. } { c.set_dpms(mut srv, mut ipc, true) }
+        if c.config.key_enables_dpms && ev is .Key { pressed: true, .. } { c.set_dpms(mut srv, mut ipc, true, .None) }
     }
     if ev is .PointerButton { button, pressed } {
         let i = 0u64
@@ -2712,8 +2744,8 @@ pub fn Compositor.handle_wl_action(
             c.ime.serial += 1u32
         }
         .GammaLutApplied => {
-            if c.drm_handle >= 0i32 {
-                let _ = osmund_wm.os_unix.PosixScm.drm_set_gamma(c.drm_handle, srv.gamma_r, srv.gamma_g, srv.gamma_b)
+            for i in 0..c.monitors.len() {
+                if c.monitors[i].drm_handle >= 0i32 { let _ = osmund_wm.os_unix.PosixScm.drm_set_gamma(c.monitors[i].drm_handle, srv.gamma_r, srv.gamma_g, srv.gamma_b) }
             }
         }
         .VirtualKey { keycode, pressed, keymap, standard } => {
@@ -2743,7 +2775,7 @@ pub fn Compositor.handle_wl_action(
                 c.handle_backend_event(mut srv, mut ipc, .PointerMotionRel { dx: dx, dy: dy })
             }
         }
-        .SetOutputPower { on } => { c.set_dpms(mut srv, mut ipc, on) }
+        .SetOutputPower { on } => { c.set_dpms(mut srv, mut ipc, on, .None) }
         .VirtualPointerButton { button, pressed } => {
             c.handle_backend_event(mut srv, mut ipc, .PointerButton { button: button, pressed: pressed })
         }
@@ -3307,7 +3339,7 @@ pub fn Compositor.composite_and_present(mut c: Compositor, mut srv: osmund_wm.wl
         let all = std.mem.replace(mut c.dirty_list, Vec.new())
         let everything = c.session_lock.is_locked() || c.anim.has_active()
         for i in 0..c.monitors.len() {
-            if i == back { continue }
+            if i == back || !c.monitors[i].dpms { continue }
             c.dirty_list.clear()
             for d in 0..all.len() { if c.dirty_monitor(all[d].win_id) == i { c.dirty_list.push(all[d]) } }
             if !everything && !c.monitors[i].stale && c.dirty_list.is_empty() { continue }
@@ -3318,11 +3350,19 @@ pub fn Compositor.composite_and_present(mut c: Compositor, mut srv: osmund_wm.wl
             c.sync_fb()
             c.unfocused_pass = false
             c.swap_monitor(back)
+            c.monitors[i].drawn = true
         }
         c.focused_win = focus
         c.dirty_list.clear()
         for d in 0..all.len() { if c.dirty_monitor(all[d].win_id) == back { c.dirty_list.push(all[d]) } }
+        if !c.bg_dirty && !everything && c.dirty_list.is_empty() {
+            // Only others changed
+            srv.fire_frame_callbacks((std.perf.now_ns() / 1_000_000u64).to_u32())
+            c.damage_dirty = false
+            return
+        }
     }
+    c.monitors[c.focused_monitor].drawn = true
     c.draw_monitor(mut srv)
 }
 
@@ -4089,54 +4129,13 @@ priv fn Compositor.handle_single_ipc(
             raw_arg
         }
         let spec = osmund_wm_core.dmabuf.parse_monitor_rule(rule_str)
-        let mid = c.next_monitor_id
-        c.next_monitor_id += 1u32
-        let mname = if spec.name.is_empty() { "HEADLESS-${mid + 1u32}" } else { spec.name.clone() }
-        let mx = spec.x
-        let my = spec.y
-        if spec.auto_pos {
-            let max_x = 0i32
-            for mi in 0..c.monitors.len() {
-                let rx = c.monitors[mi].x + unscale_px(c.monitors[mi].width, c.monitors[mi].scale_120)
-                if rx > max_x { max_x = rx }
-            }
-            mx = max_x
-            my = 0i32
-        }
-        let mdesc = "osmund-wm-virtual-$mname"
-        c.monitors.push(Monitor {
-            id: mid
-            name: mname.clone()
-            desc: mdesc.clone()
-            x: mx
-            y: my
-            width: spec.width
-            height: spec.height
-            refresh_mhz: spec.refresh_mhz.to_i32()
-            scale_120: spec.scale_120
-            transform: spec.transform.to_i32()
-            active_ws: c.spare_workspace(c.focused_monitor, 0u32)
-            prev_ws: 1u32
-            special_visible: false
-            special_active: "scratchpad"
-            special_ws_name: ""
-            fb: Vec.new()
-            tiled: Vec.new()
-            stale: true
-            reserved_l: 0i32
-            reserved_t: 0i32
-            reserved_r: 0i32
-            reserved_b: 0i32
-            dpms: c.dpms_on
-            vrr: spec.vrr > 0u32 || c.config.vrr > 0i32
-            focused: false
+        let mname = if spec.name.is_empty() { "HEADLESS-${c.next_monitor_id + 1u32}" } else { spec.name.clone() }
+        let idx = c.add_monitor(mut srv, mut ipc, MonitorSpec {
+            name: mname, width: spec.width, height: spec.height, refresh_mhz: spec.refresh_mhz.to_i32(), scale_120: spec.scale_120
+            at: if spec.auto_pos { .None } else { .Some((spec.x, spec.y)) }, drm_handle: -1i32
         })
-        c.ws_monitor[c.monitors[c.monitors.len() - 1u64].active_ws.to_u64()] = mid + 1u32
-        ipc.broadcast_event(osmund_wm_core.plugin_host.evt_monitor_added_v2(mid, mname, mdesc))
-        c.publish_screens(mut srv)
-        c.log_event("output created: $mname (${spec.width}x${spec.height})")
-        c.bg_dirty = true
-        c.damage_dirty = true
+        c.monitors[idx].transform = spec.transform.to_i32()
+        c.monitors[idx].vrr = spec.vrr > 0u32 || c.config.vrr > 0i32
         return "ok"
     }
 
@@ -4145,35 +4144,7 @@ priv fn Compositor.handle_single_ipc(
         if c.monitors.len() <= 1u64 { return "err: cannot remove last monitor" }
         for mi in 0..c.monitors.len() {
             if c.monitors[mi].name == target_nm {
-                // Its workspaces and panels move to one that stays
-                let gone = c.monitors[mi].id
-                if c.focused_monitor == mi { c.focus_monitor(mut srv, mut ipc, if mi == 0u64 { 1u64 } else { 0u64 }) }
-                let stay = c.monitors[c.focused_monitor].id
-                let _ = try { let _ = c.monitors.remove(mi)?; true } catch { _ => false }
-                if c.focused_monitor > mi { c.focused_monitor -= 1u64 }
-                for w in 0..16u64 { if c.ws_monitor[w] == gone + 1u32 { c.ws_monitor[w] = stay + 1u32 } }
-                // A panel made for this monitor closes with it, as its app may open one per monitor. Others move along.
-                let li = 0u64
-                while li < c.layers.len() {
-                    if c.layers[li].monitor_id != gone {
-                        li += 1u64
-                    } else if c.layers[li].tied {
-                        srv.close_layer(c.layers[li].win_id)
-                        let _ = try { let _ = c.layers.remove(li)?; true } catch { _ => false }
-                    } else {
-                        c.layers[li].monitor_id = stay
-                        srv.notify_win_output_scale(c.layers[li].win_id, stay, c.monitors[c.focused_monitor].scale_120)
-                        li += 1u64
-                    }
-                }
-                for pi in 0..c.popups.len() { if c.popups[pi].monitor_id == gone { c.popups[pi].monitor_id = stay } }
-                c.publish_screens(mut srv)
-                c.recompute_layers()
-                c.after_workspaces_moved(mut srv)
-                ipc.broadcast_event(osmund_wm_core.plugin_host.evt_monitor_removed(target_nm))
-                c.log_event("output removed: $target_nm")
-                c.bg_dirty = true
-                c.damage_dirty = true
+                c.remove_monitor(mut srv, mut ipc, mi)
                 return "ok"
             }
         }
@@ -4505,6 +4476,7 @@ priv fn Compositor.swap_monitor(mut c: Compositor, idx: u64) {
     c.fb = std.mem.replace(mut c.monitors[idx].fb, Vec.new())
     c.tiled = std.mem.replace(mut c.monitors[idx].tiled, Vec.new())
     c.session_lock.lock_surface_id = c.lock_surface_on(c.monitors[idx].id)
+    c.drm_handle = c.monitors[idx].drm_handle
 }
 
 priv fn Compositor.lock_surface_on(c: Compositor, monitor_id: u32) -> u32 {
@@ -4537,6 +4509,192 @@ priv fn Compositor.enter_monitor(mut c: Compositor, idx: u64) {
     c.focused_win = c.ws_focused[c.ws_idx()]
     c.ws_monitor[c.active_workspace.to_u64()] = c.monitors[idx].id + 1u32
     c.layout_dirty = true
+    c.bg_dirty = true
+    c.damage_dirty = true
+}
+
+pub struct MonitorSpec {
+    name: str
+    width: i32
+    height: i32
+    refresh_mhz: i32
+    scale_120: u32
+    at: Option<(i32, i32)>          // .None = where it was before, else beside the others
+    drm_handle: i32
+}
+
+priv fn Compositor.forget_away(mut c: Compositor, name: str) {
+    let i = 0u64
+    while i < c.away.len() {
+        if c.away[i].name == name { let _ = try { let _ = c.away.remove(i)?; true } catch { _ => false } } else { i += 1u64 }
+    }
+}
+
+/// Adds a monitor. One that was here before gets its place and its workspaces back. Returns its index.
+pub fn Compositor.add_monitor(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, mut ipc: osmund_wm.hypr_ipc.IpcServer, spec: MonitorSpec) -> u64 needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    let mid = c.next_monitor_id
+    c.next_monitor_id += 1u32
+    let (w, h) = (unscale_px(spec.width, spec.scale_120), unscale_px(spec.height, spec.scale_120))
+    let before: Option<u64> = loop (i: u64 = 0u64) {
+        if i >= c.away.len() { break .None }
+        if c.away[i].name == spec.name { break .Some(i) }
+        continue(i + 1u64)
+    }
+    let beside = 0i32
+    for i in 0..c.monitors.len() { beside = std.num.max(beside, c.monitors[i].x + unscale_px(c.monitors[i].width, c.monitors[i].scale_120)) }
+    let at = (beside, 0i32)
+    if spec.at is .Some(p) {
+        at = p
+    } else if before is .Some(k) {
+        let free = true
+        for i in 0..c.monitors.len() {
+            let m = c.monitors[i]
+            let (mw, mh) = (unscale_px(m.width, m.scale_120), unscale_px(m.height, m.scale_120))
+            if c.away[k].x < m.x + mw && m.x < c.away[k].x + w && c.away[k].y < m.y + mh && m.y < c.away[k].y + h { free = false }
+        }
+        if free { at = (c.away[k].x, c.away[k].y) }
+    }
+    let desc = "osmund-wm-${spec.name}"
+    let ws = c.spare_workspace(c.focused_monitor, 0u32)
+    c.monitors.push(Monitor {
+        id: mid, name: spec.name.clone(), desc: desc.clone(), x: at.0, y: at.1, width: spec.width, height: spec.height
+        refresh_mhz: spec.refresh_mhz, scale_120: spec.scale_120, transform: 0i32
+        active_ws: ws, prev_ws: 1u32, special_visible: false, special_active: "scratchpad", special_ws_name: ""
+        fb: Vec.new(), tiled: Vec.new(), stale: true, drawn: false, drm_handle: spec.drm_handle
+        reserved_l: 0i32, reserved_t: 0i32, reserved_r: 0i32, reserved_b: 0i32
+        dpms: c.dpms_on, vrr: c.config.vrr > 0i32, focused: false
+    })
+    let idx = c.monitors.len() - 1u64
+    c.ws_monitor[ws.to_u64()] = mid + 1u32
+    c.publish_screens(mut srv)
+    ipc.broadcast_event("monitoradded>>${spec.name}")
+    ipc.broadcast_event(osmund_wm_core.plugin_host.evt_monitor_added_v2(mid, spec.name, desc))
+    c.log_event("monitor added: ${spec.name} (${spec.width}x${spec.height})")
+    if before is .Some(k) {
+        let shown = c.away[k].shown
+        for i in 0..c.away[k].workspaces.len() {
+            let w = c.away[k].workspaces[i]
+            if c.ws_occupied(w) { c.ws_monitor[w.to_u64()] = mid + 1u32 }
+        }
+        // What it showed comes back into view, and leaves the monitor that took it in
+        if c.ws_occupied(shown) {
+            let used = false
+            if c.shown_on(shown) is .Some(s) {
+                used = s == c.focused_monitor
+                c.show_workspace(s, c.spare_workspace(s, shown))
+            }
+            c.show_workspace(idx, shown)
+            if used { c.focus_monitor(mut srv, mut ipc, idx) }
+        }
+        c.forget_away(spec.name)
+    }
+    c.recompute_layers()
+    c.after_workspaces_moved(mut srv)
+    c.bg_dirty = true
+    c.damage_dirty = true
+    idx
+}
+
+/// Removes a monitor, but never the last one. Its windows and panels move to one that stays.
+pub fn Compositor.remove_monitor(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, mut ipc: osmund_wm.hypr_ipc.IpcServer, mi: u64) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    if c.monitors.len() < 2u64 || mi >= c.monitors.len() { return }
+    // Its workspaces and panels move to one that stays
+    let gone = c.monitors[mi].id
+    let name = c.monitors[mi].name.clone()
+    let kept: Vec<u32> = Vec.new()
+    for ws in 1..11u32 { if c.ws_monitor[ws.to_u64()] == gone + 1u32 && c.ws_occupied(ws) { kept.push(ws) } }
+    let shown = if c.focused_monitor == mi { c.active_workspace } else { c.monitors[mi].active_ws }
+    let had_focus = c.focused_monitor == mi
+    c.forget_away(name)
+    c.away.push(AwayMonitor { name: name.clone(), x: c.monitors[mi].x, y: c.monitors[mi].y, shown: shown, workspaces: move kept })
+    if c.focused_monitor == mi { c.focus_monitor(mut srv, mut ipc, if mi == 0u64 { 1u64 } else { 0u64 }) }
+    let stay = c.monitors[c.focused_monitor].id
+    let _ = try { let _ = c.monitors.remove(mi)?; true } catch { _ => false }
+    if c.focused_monitor > mi { c.focused_monitor -= 1u64 }
+    for w in 0..16u64 { if c.ws_monitor[w] == gone + 1u32 { c.ws_monitor[w] = stay + 1u32 } }
+    // What was in use stays in view, unless that would hide something
+    if had_focus && c.ws_occupied(shown) && !c.ws_occupied(c.active_workspace) { c.show_workspace(c.focused_monitor, shown) }
+    // A panel made for this monitor closes with it, as its app may open one per monitor. Others move along.
+    let li = 0u64
+    while li < c.layers.len() {
+        if c.layers[li].monitor_id != gone {
+            li += 1u64
+        } else if c.layers[li].tied {
+            srv.close_layer(c.layers[li].win_id)
+            let _ = try { let _ = c.layers.remove(li)?; true } catch { _ => false }
+        } else {
+            c.layers[li].monitor_id = stay
+            srv.notify_win_output_scale(c.layers[li].win_id, stay, c.monitors[c.focused_monitor].scale_120)
+            li += 1u64
+        }
+    }
+    for pi in 0..c.popups.len() { if c.popups[pi].monitor_id == gone { c.popups[pi].monitor_id = stay } }
+    c.publish_screens(mut srv)
+    c.recompute_layers()
+    c.after_workspaces_moved(mut srv)
+    ipc.broadcast_event(osmund_wm_core.plugin_host.evt_monitor_removed(name))
+    c.log_event("output removed: $name")
+    c.bg_dirty = true
+    c.damage_dirty = true
+}
+
+/// Makes the monitors match the real screens in use. With none left, the last monitor stays as it was, unseen, until a
+/// screen is connected again.
+pub fn Compositor.match_outputs(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, mut ipc: osmund_wm.hypr_ipc.IpcServer, outputs: [osmund_wm.backend.OutputInfo]) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    if outputs.is_empty() {
+        let i = 0u64
+        while i < c.monitors.len() {
+            let real = c.monitors[i].drm_handle >= 0i32
+            let others = 0u64
+            for k in 0..c.monitors.len() { if k != i && c.monitors[k].drm_handle >= 0i32 { others += 1u64 } }
+            if real && others > 0u64 { c.remove_monitor(mut srv, mut ipc, i) } else { i += 1u64 }
+        }
+        for k in 0..c.monitors.len() { c.monitors[k].drm_handle = -2i32 }
+        c.drm_handle = -2i32
+        return
+    }
+    // New ones first, so that there is somewhere to go when the old ones are removed
+    for i in 0..outputs.len() {
+        let o = outputs[i]
+        let rule: Option<u64> = loop (k: u64 = 0u64) {
+            if k >= c.config.monitors.len() { break .None }
+            if c.config.monitors[k].name == o.name { break .Some(k) }
+            continue(k + 1u64)
+        }
+        let known: Option<u64> = loop (k: u64 = 0u64) {
+            if k >= c.monitors.len() { break .None }
+            if c.monitors[k].name == o.name { break .Some(k) }
+            continue(k + 1u64)
+        }
+        let unseen: Option<u64> = loop (k: u64 = 0u64) {
+            if k >= c.monitors.len() { break .None }
+            if c.monitors[k].drm_handle == -2i32 { break .Some(k) }
+            continue(k + 1u64)
+        }
+        if known is .Some(k) {
+            c.monitors[k].drm_handle = o.handle
+            if c.monitors[k].width != o.width || c.monitors[k].height != o.height { c.set_screen(mut srv, mut ipc, k, o.name, o.width, o.height, o.refresh_mhz) }
+            c.monitors[k].stale = true
+        } else if unseen is .Some(k) {
+            c.monitors[k].drm_handle = o.handle
+            c.forget_away(o.name)
+            c.set_screen(mut srv, mut ipc, k, o.name, o.width, o.height, o.refresh_mhz)
+        } else {
+            let at: Option<(i32, i32)> = .None
+            if rule is .Some(k) { if !c.config.monitors[k].auto_pos { at = .Some((c.config.monitors[k].x, c.config.monitors[k].y)) } }
+            let _ = c.add_monitor(mut srv, mut ipc, MonitorSpec {
+                name: o.name.clone(), width: o.width, height: o.height, refresh_mhz: o.refresh_mhz
+                scale_120: scale_for(c.config.monitors, o.name, c.default_scale_120), at: at, drm_handle: o.handle
+            })
+        }
+    }
+    let i = 0u64
+    while i < c.monitors.len() {
+        let there = c.monitors[i].drm_handle == -1i32
+        for k in 0..outputs.len() { if outputs[k].name == c.monitors[i].name { there = true } }
+        if there { i += 1u64 } else { c.remove_monitor(mut srv, mut ipc, i) }
+    }
+    c.drm_handle = c.monitors[c.focused_monitor].drm_handle
     c.bg_dirty = true
     c.damage_dirty = true
 }
@@ -5612,15 +5770,10 @@ pub fn Compositor.run_dispatcher(
         let parts = arg.trim().split(" ")
         let op = if parts.len() >= 1u64 { parts[0u64].trim() } else { "toggle" }
         let mon_filter = if parts.len() >= 2u64 { parts[1u64].trim() } else { "" }
-        let known = mon_filter.is_empty()
-        for mi in 0..c.monitors.len() { if c.monitors[mi].name == mon_filter { known = true } }
-        if !known { return "no such monitor" }
-        let want_on = if op == "on" { true } else if op == "off" { false } else { !c.dpms_on }
-        if mon_filter.is_empty() || c.monitors[0u64].name == mon_filter {
-            c.set_dpms(mut srv, mut ipc, want_on)
-        } else {
-            for mi in 0..c.monitors.len() { if c.monitors[mi].name == mon_filter { c.monitors[mi].dpms = want_on } }
-        }
+        let only: Option<u64> = if mon_filter.is_empty() { .None } else { c.find_monitor(mon_filter) }
+        if !mon_filter.is_empty() && only is .None { return "no such monitor" }
+        let now = if only is .Some(k) { c.monitors[k].dpms } else { c.dpms_on }
+        c.set_dpms(mut srv, mut ipc, if op == "on" { true } else if op == "off" { false } else { !now }, only)
         return "ok"
     }
     if disp == "renameworkspace" {
@@ -6940,7 +7093,7 @@ test "a mapped layer surface follows later size changes, and exclusive or clicke
 
 priv fn test_rule(name: str, scale: u32) -> osmund_wm_core.hypr_config.MonitorConfig {
     osmund_wm_core.hypr_config.MonitorConfig {
-        name: name.clone(), desc: "", width: 0i32, height: 0i32, refresh_mhz: 0i32, x: 0i32, y: 0i32, scale_120: scale, transform: 0i32, disabled: false
+        name: name.clone(), desc: "", width: 0i32, height: 0i32, refresh_mhz: 0i32, x: 0i32, y: 0i32, scale_120: scale, transform: 0i32, disabled: false, auto_pos: true
     }
 }
 

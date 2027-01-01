@@ -355,11 +355,12 @@ typedef struct {
     uint32_t saved_x, saved_y;
     struct drm_mode_modeinfo saved_mode;
     int has_saved;
-    uint32_t home_conn; /* the screen we started on: taken again whenever it is connected */
-    int dark;           /* no screen is connected */
+    uint32_t type, type_id;
 } DrmOutput;
 
-static DrmOutput g_drm[4];
+/* One per screen in use. All of them share the card's descriptor. */
+#define DRM_MAX 8
+static DrmOutput g_drm[DRM_MAX];
 
 static const char *drm_conn_type_name(uint32_t t) {
     switch (t) {
@@ -535,12 +536,14 @@ uint64_t osw_sys_drm_render_rdev(void) {
 uint32_t osw_sys_drm_off(int32_t handle);
 
 typedef struct {
-    uint32_t conn_id, crtc_id, type, type_id;
+    uint32_t conn_id, type, type_id;
+    uint32_t crtcs[32]; /* those that can drive it, the one that does now first */
+    int n_crtcs;
     struct drm_mode_modeinfo mode;
 } DrmScreen;
 
-/* The connected screens and, for each, a CRTC that can drive it. `crtc_now` is preferred when it fits. */
-static int drm_screens(int fd, uint32_t crtc_now, DrmScreen *out, int max) {
+/* The connected screens, and the CRTCs that can drive each. */
+static int drm_screens(int fd, DrmScreen *out, int max) {
     uint32_t conns[32], crtcs[32], encs[64];
     struct drm_mode_card_res res;
     memset(&res, 0, sizeof(res));
@@ -579,7 +582,7 @@ static int drm_screens(int fd, uint32_t crtc_now, DrmScreen *out, int max) {
             for (uint32_t m = 0; m < conn.count_modes; m++) {
                 if (modes[m].type & 8u /* DRM_MODE_TYPE_PREFERRED */) { o->mode = modes[m]; break; }
             }
-            uint32_t can = 0;
+            uint32_t can = 0, now = 0;
             for (uint32_t e = 0; e < conn.count_encoders; e++) {
                 struct drm_mode_get_encoder enc;
                 memset(&enc, 0, sizeof(enc));
@@ -587,16 +590,17 @@ static int drm_screens(int fd, uint32_t crtc_now, DrmScreen *out, int max) {
                 if (ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &enc) < 0) continue;
                 can |= enc.possible_crtcs;
                 /* The one already driving it needs no reshuffle */
-                if (enc.encoder_id == conn.encoder_id && enc.crtc_id && !o->crtc_id) o->crtc_id = enc.crtc_id;
+                if (enc.encoder_id == conn.encoder_id) now = enc.crtc_id;
             }
             for (uint32_t c = 0; c < res.count_crtcs; c++) {
-                if (!(can & (1u << c))) continue;
-                if (crtcs[c] == crtc_now) o->crtc_id = crtc_now;
-                if (!o->crtc_id) o->crtc_id = crtcs[c];
+                if ((can & (1u << c)) && crtcs[c] == now) o->crtcs[o->n_crtcs++] = now;
+            }
+            for (uint32_t c = 0; c < res.count_crtcs; c++) {
+                if ((can & (1u << c)) && crtcs[c] != now) o->crtcs[o->n_crtcs++] = crtcs[c];
             }
         }
         free(modes);
-        if (ok && o->crtc_id) n++;
+        if (ok && o->n_crtcs) n++;
     }
     return n;
 }
@@ -627,48 +631,33 @@ static int drm_light(DrmOutput *o) {
     return ioctl(o->fd, DRM_IOCTL_MODE_SETCRTC, &set) == 0;
 }
 
-/* Makes `s` the screen we draw on. The old buffers are gone afterwards, whatever the outcome. */
-static int drm_use(DrmOutput *o, const DrmScreen *s) {
-    drm_free_buffers(o);
+static int drm_crtc_taken(int fd, uint32_t crtc, const DrmOutput *except) {
+    for (int i = 0; i < DRM_MAX; i++) {
+        if (&g_drm[i] != except && g_drm[i].in_use && g_drm[i].fd == fd && g_drm[i].crtc_id == crtc) return 1;
+    }
+    return 0;
+}
+
+/* Lights screen `s` through output `o`, on a CRTC no other screen uses. */
+static int drm_use(DrmOutput *o, int fd, const DrmScreen *s) {
+    memset(o, 0, sizeof(*o));
+    o->fd = fd;
     o->conn_id = s->conn_id;
-    o->crtc_id = s->crtc_id;
+    o->type = s->type;
+    o->type_id = s->type_id;
     o->mode = s->mode;
-    o->front = 0;
     for (int b = 0; b < 2; b++) {
-        if (drm_create_dumb_fb(o->fd, o->mode.hdisplay, o->mode.vdisplay, &o->handle[b], &o->pitch[b], &o->size[b], &o->fb_id[b], &o->map[b]) < 0) {
+        if (drm_create_dumb_fb(fd, o->mode.hdisplay, o->mode.vdisplay, &o->handle[b], &o->pitch[b], &o->size[b], &o->fb_id[b], &o->map[b]) < 0) {
             drm_free_buffers(o);
             return 0;
         }
     }
-    if (drm_light(o)) return 1;
-    drm_free_buffers(o);
-    return 0;
-}
-
-static void drm_describe(const DrmScreen *s, int32_t *w, int32_t *h, int32_t *refresh_mhz, uint8_t *name, size_t cap, uint64_t *len) {
-    *w = (int32_t)s->mode.hdisplay;
-    *h = (int32_t)s->mode.vdisplay;
-    *refresh_mhz = (int32_t)(s->mode.vrefresh ? s->mode.vrefresh * 1000u : 60000u);
-    int n = snprintf((char *)name, cap, "%s-%u", drm_conn_type_name(s->type), s->type_id);
-    *len = (n > 0 && (size_t)n < cap) ? (uint64_t)n : 0;
-}
-
-/* Sets up the first usable screen on `fd` (a card opened by logind). On failure the caller keeps `fd`. */
-int32_t osw_sys_drm_open(int32_t fd, int32_t *out_w, int32_t *out_h, int32_t *out_refresh_mhz,
-                         uint8_t *name_buf, size_t name_cap, uint64_t *name_len) {
-    *name_len = 0;
-    int slot = 0;
-    while (slot < 4 && g_drm[slot].in_use) slot++;
-    if (slot == 4 || fd < 0) return -1;
-    DrmOutput *o = &g_drm[slot];
-    DrmScreen found[8];
-    int n = drm_screens(fd, 0, found, 8);
-    for (int i = 0; i < n; i++) {
-        memset(o, 0, sizeof(*o));
-        o->fd = fd;
+    for (int c = 0; c < s->n_crtcs; c++) {
+        if (drm_crtc_taken(fd, s->crtcs[c], o)) continue;
+        o->crtc_id = s->crtcs[c];
         struct drm_mode_crtc cur;
         memset(&cur, 0, sizeof(cur));
-        cur.crtc_id = found[i].crtc_id;
+        cur.crtc_id = o->crtc_id;
         if (ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &cur) == 0) {
             o->saved_fb_id = cur.fb_id;
             o->saved_x = cur.x;
@@ -676,58 +665,71 @@ int32_t osw_sys_drm_open(int32_t fd, int32_t *out_w, int32_t *out_h, int32_t *ou
             o->saved_mode = cur.mode;
             o->has_saved = 1;
         }
-        if (!drm_use(o, &found[i])) continue;
-        o->in_use = 1;
-        o->home_conn = o->conn_id;
-        drm_describe(&found[i], out_w, out_h, out_refresh_mhz, name_buf, name_cap, name_len);
-        return slot;
-    }
-    memset(o, 0, sizeof(*o));
-    return -1;
-}
-
-/* A cable was plugged in or pulled out. Stays on the present screen while it is there, moves to another when it goes, and
- * returns to the one we started on when that comes back.
- * 0 = nothing changed for us, 1 = now on the screen described, 2 = no screen is left. */
-uint32_t osw_sys_drm_replug(int32_t handle, int32_t *out_w, int32_t *out_h, int32_t *out_refresh_mhz,
-                            uint8_t *name_buf, size_t name_cap, uint64_t *name_len) {
-    *name_len = 0;
-    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use) return 0u;
-    DrmOutput *o = &g_drm[handle];
-    DrmScreen found[8];
-    int n = drm_screens(o->fd, o->crtc_id, found, 8), order[8], k = 0;
-    for (int pass = 0; pass < 3; pass++) {
-        for (int i = 0; i < n; i++) {
-            int rank = found[i].conn_id == o->home_conn ? 0 : found[i].conn_id == o->conn_id ? 1 : 2;
-            if (rank == pass) order[k++] = i;
+        if (drm_light(o)) {
+            o->in_use = 1;
+            return 1;
         }
     }
-    for (int i = 0; i < k; i++) {
-        const DrmScreen *s = &found[order[i]];
-        if (!o->dark && s->conn_id == o->conn_id && s->mode.hdisplay == o->mode.hdisplay && s->mode.vdisplay == o->mode.vdisplay && s->mode.clock == o->mode.clock) return 0u;
-        osw_sys_drm_off(handle);
-        o->has_saved = 0; /* that was for the first screen */
-        if (!drm_use(o, s)) { o->dark = 1; continue; }
-        o->dark = 0;
-        drm_describe(s, out_w, out_h, out_refresh_mhz, name_buf, name_cap, name_len);
-        return 1u;
+    drm_free_buffers(o);
+    return 0;
+}
+
+static void drm_drop(DrmOutput *o) {
+    osw_sys_drm_off((int32_t)(o - g_drm));
+    drm_free_buffers(o);
+    memset(o, 0, sizeof(*o));
+}
+
+/* Brings the outputs in line with the screens that are connected: drops those that have gone, lights new ones, and sets up
+ * again those whose best mode changed. Outputs keep their number while their screen stays. Returns 1 if anything changed. */
+uint32_t osw_sys_drm_sync(int32_t fd) {
+    DrmScreen found[DRM_MAX];
+    int n = drm_screens(fd, found, DRM_MAX);
+    uint32_t changed = 0;
+    for (int i = 0; i < DRM_MAX; i++) {
+        DrmOutput *o = &g_drm[i];
+        if (!o->in_use || o->fd != fd) continue;
+        const DrmScreen *s = NULL;
+        for (int k = 0; k < n; k++) if (found[k].conn_id == o->conn_id) s = &found[k];
+        if (s && s->mode.hdisplay == o->mode.hdisplay && s->mode.vdisplay == o->mode.vdisplay && s->mode.clock == o->mode.clock) continue;
+        drm_drop(o);
+        changed = 1u;
     }
-    if (o->dark) return 0u;
-    osw_sys_drm_off(handle);
-    o->dark = 1;
-    return 2u;
+    for (int k = 0; k < n; k++) {
+        DrmOutput *room = NULL;
+        int known = 0;
+        for (int i = 0; i < DRM_MAX; i++) {
+            if (g_drm[i].in_use && g_drm[i].fd == fd && g_drm[i].conn_id == found[k].conn_id) known = 1;
+            if (!g_drm[i].in_use && !room) room = &g_drm[i];
+        }
+        if (!known && room && drm_use(room, fd, &found[k])) changed = 1u;
+    }
+    return changed;
+}
+
+/* Describes output `i`. 0 = not in use. */
+uint32_t osw_sys_drm_info(int32_t i, int32_t *w, int32_t *h, int32_t *refresh_mhz, uint8_t *name, size_t cap, uint64_t *len) {
+    *len = 0;
+    if (i < 0 || i >= DRM_MAX || !g_drm[i].in_use) return 0u;
+    DrmOutput *o = &g_drm[i];
+    *w = (int32_t)o->mode.hdisplay;
+    *h = (int32_t)o->mode.vdisplay;
+    *refresh_mhz = (int32_t)(o->mode.vrefresh ? o->mode.vrefresh * 1000u : 60000u);
+    int n = snprintf((char *)name, cap, "%s-%u", drm_conn_type_name(o->type), o->type_id);
+    *len = (n > 0 && (size_t)n < cap) ? (uint64_t)n : 0;
+    return 1u;
 }
 
 /* Puts our picture back after another console or suspend: the CRTC may have been reprogrammed or switched off. */
 uint32_t osw_sys_drm_restore(int32_t handle) {
-    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use) return 0u;
-    return g_drm[handle].dark || drm_light(&g_drm[handle]) ? 1u : 0u;
+    if (handle < 0 || handle >= DRM_MAX || !g_drm[handle].in_use) return 0u;
+    return drm_light(&g_drm[handle]) ? 1u : 0u;
 }
 
 /* Switches the screen off: nothing drives it any more, so the panel and its backlight go off. osw_sys_drm_restore
  * switches it back on with the frame it last showed. */
 uint32_t osw_sys_drm_off(int32_t handle) {
-    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use) return 0u;
+    if (handle < 0 || handle >= DRM_MAX || !g_drm[handle].in_use) return 0u;
     struct drm_mode_crtc set;
     memset(&set, 0, sizeof(set));
     set.crtc_id = g_drm[handle].crtc_id;
@@ -736,7 +738,7 @@ uint32_t osw_sys_drm_off(int32_t handle) {
 
 uint32_t osw_sys_drm_present(int32_t handle, const uint32_t *pixels, size_t pixels_len,
                              uint32_t w, uint32_t h) {
-    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use || g_drm[handle].dark || !pixels) return 0u;
+    if (handle < 0 || handle >= DRM_MAX || !g_drm[handle].in_use || !pixels) return 0u;
     DrmOutput *o = &g_drm[handle];
     if ((uint64_t)w * (uint64_t)h > (uint64_t)pixels_len) return 0u;
     int back = 1 - o->front;
@@ -766,25 +768,29 @@ uint32_t osw_sys_drm_present(int32_t handle, const uint32_t *pixels, size_t pixe
     return 1u;
 }
 
-void osw_sys_drm_close(int32_t handle) {
-    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use) return;
-    DrmOutput *o = &g_drm[handle];
-    if (o->has_saved && o->saved_fb_id != 0) {
-        struct drm_mode_crtc set;
-        memset(&set, 0, sizeof(set));
-        set.crtc_id = o->crtc_id;
-        set.fb_id = o->saved_fb_id;
-        set.x = o->saved_x;
-        set.y = o->saved_y;
-        set.set_connectors_ptr = (uint64_t)(uintptr_t)&o->conn_id;
-        set.count_connectors = 1;
-        set.mode = o->saved_mode;
-        set.mode_valid = 1;
-        ioctl(o->fd, DRM_IOCTL_MODE_SETCRTC, &set);
+/* Gives every output of the card back as it was found, and closes the card. */
+void osw_sys_drm_close(int32_t fd) {
+    if (fd < 0) return;
+    for (int i = 0; i < DRM_MAX; i++) {
+        DrmOutput *o = &g_drm[i];
+        if (!o->in_use || o->fd != fd) continue;
+        if (o->has_saved && o->saved_fb_id != 0) {
+            struct drm_mode_crtc set;
+            memset(&set, 0, sizeof(set));
+            set.crtc_id = o->crtc_id;
+            set.fb_id = o->saved_fb_id;
+            set.x = o->saved_x;
+            set.y = o->saved_y;
+            set.set_connectors_ptr = (uint64_t)(uintptr_t)&o->conn_id;
+            set.count_connectors = 1;
+            set.mode = o->saved_mode;
+            set.mode_valid = 1;
+            ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &set);
+        }
+        drm_free_buffers(o);
+        memset(o, 0, sizeof(*o));
     }
-    drm_free_buffers(o);
-    close(o->fd);
-    memset(o, 0, sizeof(*o));
+    close(fd);
 }
 
 /* ============================================================================
@@ -897,7 +903,7 @@ int32_t osw_sys_exec_mcp(void) {
 uint32_t osw_sys_drm_set_gamma(int32_t handle, const uint16_t *r, size_t r_len,
                                const uint16_t *g, size_t g_len,
                                const uint16_t *b, size_t b_len) {
-    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use) return 0u;
+    if (handle < 0 || handle >= DRM_MAX || !g_drm[handle].in_use) return 0u;
     if (!r || !g || !b || r_len == 0 || r_len != g_len || r_len != b_len) return 0u;
     struct drm_mode_crtc_lut lut;
     memset(&lut, 0, sizeof(lut));
@@ -910,7 +916,7 @@ uint32_t osw_sys_drm_set_gamma(int32_t handle, const uint16_t *r, size_t r_len,
 }
 
 uint32_t osw_sys_drm_move_cursor(int32_t handle, int32_t x, int32_t y) {
-    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use) return 0u;
+    if (handle < 0 || handle >= DRM_MAX || !g_drm[handle].in_use) return 0u;
     struct drm_mode_cursor cur;
     memset(&cur, 0, sizeof(cur));
     cur.flags = DRM_MODE_CURSOR_MOVE;
@@ -922,7 +928,7 @@ uint32_t osw_sys_drm_move_cursor(int32_t handle, int32_t x, int32_t y) {
 
 uint32_t osw_sys_drm_scanout_dmabuf(int32_t handle, int32_t dmabuf_fd,
                                     uint32_t w, uint32_t h, uint32_t stride, uint32_t fourcc) {
-    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use || dmabuf_fd < 0) return 0u;
+    if (handle < 0 || handle >= DRM_MAX || !g_drm[handle].in_use || dmabuf_fd < 0) return 0u;
     DrmOutput *o = &g_drm[handle];
     struct drm_prime_handle prime;
     memset(&prime, 0, sizeof(prime));
