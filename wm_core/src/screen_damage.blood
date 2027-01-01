@@ -180,17 +180,14 @@ priv fn go_round(base: Area, zones: [Area], w: i32, h: i32, beside: bool, limits
         insert_at(mut order, at, i)
     }
     let gone: Vec<Area> = Vec.new()
-    let large: Vec<Area> = Vec.new()
     for k in 0..order.len() {
         let i = order[k]
         for q in 0..all[i].parts.len() {
             if beside && all[i].kind != .Spot { gone.push(all[i].parts[q]) }
-            if all[i].kind == .Patch { large.push(all[i].parts[q]) }
         }
     }
     let .Some(best) = largest_clear(base, gone, limits) else { return .None }
-    // Is anything left at all, apart from specks?
-    if !beside && largest_clear(base, large, limits) is .None { return .None }
+    if !beside && !worth_using(base, all, order, zones, limits) { return .None }
 
     // Working screen given up by living in a part instead of in `best` as it is now
     let broken = without_overlaps(zones)
@@ -236,6 +233,34 @@ priv fn go_round(base: Area, zones: [Area], w: i32, h: i32, beside: bool, limits
         if any { piece += 1u32 }
     }
     .Some(GoodPart { rect: best, kept: move kept, clamped: false })
+}
+
+/// Is there a part worth using? One with no patch in it, or one that is a quarter broken at most with no patch right across
+/// it: the smallest patches are left out of the count until there is a part.
+priv fn worth_using(base: Area, all: [Piece], order: [u64], zones: [Area], limits: Limits) -> bool {
+    // Largest box first; those of one size stay in order
+    let large: Vec<u64> = Vec.new()
+    for k in 0..order.len() {
+        if all[order[k]].kind != .Patch { continue }
+        let at = 0u64
+        while at < large.len() && all[large[at]].round.size() >= all[order[k]].round.size() { at += 1u64 }
+        insert_at(mut large, at, order[k])
+    }
+    let n = large.len()
+    let part = loop () {
+        let count: Vec<Area> = Vec.new()
+        for k in 0..n { for q in 0..all[large[k]].parts.len() { count.push(all[large[k]].parts[q]) } }
+        if largest_clear(base, count, limits) is .Some(p) { break p }
+        if n == 0u64 { return false }
+        n -= 1u64
+        continue()
+    }
+    if n == large.len() { return true }
+    for k in n..large.len() {
+        let z = all[large[k]].round.within(part)
+        if z.size() > 0i64 && (z.w() * 10i32 >= part.w() * 9i32 || z.h() * 10i32 >= part.h() * 9i32) { return false }
+    }
+    (part.size() - working(part, without_overlaps(zones))) * 4i64 <= part.size()
 }
 
 priv fn insert_at(mut v: Vec<u64>, at: u64, x: u64) {
@@ -401,6 +426,13 @@ test "screen damage: the cases every OSmund device shares" {
     test_case("desktop: a small crack in the corner is cut", 1920i32, 1080i32, false, [[0i32, 0i32, 60i32, 60i32]], [60i32, 0i32, 1860i32, 1080i32, 0i32], "")
     test_case("desktop: two patches and a dead pixel", 1920i32, 1080i32, false, [[500i32, 300i32, 200i32, 100i32], [1300i32, 600i32, 100i32, 200i32], [960i32, 540i32, 1i32, 1i32]], [0i32, 0i32, 1920i32, 1080i32, 0i32], "patch spot patch")
     test_case("desktop: a brush stroke is one patch of its own shape", 1920i32, 1080i32, false, [[500i32, 300i32, 60i32, 40i32], [540i32, 340i32, 60i32, 40i32], [580i32, 380i32, 60i32, 40i32]], [0i32, 0i32, 1920i32, 1080i32, 0i32], "patch")
+    test_case("desktop: a corner just under a tenth is cut", 1920i32, 1080i32, false, [[0i32, 0i32, 150i32, 150i32]], [150i32, 0i32, 1770i32, 1080i32, 0i32], "")
+    test_case("desktop: a corner just over a tenth stays", 1920i32, 1080i32, false, [[0i32, 0i32, 250i32, 250i32]], [0i32, 0i32, 1920i32, 1080i32, 0i32], "patch")
+    test_case("a dead half and a patch in the other", 480i32, 1040i32, false, [[0i32, 0i32, 480i32, 520i32], [200i32, 760i32, 60i32, 60i32]], [0i32, 520i32, 480i32, 520i32, 0i32], "patch")
+    test_case("a dead top and a patch below it", 480i32, 1040i32, false, [[0i32, 0i32, 480i32, 400i32], [200i32, 760i32, 60i32, 60i32]], [0i32, 400i32, 480i32, 640i32, 0i32], "patch")
+    test_case("a dead half and a band right across the other", 480i32, 1040i32, false, [[0i32, 0i32, 480i32, 520i32], [0i32, 760i32, 480i32, 60i32]], [0i32, 0i32, 480i32, 1040i32, 1i32], "")
+    test_case("the other half more than a quarter broken", 480i32, 1040i32, false, [[0i32, 0i32, 480i32, 520i32], [110i32, 650i32, 260i32, 260i32]], [0i32, 0i32, 480i32, 1040i32, 1i32], "")
+    test_case("desktop: a dead half and a patch in the other", 800i32, 600i32, false, [[0i32, 0i32, 400i32, 600i32], [560i32, 250i32, 100i32, 100i32]], [400i32, 0i32, 400i32, 600i32, 0i32], "patch")
 }
 
 test "screen damage: marks follow a change of scale, a turned screen is used whole, and margins count as broken" {
@@ -430,10 +462,4 @@ test "screen damage: hundreds of marks are worked out quickly" {
     assert !g.clamped && g.kept.len() > 200u64
     // 58 ms on a busy laptop. The memory-checking test mode is twenty times slower, so this only catches a runaway
     assert ms < 20_000u64
-}
-
-test "screen damage: a corner is cut off just below a tenth of the screen, and stays just above" {
-    // Giving up 150 columns loses 6.7% that works; 250 columns lose 10.01%
-    test_case("below", 1920i32, 1080i32, false, [[0i32, 0i32, 150i32, 150i32]], [150i32, 0i32, 1770i32, 1080i32, 0i32], "")
-    test_case("above", 1920i32, 1080i32, false, [[0i32, 0i32, 250i32, 250i32]], [0i32, 0i32, 1920i32, 1080i32, 0i32], "patch")
 }
