@@ -135,7 +135,8 @@ pub fn IpcServer.accept_one_command(
     let _ = std.os.into_raw(move listener)
     let .Some(cfd_raw) = acc else { return .None }
 
-    let buf: [u8; 4096] = [0u8; 4096]
+    // A batch can be long
+    let buf: Vec<u8> = Vec.filled(65536u64, 0u8)
     let n = try { std.os.Libc.read(cfd_raw, mut buf)? } catch { _ => 0i64 }
     if n <= 0i64 {
         osmund_wm.os_unix.close_raw_fd(cfd_raw)

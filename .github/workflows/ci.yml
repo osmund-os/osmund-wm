@@ -82,6 +82,7 @@ jobs:
           python3 bench/monitors_e2e.py build/osmund-wm software
           python3 bench/pointer_monitors_e2e.py
           python3 bench/fullscreen_e2e.py
+          python3 bench/ctl_e2e.py
           python3 bench/screen_damage_e2e.py
           python3 bench/screen_damage_e2e.py build/osmund-wm software
           python3 bench/text_input_e2e.py
@@ -168,6 +169,7 @@ jobs:
           python3 bench/monitors_e2e.py build/osmund-wm
           python3 bench/pointer_monitors_e2e.py build/osmund-wm
           python3 bench/fullscreen_e2e.py build/osmund-wm
+          python3 bench/ctl_e2e.py build/osmund-wm
           python3 bench/screen_damage_e2e.py build/osmund-wm
           python3 bench/input_e2e.py build/osmund-wm
           python3 bench/text_input_e2e.py build/osmund-wm

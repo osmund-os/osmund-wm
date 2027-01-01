@@ -350,9 +350,26 @@ priv fn open_selected_backend(cli: CliConfig, runtime_dir: str) -> Option<osmund
     .Some(osmund_wm.backend.DisplayBackend.headless(cli.width, cli.height))
 }
 
+/// Started under the name `hyprctl`, as through a link?
+priv fn called_hyprctl() -> bool needs { std.sys.Fs } {
+    let line = try { std.sys.Fs.read_text("/proc/self/cmdline")? } catch { _ => return false }
+    let name = line[0u64..line.find("\0") ?? line.len()]
+    name == "hyprctl" || name.ends_with("/hyprctl")
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
     let start_ns = std.perf.now_ns()
     let args = std.os.args()
+    if args.len() >= 1u64 && args[0u64] == "ctl" {
+        let rc = 0u8
+        provide { std.os.Libc } { rc = osmund_wm.ctl.run(args[1u64..args.len()]) }
+        return rc
+    }
+    if called_hyprctl() {
+        let rc = 0u8
+        provide { std.os.Libc } { rc = osmund_wm.ctl.run(args) }
+        return rc
+    }
     // Answer before any socket or DRM setup, so asking for the version never starts a compositor
     for i in 0..args.len() {
         if args[i] == "--version" || args[i] == "-V" {
@@ -360,7 +377,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
             return 0u8
         }
         if args[i] == "--help" || args[i] == "-h" {
-            let _ = try { std.sys.Stdio.write_out("usage: osmund-wm [--backend auto|drm|wayland|headless] [--config auto|PATH] [--width N] [--height N] [--scale F] [--renderer auto|gpu|cpu|software] [--no-dmabuf] [--no-ipc] [--run-exec-once] [--version]\n")?; true } catch { _ => false }
+            let _ = try { std.sys.Stdio.write_out("usage: osmund-wm [--backend auto|drm|wayland|headless] [--config auto|PATH] [--width N] [--height N] [--scale F] [--renderer auto|gpu|cpu|software] [--no-dmabuf] [--no-ipc] [--run-exec-once] [--version]\n       osmund-wm ctl COMMAND (see osmund-wm ctl --help)\n")?; true } catch { _ => false }
             return 0u8
         }
     }
