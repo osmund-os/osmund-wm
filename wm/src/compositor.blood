@@ -157,6 +157,10 @@ pub struct WindowMeta {
     pub xdg_description: str
     pub is_xwayland: bool
     pub float_rect: osmund_wm_core.layout.Rect
+    /// Where it was snapped to, and its size before that (0 = none). Only good while it is still exactly there.
+    pub snapped_to: osmund_wm_core.layout.Rect
+    pub free_w: i32
+    pub free_h: i32
 }
 
 pub struct LayerMeta {
@@ -1039,6 +1043,37 @@ priv fn Compositor.reconcile_layout(mut c: Compositor) {
 
 /// Starts a move or resize drag. In a MorphGlass layout a fused window moves its cluster, tears out with Shift,
 /// or resizes along its nearest shared edge.
+/// Snaps a window, and remembers the size it had unless that was a snapped one too.
+priv fn Compositor.snap_window(mut c: Compositor, mi: u64, to: osmund_wm_core.layout.Rect) {
+    if c.windows[mi].free_w == 0i32 || c.windows[mi].float_rect != c.windows[mi].snapped_to {
+        // A drag moves it but doesn't change its size
+        c.windows[mi].free_w = c.windows[mi].float_rect.w
+        c.windows[mi].free_h = c.windows[mi].float_rect.h
+    }
+    c.windows[mi].float_rect = to
+    c.windows[mi].snapped_to = to
+}
+
+/// A snapped window that is dragged away gets its old size back, with the pointer on the same part of it. `true` when it
+/// did: the drag then starts afresh from here. A few pixels don't count, so that a click changes nothing.
+priv fn Compositor.unsnap(mut c: Compositor, mi: u64, cx: i32, cy: i32) -> bool {
+    let (w, h) = (c.windows[mi].free_w, c.windows[mi].free_h)
+    let from = c.input.drag_orig_rect
+    if w <= 0i32 || h <= 0i32 || from != c.windows[mi].snapped_to { return false }
+    let (dx, dy) = (cx - c.input.drag_start_x, cy - c.input.drag_start_y)
+    if dx * dx + dy * dy < 64i32 { return false }
+    let in_x = std.num.clamp(c.input.drag_start_x - from.x, 0i32, from.w)
+    let in_y = std.num.clamp(c.input.drag_start_y - from.y, 0i32, from.h)
+    let now = osmund_wm_core.layout.Rect { x: cx - in_x * w / std.num.max(from.w, 1i32), y: cy - std.num.min(in_y, h - 1i32), w: w, h: h }
+    c.windows[mi].float_rect = now
+    c.windows[mi].free_w = 0i32
+    c.windows[mi].free_h = 0i32
+    c.input.drag_orig_rect = now
+    c.input.drag_start_x = cx
+    c.input.drag_start_y = cy
+    true
+}
+
 priv fn Compositor.begin_window_drag(mut c: Compositor, win_id: u32, resize: bool) {
     let .Some(mi) = c.find_window_meta(win_id) else { return }
     c.morph_drag = osmund_wm_core.morphglass.MorphDrag.free()
@@ -1898,7 +1933,7 @@ pub fn Compositor.handle_backend_event(
                         let snapped = c.snap_preview.rect
                         let edge_nm = osmund_wm_core.layout_preset.aero_snap_edge_name(c.snap_preview.edge)
                         if c.find_window_meta(drag_wid) is .Some(mi) {
-                            c.windows[mi].float_rect = snapped
+                            c.snap_window(mi, snapped)
                         }
                         c.morphglass.unregister_window(drag_wid)
                         c.snap_preview = osmund_wm_core.layout_preset.SnapPreviewState.inactive()
@@ -2425,6 +2460,11 @@ priv fn Compositor.handle_pointer_move(
                 c.windows[mi].float_rect.h = std.num.max(c.input.drag_orig_rect.h + dy, 80i32)
                 c.snap_preview = osmund_wm_core.layout_preset.SnapPreviewState.inactive()
             } else {
+                if c.unsnap(mi, cx, cy) {
+                    dx = 0i32
+                    dy = 0i32
+                    c.apply_layout_to_clients(mut srv)
+                }
                 c.windows[mi].float_rect.x = c.input.drag_orig_rect.x + dx
                 c.windows[mi].float_rect.y = c.input.drag_orig_rect.y + dy
                 let sp = if c.config.aero_snap_enabled {
@@ -2557,6 +2597,7 @@ pub fn Compositor.handle_wl_action(
                 xdg_description: ""
                 is_xwayland: false
                 float_rect: osmund_wm_core.layout.Rect { x: fx, y: fy, w: fw, h: fh }
+                snapped_to: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }, free_w: 0i32, free_h: 0i32
             })
             let tws = target_ws.to_u64()
             if !is_float { c.insert_into_ws(tws, win_id) }
@@ -5575,8 +5616,10 @@ pub fn Compositor.run_dispatcher(
                     if !c.windows[mi].floating {
                         c.remove_from_ws(wi, c.focused_win)
                         c.windows[mi].floating = true
+                        // It was tiled, so it has no size of its own to go back to
+                        c.windows[mi].float_rect = osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
                     }
-                    c.windows[mi].float_rect = snapped
+                    c.snap_window(mi, snapped)
                     c.morphglass.unregister_window(c.focused_win)
                     c.snap_preview = osmund_wm_core.layout_preset.SnapPreviewState.inactive()
                     c.apply_layout_to_clients(mut srv)
@@ -7219,6 +7262,28 @@ test "All 15 dead-zone-safe snap zones, live drag dead-zone snap preview, and Mo
                     assert comp.handle_ipc_command(mut srv, mut ipc, "j/snappreview").contains("\"zone\":\"left\"")
                     comp.handle_backend_event(mut srv, mut ipc, .PointerButton { button: 272u32, pressed: false })
                     assert !comp.snap_preview.active && comp.windows[2u64].float_rect.x == 8i32 && comp.windows[2u64].float_rect.w < 900i32
+
+                    // Dragged away it gets its size back, with the pointer on the same part of it; a click changes nothing
+                    let snapped = comp.windows[2u64].float_rect
+                    let grab = snapped.x + snapped.w / 4i32
+                    comp.handle_pointer_move(mut srv, mut ipc, grab, 40i32, 1u32)
+                    comp.handle_wl_action(mut srv, mut ipc, .ToplevelRequestMove { win_id: 3u32 })
+                    comp.handle_pointer_move(mut srv, mut ipc, grab + 3i32, 42i32, 2u32)
+                    assert comp.windows[2u64].float_rect.w == snapped.w
+                    comp.handle_pointer_move(mut srv, mut ipc, grab + 300i32, 340i32, 3u32)
+                    let back = comp.windows[2u64].float_rect
+                    assert back.w == 400i32 && back.h == 300i32 && back.x == grab + 300i32 - snapped.w / 4i32 * 400i32 / snapped.w && back.y == 340i32 - (40i32 - snapped.y)
+                    comp.handle_pointer_move(mut srv, mut ipc, grab + 320i32, 350i32, 4u32)
+                    assert comp.windows[2u64].float_rect.x == back.x + 20i32 && comp.windows[2u64].float_rect.w == 400i32
+                    comp.handle_backend_event(mut srv, mut ipc, .PointerButton { button: 272u32, pressed: false })
+                    // Snapped twice in a row it still knows the first size; resized by hand it keeps what it was given
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch focuswindow title:THREE") == "ok"
+                    let _ = comp.handle_ipc_command(mut srv, mut ipc, "dispatch aerosnap left")
+                    let _ = comp.handle_ipc_command(mut srv, mut ipc, "dispatch aerosnap topright")
+                    assert comp.windows[2u64].free_w == 400i32 && comp.windows[2u64].free_h == 300i32
+                    comp.windows[2u64].float_rect.w -= 50i32
+                    comp.input.drag_orig_rect = comp.windows[2u64].float_rect
+                    assert !comp.unsnap(2u64, 0i32, 0i32)
 
                     // 3. MorphGlass live drag preview -> 2-window & 3-window fusion -> divider resize -> safe-clamped move -> minimize -> breakaway -> clear
                     comp.windows[0u64].float_rect = osmund_wm_core.layout.Rect { x: 200i32, y: 100i32, w: 640i32, h: 600i32 }
