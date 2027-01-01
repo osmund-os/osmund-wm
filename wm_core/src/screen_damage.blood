@@ -430,3 +430,9 @@ test "screen damage: hundreds of marks are worked out in well under a second" {
     assert !g.clamped && g.kept.len() > 200u64
     assert ms < 1000u64
 }
+
+test "screen damage: a corner is cut off just below a tenth of the screen, and stays just above" {
+    // Giving up 150 columns loses 6.7% that works; 250 columns lose 10.01%
+    test_case("below", 1920i32, 1080i32, false, [[0i32, 0i32, 150i32, 150i32]], [150i32, 0i32, 1770i32, 1080i32, 0i32], "")
+    test_case("above", 1920i32, 1080i32, false, [[0i32, 0i32, 250i32, 250i32]], [0i32, 0i32, 1920i32, 1080i32, 0i32], "patch")
+}
