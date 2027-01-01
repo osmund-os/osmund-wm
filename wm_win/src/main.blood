@@ -2167,13 +2167,26 @@ priv fn WinCompositor.handle_ai_action(mut c: WinCompositor, raw: str) -> str ne
     "{\"ok\":false,\"error\":\"unknown_ai_action\"}"
 }
 
+/// Tests place windows by hand, so they need the same screen everywhere; the real one differs per machine.
+priv fn WinCompositor.use_test_screen(mut c: WinCompositor) {
+    c.monitors.clear()
+    c.monitors.push(WinMonitor {
+        id: 0u32
+        name: "DISPLAY-1"
+        work: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1040i32 }
+        full_w: 1920i32
+        full_h: 1080i32
+        primary: true
+    })
+}
+
 test "WinCompositor executes shared Dwindle/Master tiling, Hyprland batch IPC, and theme toggling" {
     let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
     provide { std.sys.MemFs } {
         provide { std.sys.SystemEnv } {
             provide { Win32Platform } {
             let comp = WinCompositor.new(move cfg, "", "", true)
-            comp.refresh_monitors()
+            comp.use_test_screen()
             assert comp.monitors.len() >= 1u64
             let ver = comp.handle_ipc("j/version")
             assert ver.contains("windows-win32")
@@ -2215,7 +2228,7 @@ test "WinCompositor modular 1:1 layout packages hot-switch cleanly and reset wit
         provide { std.sys.SystemEnv } {
             provide { Win32Platform } {
             let comp = WinCompositor.new(move cfg, "", "/home/wintest", true)
-            comp.refresh_monitors()
+            comp.use_test_screen()
             let base_wa = comp.primary_work_area()
             assert base_wa.w >= 320i32 && base_wa.h >= 240i32
 
@@ -2315,7 +2328,7 @@ test "WinCompositor supports all 15 dead-zone-safe snap zones, j/snappreview, an
         provide { std.sys.SystemEnv } {
             provide { Win32Platform } {
             let comp = WinCompositor.new(move cfg, "", "/home/winmg", true)
-            comp.refresh_monitors()
+            comp.use_test_screen()
             // Set 160px dead left strip on DISPLAY-1 and switch to morphglass mode
             assert comp.handle_ipc("dispatch safearea DISPLAY-1 28 0 160 0") == "ok"
             assert comp.handle_ipc("dispatch layoutpreset morphglass") == "ok"
@@ -2398,7 +2411,7 @@ test "Real mouse drags snap to every edge and corner, and ignore clicks, Esc and
         provide { std.sys.SystemEnv } {
             provide { Win32Platform } {
             let comp = WinCompositor.new(move cfg, "", "/home/windrag", true)
-            comp.refresh_monitors()
+            comp.use_test_screen()
             assert comp.handle_ipc("dispatch safearea DISPLAY-1 28 0 160 0") == "ok"
             let home = osmund_wm_core.layout.Rect { x: 700i32, y: 300i32, w: 500i32, h: 360i32 }
             // Tiled on purpose: dragging a tiled window to an edge has to float it first.
@@ -2487,7 +2500,7 @@ test "Changing layout applies to open windows, and the menu's choice survives a 
         provide { std.sys.SystemEnv } {
             provide { Win32Platform } {
             let comp = WinCompositor.new(move cfg, "", "/home/winprefs", true)
-            comp.refresh_monitors()
+            comp.use_test_screen()
             let ws = comp.ws_idx()
             for i in 1..=2u32 {
                 comp.windows.push(ManagedWin {
@@ -2531,7 +2544,7 @@ test "Real mouse drags fuse, move, resize, tear out and forget MorphGlass window
         provide { std.sys.SystemEnv } {
             provide { Win32Platform } {
             let comp = WinCompositor.new(move cfg, "", "/home/winmorph", true)
-            comp.refresh_monitors()
+            comp.use_test_screen()
             let a0 = osmund_wm_core.layout.Rect { x: 300i32, y: 200i32, w: 400i32, h: 400i32 }
             let b0 = osmund_wm_core.layout.Rect { x: 900i32, y: 200i32, w: 400i32, h: 400i32 }
             for i in 1..=2u32 {
