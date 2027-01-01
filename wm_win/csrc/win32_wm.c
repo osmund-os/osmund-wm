@@ -12,6 +12,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <dwmapi.h>
+#include <sddl.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -731,8 +732,8 @@ void osw_win_ipc_close(int64_t sock) {
 /* ---------------- The shell's pipe ----------------
  * The shell asks for open windows and workspaces on this pipe, one JSON line each way. Two threads pass each line to
  * the loopback IPC above, so only the main loop touches the window manager's state. Lines that are no JSON object are
- * dropped: the pipe is not a way to the other commands. Only the signed-in user can write to it (the default
- * protection), and no other computer. */
+ * dropped: the pipe is not a way to the other commands. Only the signed-in user and the system can open it, and no
+ * other computer. */
 
 static wchar_t g_shell_pipe[96] = L"\\\\.\\pipe\\";
 static uint16_t g_ipc_port = 0;
@@ -776,6 +777,25 @@ static DWORD WINAPI shell_pipe_thread(LPVOID pipe_raw) {
     }
 }
 
+/* The signed-in user and the system, nobody else. NULL when Windows doesn't say who that is: then there is no pipe. */
+static PSECURITY_DESCRIPTOR only_this_user(void) {
+    PSECURITY_DESCRIPTOR sd = NULL;
+    HANDLE token = NULL;
+    union { TOKEN_USER user; BYTE room[256]; } who;
+    DWORD n = 0;
+    LPWSTR sid = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return NULL;
+    if (GetTokenInformation(token, TokenUser, &who, sizeof(who), &n) && ConvertSidToStringSidW(who.user.User.Sid, &sid)) {
+        wchar_t rule[256];
+        if (swprintf(rule, 256, L"D:P(A;;GA;;;SY)(A;;GA;;;%ls)", sid) > 0) {
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(rule, SDDL_REVISION_1, &sd, NULL)) sd = NULL;
+        }
+        LocalFree(sid);
+    }
+    CloseHandle(token);
+    return sd;
+}
+
 /* 1 when it listens. 0 when another window manager already has the pipe, or the name is no plain one: letters, digits,
  * '-', '_' and '.' only, so it can't be a pipe of another computer. */
 uint32_t osw_win_serve_shell(uint16_t ipc_port, const uint8_t *name, size_t len) {
@@ -788,16 +808,21 @@ uint32_t osw_win_serve_shell(uint16_t ipc_port, const uint8_t *name, size_t len)
     for (size_t i = 0; i < len; i++) g_shell_pipe[at + i] = (wchar_t)name[i];
     g_shell_pipe[at + len] = L'\0';
     g_ipc_port = ipc_port;
+    SECURITY_ATTRIBUTES who = { sizeof(who), only_this_user(), FALSE };
+    if (!who.lpSecurityDescriptor) return 0u;
+    uint32_t listening = 0u;
     for (int i = 0; i < 2; i++) {
         HANDLE pipe = CreateNamedPipeW(g_shell_pipe, PIPE_ACCESS_DUPLEX | (i == 0 ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
                                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                                       2, 16384, 8192, 0, NULL);
-        if (pipe == INVALID_HANDLE_VALUE) return i > 0 ? 1u : 0u;
+                                       2, 16384, 8192, 0, &who);
+        if (pipe == INVALID_HANDLE_VALUE) break;
         HANDLE t = CreateThread(NULL, 0, shell_pipe_thread, (LPVOID)pipe, 0, NULL);
-        if (!t) { CloseHandle(pipe); return i > 0 ? 1u : 0u; }
+        if (!t) { CloseHandle(pipe); break; }
         CloseHandle(t);
+        listening = 1u;
     }
-    return 1u;
+    LocalFree(who.lpSecurityDescriptor);
+    return listening;
 }
 
 /* Blocks cleanly up to `timeout_ms` waiting for IPC readability (near-0.0% idle CPU, instant IPC wake!). */
