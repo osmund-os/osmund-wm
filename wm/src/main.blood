@@ -290,7 +290,7 @@ priv fn run_mcp_bench(iters: u64) needs { std.sys.Stdio } fails { std.sys.IoErro
             fullscreen_mode: 0u32, force_rgbx: false, tags: Vec.new()
             xdg_tag: "", xdg_description: "", is_xwayland: false
             float_rect: osmund_wm_core.layout.Rect { x: (wi.to_i32() - 1i32) * 320i32, y: 32i32, w: 310i32, h: 1020i32 }
-            snapped_to: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }, free_w: 0i32, free_h: 0i32
+            snapped_to: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }, free_w: 0i32, free_h: 0i32, above_full: false
         })
     }
     comp.focused_win = 1u32

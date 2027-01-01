@@ -177,7 +177,7 @@ pub enum WlAction {
     ToplevelTitle { win_id: u32, title: str }
     ToplevelAppId { win_id: u32, app_id: str }
     ToplevelRequestFullscreen { win_id: u32, enable: bool }
-    ToplevelRequestMaximize { win_id: u32 }
+    ToplevelRequestMaximize { win_id: u32, enable: bool }
     ToplevelRequestMinimize { win_id: u32 }
     ToplevelRequestMove { win_id: u32 }
     /// `screen`: the id + 1 of the monitor the client asked for, 0 = any.
@@ -564,6 +564,7 @@ priv fn TypedText.none() -> TypedText {
 @derive(Copy, Eq)
 pub enum WindowShape {
     Tiled
+    Maximized
     Fullscreen
 }
 
@@ -2704,7 +2705,9 @@ priv fn dispatch_xdg_and_ext(
             } else if opcode == 5u16 {
                 actions.push(.ToplevelRequestMove { win_id: win_id })
             } else if opcode == 9u16 {
-                actions.push(.ToplevelRequestMaximize { win_id: win_id })
+                actions.push(.ToplevelRequestMaximize { win_id: win_id, enable: true })
+            } else if opcode == 10u16 {
+                actions.push(.ToplevelRequestMaximize { win_id: win_id, enable: false })
             } else if opcode == 11u16 {
                 actions.push(.ToplevelRequestFullscreen { win_id: win_id, enable: true })
             } else if opcode == 12u16 {
@@ -5673,9 +5676,9 @@ pub fn WlServer.configure_toplevel(
             let xs_id = s.clients[ci].surfaces[si].xdg_surface_id
             if tl_id == 0u32 || xs_id == 0u32 { return }
 
-            // fullscreen, activated, and tiled on all four sides
-            let st_buf: [u32; 6] = [2u32, 4u32, 5u32, 6u32, 7u32, 8u32]
-            let st_slice = if shape == .Fullscreen { st_buf[0u64..if activated { 2u64 } else { 1u64 }] } else { st_buf[if activated { 1u64 } else { 2u64 }..6u64] }
+            // One state alone, or activated and tiled on all four sides
+            let st_buf: [u32; 6] = [if shape == .Maximized { 1u32 } else { 2u32 }, 4u32, 5u32, 6u32, 7u32, 8u32]
+            let st_slice = if shape != .Tiled { st_buf[0u64..if activated { 2u64 } else { 1u64 }] } else { st_buf[if activated { 1u64 } else { 2u64 }..6u64] }
 
             let ht = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, tl_id, 0u16)
             s.clients[ci].out_buf.push_u32_le(width.to_u32())
