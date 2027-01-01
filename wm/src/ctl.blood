@@ -1,0 +1,143 @@
+/// `osmund-wm ctl`: sends a command to a running osmund-wm and prints the answer. Installed under the name `hyprctl` it
+/// takes the same arguments, so that scripts written for that keep working.
+namespace osmund_wm.ctl
+
+/// What to send, and how.
+pub struct Request {
+    pub text: str
+    pub quiet: bool
+    /// Which session: a signature, or its number in the list of `instances`. Empty: the one this runs in.
+    pub instance: str
+    pub help: bool
+}
+
+/// Reads the arguments. Flags may come before or after the command, as in `clients -j`, but a program that is to be started
+/// keeps its own.
+pub fn parse(args: [str]) -> Request {
+    let r = Request { text: "", quiet: false, instance: "", help: false }
+    let json = false
+    let batch = false
+    let flags = true
+    let words: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        i += 1u64
+        if flags && words.len() == 2u64 && words[0u64] == "dispatch" && words[1u64].starts_with("exec") { flags = false }
+        if !flags || !a.starts_with("-") || a.len() < 2u64 {
+            words.push(a.clone())
+        } else if a == "--" {
+            flags = false
+        } else if a == "--batch" {
+            batch = true
+        } else if a == "--quiet" {
+            r.quiet = true
+        } else if a == "--instance" || a == "-i" {
+            if i < args.len() { r.instance = args[i].clone() }
+            i += 1u64
+        } else if a == "--help" || a == "-h" {
+            r.help = true
+        } else if only_flags(a) {
+            // `-jq` and the like
+            if a.contains("j") { json = true }
+            if a.contains("q") { r.quiet = true }
+        } else {
+            // A number below zero, or something for the command itself
+            words.push(a.clone())
+        }
+    }
+    let text = ""
+    for k in 0..words.len() { text = if k == 0u64 { words[k].clone() } else { "$text ${words[k]}" } }
+    r.text = if batch { "[[BATCH]]$text" } else if json && !text.starts_with("j/") { "j/$text" } else { text }
+    r
+}
+
+/// Single letters that hyprctl knows. Only j and q mean something here.
+priv fn only_flags(a: str) -> bool {
+    let b: [u8] = a
+    for i in 1..b.len() {
+        let c = b[i]
+        if c != 106u8 && c != 113u8 && c != 114u8 && c != 97u8 && c != 99u8 && c != 102u8 { return false }
+    }
+    true
+}
+
+/// The running sessions in `runtime_dir`, by signature, in alphabetical order.
+priv fn sessions(runtime_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let entries = try { std.sys.Fs.list("$runtime_dir/hypr")? } catch { _ => return out }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if try { std.sys.Fs.exists("$runtime_dir/hypr/$name/.socket.sock")? } catch { _ => false } { out.push(name) }
+    }
+    std.slice.sort(mut out)
+    out
+}
+
+const USAGE: str = "usage: osmund-wm ctl [-j] [-q] [-i INSTANCE] [--batch] COMMAND [ARGS...]\n\n  clients, activewindow, workspaces, activeworkspace, monitors, layers, devices, binds, version, cursorpos\n  dispatch DISPATCHER [ARGS]     do what a key binding does\n  keyword OPTION VALUE           change a setting until the next reload\n  getoption OPTION               read one\n  reload                         read the configuration again\n  --batch 'A ; B'                several commands at once\n\n  -j  ask for JSON        -q  print nothing        -i  another session, by signature or number\n"
+
+/// Runs the command. 0, or as hyprctl: 1 if it isn't known which session is meant, 4 if that can't be reached.
+pub fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let r = parse(args)
+    if r.help || r.text.is_empty() || r.text == "j/" || r.text == "[[BATCH]]" {
+        let _ = try { std.sys.Stdio.write_out(USAGE)?; true } catch { _ => false }
+        return if r.help { 0u8 } else { 1u8 }
+    }
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let sig = if r.instance.is_empty() { std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? "" } else { r.instance.clone() }
+    if !r.instance.is_empty() {
+        let n = std.num.parse_u64(r.instance) ?? std.u64.MAX
+        if n != std.u64.MAX {
+            let all = sessions(runtime)
+            sig = if n < all.len() { all[n].clone() } else { "" }
+        }
+    }
+    if sig.is_empty() || runtime.is_empty() {
+        std.sys.Stdio.eprintln("HYPRLAND_INSTANCE_SIGNATURE is not set, so it isn't clear which session is meant (see -i)")
+        return 1u8
+    }
+    let .Some(answer) = ask("$runtime/hypr/$sig/.socket.sock", r.text) else {
+        std.sys.Stdio.eprintln("no answer from session $sig")
+        return 4u8
+    }
+    if r.quiet { return 0u8 }
+    let _ = try { std.sys.Stdio.write_out(if answer.ends_with("\n") { answer } else { "$answer\n" })?; true } catch { _ => false }
+    0u8
+}
+
+/// One question, one answer.
+priv fn ask(path: str, text: str) -> Option<str> needs { std.os.Libc } {
+    let fd = try { std.os.into_raw(std.os.unix_connect(path)?) } catch { _ => return .None }
+    let msg: [u8] = text
+    let sent = 0u64
+    while sent < msg.len() {
+        let n = try { std.os.Libc.write(fd, msg[sent..msg.len()])? } catch { _ => 0i64 }
+        if n <= 0i64 {
+            osmund_wm.os_unix.close_raw_fd(fd)
+            return .None
+        }
+        sent += n.to_u64()
+    }
+    let out = std.bytes.Bytes.new()
+    let buf: Vec<u8> = Vec.filled(65536u64, 0u8)
+    loop () {
+        let n = try { std.os.Libc.read(fd, mut buf)? } catch { _ => -1i64 }
+        if n <= 0i64 { break }
+        out.push_bytes(buf[0u64..n.to_u64()])
+        continue()
+    }
+    osmund_wm.os_unix.close_raw_fd(fd)
+    if out.len() == 0u64 { return .None }
+    .Some(out.to_str() ?? "")
+}
+
+priv fn test_text(args: [str]) -> str { parse(args).text }
+
+test "ctl: flags before and after the command, batches, and programs that keep their own" {
+    assert test_text(["clients", "-j"]) == "j/clients" && test_text(["-j", "clients"]) == "j/clients" && test_text(["monitors", "all", "-j"]) == "j/monitors all"
+    assert test_text(["--batch", "dispatch cyclenext ; dispatch bringactivetotop"]) == "[[BATCH]]dispatch cyclenext ; dispatch bringactivetotop"
+    assert test_text(["dispatch", "exec", "ls", "-j", "--help"]) == "dispatch exec ls -j --help"
+    assert test_text(["dispatch", "resizeactive", "-20", "0"]) == "dispatch resizeactive -20 0" && test_text(["dispatch", "--", "x", "-j"]) == "dispatch x -j"
+    let q = parse(["-q", "-i", "1", "reload"])
+    assert q.quiet && q.instance == "1" && q.text == "reload" && parse(["-jq", "clients"]).quiet
+}

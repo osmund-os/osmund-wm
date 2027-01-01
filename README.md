@@ -149,6 +149,14 @@ python bench\run_windows_benchmark.py
 
 See [`GOAL.md`](GOAL.md) for the complete milestone tracker and [`BENCHMARK.md`](BENCHMARK.md) for full methodology.
 
+## Command tool
+
+`osmund-wm ctl COMMAND` talks to the running session: `osmund-wm ctl clients -j`, `osmund-wm ctl dispatch workspace 2`. Linked under the name `hyprctl`, it takes the same arguments and gives the same answers, so scripts written for that keep working without Hyprland:
+
+```sh
+ln -s "$(command -v osmund-wm)" ~/.local/bin/hyprctl
+```
+
 ## License
 
 MIT — see [`LICENSE`](LICENSE).
