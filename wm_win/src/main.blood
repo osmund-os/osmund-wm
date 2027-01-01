@@ -59,16 +59,47 @@ pub extern service Win32Platform {
     fn install_event_hooks() -> u32 = "osw_win_install_event_hooks"
     fn uninstall_event_hooks() = "osw_win_uninstall_event_hooks"
     fn take_event_dirty() -> u32 = "osw_win_take_event_dirty"
+    fn poll_drag(mut hwnd_out: u64, mut out: [i32]) -> u32 = "osw_win_poll_drag"
+    fn get_visual_rect(hwnd: u64, mut out: [i32]) -> u32 = "osw_win_get_visual_rect"
+    fn set_minimized(hwnd: u64, minimized: u32) = "osw_win_set_minimized"
+    fn unmaximize(hwnd: u64) = "osw_win_unmaximize"
+    fn set_overlay_pipe(name: [u8]) = "osw_win_set_overlay_pipe"
+    fn qs_post(slot: u32, data: [u8]) = "osw_win_qs_post"
     fn get_dpi_for_window(hwnd: u64) -> u32 = "osw_win_get_dpi_for_window"
 }
 
 priv const WS_COUNT: u64 = 16u64
 
-// What `window_state` says
+// `Win32Platform.poll_drag` flags and drag kinds (keep in step with `csrc/win32_wm.c`).
+priv const DRAG_STARTED: u32 = 1u32
+priv const DRAG_ACTIVE: u32 = 2u32
+priv const DRAG_ENDED: u32 = 4u32
+priv const DRAG_KIND_MOVE: i32 = 1i32
+priv const DRAG_KIND_RESIZE: i32 = 2i32
+// Ignore jitter from a plain title-bar click.
+priv const DRAG_MIN_PX: i32 = 4i32
+priv const QS_SLOT_SNAP: u32 = 0u32
+priv const QS_SLOT_MORPH: u32 = 1u32
+// `Win32Platform.window_state`
 priv const WIN_GONE: u32 = 0u32
 priv const WIN_HIDDEN: u32 = 1u32
-priv const WIN_VISIBLE: u32 = 2u32
 priv const WIN_MINIMIZED: u32 = 3u32
+// A fused window found further than this from its slot was moved by something else, so it has left the group.
+priv const SLOT_DRIFT_PX: i32 = 12i32
+// The same for the window being dragged, which may already have travelled when the drag is first seen.
+priv const DRAG_LAG_PX: i32 = 120i32
+
+/// One sample of a real mouse drag, in visible-frame screen pixels.
+@derive(Copy, Eq)
+priv struct DragSample {
+    hwnd: u64
+    start: osmund_wm_core.layout.Rect
+    cur: osmund_wm_core.layout.Rect
+    cx: i32
+    cy: i32
+    mods: u32
+    kind: i32
+}
 
 priv struct WinMonitor {
     id: u32
@@ -92,6 +123,7 @@ priv struct ManagedWin {
     pseudo: bool
     pinned: bool
     hidden_by_wm: bool
+    mode_float: bool                 // floats only because the layout is Freedom / MorphGlass
     group_id: u32
     rect: osmund_wm_core.layout.Rect
 }
@@ -124,6 +156,12 @@ priv struct WinCompositor {
     takeover: osmund_wm_core.semantic.TakeoverGate
     safe_areas: osmund_wm_core.safe_area.SafeAreaConfig
     snap_preview: osmund_wm_core.layout_preset.SnapPreviewState
+    applied_layout: str
+    morphglass_on_freedom: bool
+    morph_drag: osmund_wm_core.morphglass.MorphDrag
+    morph_drag_win: u32              // window whose drag `morph_drag` describes (0 = none)
+    morph_base: osmund_wm_core.layout.Rect // its rect when `morph_drag` began
+    morph_overlay: str               // last overlay state sent to the shell
     morphglass: osmund_wm_core.morphglass.MorphGlassEngine
     plugins: osmund_wm_core.plugin_host.PluginHost
     layout_runs: u64
@@ -175,6 +213,12 @@ priv fn WinCompositor.new(
         takeover: osmund_wm_core.semantic.TakeoverGate.new()
         safe_areas: osmund_wm_core.safe_area.SafeAreaConfig.empty()
         snap_preview: osmund_wm_core.layout_preset.SnapPreviewState.inactive()
+        applied_layout: ""
+        morphglass_on_freedom: true
+        morph_drag: osmund_wm_core.morphglass.MorphDrag.free()
+        morph_drag_win: 0u32
+        morph_base: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+        morph_overlay: ""
         morphglass: osmund_wm_core.morphglass.MorphGlassEngine.default_engine()
         plugins: osmund_wm_core.plugin_host.PluginHost.new()
         layout_runs: 0u64
@@ -192,14 +236,19 @@ priv fn WinCompositor.ws_idx(c: WinCompositor) -> u64 {
 }
 
 priv fn WinCompositor.primary_work_area(c: WinCompositor) -> osmund_wm_core.layout.Rect {
+    for i in 0..c.monitors.len() {
+        if c.monitors[i].primary { return c.monitor_work_area(i) }
+    }
+    c.monitor_work_area(0u64)
+}
+
+/// Usable area of one monitor: its work area minus the Display Safe Area and the bar.
+priv fn WinCompositor.monitor_work_area(c: WinCompositor, idx: u64) -> osmund_wm_core.layout.Rect {
     let base = osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1040i32 }
     let mname = "DISPLAY-1"
-    for i in 0..c.monitors.len() {
-        if c.monitors[i].primary { base = c.monitors[i].work; mname = c.monitors[i].name.clone(); break }
-    }
-    if c.monitors.len() > 0u64 && base.w == 1920i32 && !c.monitors[0u64].primary {
-        base = c.monitors[0u64].work
-        mname = c.monitors[0u64].name.clone()
+    if idx < c.monitors.len() {
+        base = c.monitors[idx].work
+        mname = c.monitors[idx].name.clone()
     }
     let ins = c.safe_areas.insets_for(mname)
     if !ins.is_zero() {
@@ -213,6 +262,21 @@ priv fn WinCompositor.primary_work_area(c: WinCompositor) -> osmund_wm_core.layo
         c.config.layout_bar_left,
         c.config.layout_bar_right,
     )
+}
+
+/// Usable area of the monitor under (or nearest to) a screen point.
+priv fn WinCompositor.work_area_at(c: WinCompositor, px: i32, py: i32) -> osmund_wm_core.layout.Rect {
+    let best = 0u64
+    let best_d = -1i64
+    for i in 0..c.monitors.len() {
+        let m = c.monitors[i].work
+        let dx = (px - std.num.clamp(px, m.x, m.x + m.w - 1i32)).to_i64()
+        let dy = (py - std.num.clamp(py, m.y, m.y + m.h - 1i32)).to_i64()
+        let d = dx * dx + dy * dy
+        if best_d < 0i64 || d < best_d { best = i; best_d = d }
+    }
+    if c.monitors.is_empty() { return c.primary_work_area() }
+    c.monitor_work_area(best)
 }
 
 priv fn WinCompositor.refresh_monitors(mut c: WinCompositor) needs { Win32Platform } {
@@ -271,8 +335,7 @@ priv fn WinCompositor.sync_live_windows(mut c: WinCompositor) needs { Win32Platf
     let cbuf: [u8; 128] = [0u8; 128]
     let work = c.primary_work_area()
     let wi = c.ws_idx()
-    let changed = c.forget_closed_windows()
-    if c.follow_minimized() { changed = true }
+    let changed = false
 
     // Add newly discovered visible Win32 windows
     for i in 0..count {
@@ -319,6 +382,7 @@ priv fn WinCompositor.sync_live_windows(mut c: WinCompositor) needs { Win32Platf
                 pseudo: false
                 pinned: eval.pinned
                 hidden_by_wm: false
+                mode_float: is_float && !eval.floating && !eval.pinned
                 group_id: 0u32
                 rect: cur_r
             })
@@ -335,6 +399,10 @@ priv fn WinCompositor.sync_live_windows(mut c: WinCompositor) needs { Win32Platf
         }
     }
 
+    if c.forget_closed_windows() { changed = true }
+    c.sync_group_minimize()
+    if c.follow_minimized() { changed = true }
+
     // Track current Windows foreground window
     let fg = Win32Platform.get_foreground()
     if fg != 0u64 {
@@ -350,6 +418,41 @@ priv fn WinCompositor.sync_live_windows(mut c: WinCompositor) needs { Win32Platf
     }
 
     if changed { c.recompute_and_apply() }
+}
+
+/// Layouts where windows float freely (`supports_morphglass` modes).
+priv fn WinCompositor.morphglass_active(c: WinCompositor) -> bool {
+    c.config.layout_name == "morphglass" || (c.config.layout_name == "freedom" && c.morphglass_on_freedom)
+}
+
+/// The MorphGlass layout always fuses; the saved setting decides whether Freedom does too.
+priv fn WinCompositor.set_morphglass_config(mut c: WinCompositor, cfg: osmund_wm_core.morphglass.MorphGlassConfig) needs { Win32Platform } {
+    c.morphglass_on_freedom = cfg.enabled
+    c.morphglass.set_config(cfg)
+    c.apply_morphglass_enabled()
+}
+
+priv fn WinCompositor.apply_morphglass_enabled(mut c: WinCompositor) needs { Win32Platform } {
+    let cfg = c.morphglass.config
+    cfg.enabled = c.morphglass_on_freedom || c.config.layout_name == "morphglass"
+    c.morphglass.set_config(cfg)
+    if !c.morphglass_active() { c.morphglass.clear() }
+    c.publish_morphglass()
+}
+
+/// Sends the bridge and group outlines to the shell when they change.
+priv fn WinCompositor.publish_morphglass(mut c: WinCompositor) needs { Win32Platform } {
+    let state = if c.morphglass.is_active() { c.morphglass.overlay_state_json() } else { "" }
+    if state == c.morph_overlay { return }
+    c.morph_overlay = state.clone()
+    if c.dry_run { return }
+    let wire = if state.is_empty() {
+        qs_wire("morphglass", "clear", "")
+    } else {
+        qs_wire("morphglass", "setState", "\"${json_esc(state)}\"")
+    }
+    let raw: [u8] = wire
+    Win32Platform.qs_post(QS_SLOT_MORPH, raw)
 }
 
 /// Drops windows that were closed, or that their app hid (to the tray, say), so they stop holding a tile.
@@ -388,7 +491,101 @@ priv fn WinCompositor.forget_window(mut c: WinCompositor, mi: u64) needs { Win32
             break
         }
     }
+    c.morphglass.unregister_window(wid)
     let _ = try { let _ = c.windows.remove(mi)?; true } catch { _ => false }
+    c.publish_morphglass()
+}
+
+/// Minimizing one fused window minimizes its group; restoring one brings the group back.
+priv fn WinCompositor.sync_group_minimize(mut c: WinCompositor) needs { Win32Platform } {
+    if c.dry_run || !c.morphglass.config.group_minimize { return }
+    for ci in 0..c.morphglass.clusters.len() {
+        let cid = c.morphglass.clusters[ci].id
+        let was = c.morphglass.clusters[ci].minimized
+        let flip = false
+        let mlen = c.morphglass.clusters[ci].members.len()
+        for k in 0..mlen {
+            if c.find_by_id(c.morphglass.clusters[ci].members[k]) is .Some(mi) {
+                if c.windows[mi].hidden_by_wm { continue }
+                if (Win32Platform.window_state(c.windows[mi].hwnd) == WIN_MINIMIZED) != was { flip = true }
+            }
+        }
+        if !flip { continue }
+        let _ = c.morphglass.toggle_cluster_minimize(cid)
+        for k in 0..mlen {
+            if c.find_by_id(c.morphglass.clusters[ci].members[k]) is .Some(mi) {
+                let is_min = Win32Platform.window_state(c.windows[mi].hwnd) == WIN_MINIMIZED
+                if is_min == was { Win32Platform.set_minimized(c.windows[mi].hwnd, if was { 0u32 } else { 1u32 }) }
+            }
+        }
+        c.publish_morphglass()
+    }
+}
+
+priv fn is_free_layout(name: str) -> bool {
+    osmund_wm_core.layout_preset.supports_morphglass(name)
+}
+
+/// Applies a layout change to windows that are already open: Freedom and MorphGlass release tiled
+/// windows where they stand, and going back to tiling takes back only those windows.
+priv fn WinCompositor.reconcile_layout(mut c: WinCompositor) needs { Win32Platform } {
+    if c.config.layout_name == "floating" { c.config.layout_name = "freedom" }
+    if c.applied_layout == c.config.layout_name { return }
+    let was_free = is_free_layout(c.applied_layout)
+    let free = is_free_layout(c.config.layout_name)
+    c.applied_layout = c.config.layout_name.clone()
+    c.apply_morphglass_enabled()
+    if was_free == free { return }
+    let work = c.primary_work_area()
+    for i in 0..c.windows.len() {
+        let w = c.windows[i]
+        let wid = w.win_id
+        let ws = w.workspace.to_u64()
+        if ws >= WS_COUNT { continue }
+        if free && !w.floating {
+            let _ = c.ws_trees[ws].remove_window(wid)
+            let _ = c.ws_masters[ws].remove_window(wid)
+            c.windows[i].floating = true
+            c.windows[i].mode_float = true
+        } else if !free && w.floating && w.mode_float {
+            c.windows[i].floating = false
+            c.windows[i].mode_float = false
+            let _ = c.ws_trees[ws].insert_window(wid, 0u32, work)
+            c.ws_masters[ws].insert_window(wid)
+        }
+    }
+}
+
+/// Reads what the user picked in the OSmund menu: edge snapping and the window layout.
+priv fn WinCompositor.load_window_prefs(mut c: WinCompositor) needs { std.sys.Fs } {
+    let dir = "${c.home_dir}/.config/osmund"
+    if read_text_or_empty("$dir/window-gestures.json") is .Some(g) {
+        if g.replace(" ", "").contains("\"edge_snap\":false") { c.config.aero_snap_enabled = false }
+    }
+    if read_text_or_empty("$dir/window-layout.conf") is .Some(t) {
+        if menu_layout(t) is .Some(name) { c.config.layout_name = name }
+    }
+}
+
+priv fn read_text_or_empty(p: str) -> Option<str> needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(p)? } catch { _ => false }
+    if !exists { return .None }
+    try { .Some(std.sys.Fs.read_text(p)?) } catch { _ => .None }
+}
+
+/// `# osmund-layout: <name>` is written by the menu. Layout packages rewrite the file without it,
+/// so an older menu pick never overrides a package chosen later.
+priv fn menu_layout(text: str) -> Option<str> {
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if !l.starts_with("# osmund-layout:") { continue }
+        let v = l[16u64..l.len()].trim()
+        if v == "tiling" { return .Some("dwindle") }
+        if v == "stacked" { return .Some("master") }
+        if osmund_wm_core.layout_preset.is_valid_wm_mode(v) { return .Some(v) }
+    }
+    .None
 }
 
 priv fn WinCompositor.leave_tiles(mut c: WinCompositor, wid: u32) {
@@ -426,6 +623,7 @@ priv fn WinCompositor.now_minimized(mut c: WinCompositor, mi: u64, away: bool) -
 }
 
 priv fn WinCompositor.recompute_and_apply(mut c: WinCompositor) needs { Win32Platform } {
+    c.reconcile_layout()
     let t0 = std.perf.now_ns()
     let work = c.primary_work_area()
     let wi = c.ws_idx()
@@ -843,7 +1041,7 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
         return c.morphglass.config.to_json()
     }
     if cmd == "reload_morphglass" {
-        c.morphglass.set_config(osmund_wm_core.morphglass.load_morphglass_config(c.home_dir))
+        c.set_morphglass_config(osmund_wm_core.morphglass.load_morphglass_config(c.home_dir))
         return "ok"
     }
     if cmd == "reload_layout" {
@@ -925,8 +1123,9 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
             )
         }
         c.safe_areas = osmund_wm_core.safe_area.load_safe_areas(c.home_dir)
-        c.morphglass.set_config(osmund_wm_core.morphglass.load_morphglass_config(c.home_dir))
+        c.set_morphglass_config(osmund_wm_core.morphglass.load_morphglass_config(c.home_dir))
         c.config = move fresh
+        c.load_window_prefs()
         c.recompute_and_apply()
         return "ok"
     }
@@ -1109,7 +1308,7 @@ priv fn WinCompositor.run_dispatcher(mut c: WinCompositor, disp: str, arg: str) 
         let en = a == "on" || a == "true" || a == "1" || (a == "toggle" && !c.morphglass.config.enabled)
         let cfg_mg = c.morphglass.config
         cfg_mg.enabled = en
-        c.morphglass.set_config(cfg_mg)
+        c.set_morphglass_config(cfg_mg)
         return "ok"
     }
     if disp == "togglesplit" {
@@ -1556,6 +1755,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let cfg_path = ""
     let port: u16 = 0u16
     let shell_pipe = "osmund-wm"       // where the shell asks for windows; the supervisor says so if it is another
+    let overlay_pipe = ""
     let dry_run = false
     let oneshot = false
     let enable_mcp = false
@@ -1578,6 +1778,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         } else if a == "--port" && i + 1u64 < args.len() {
             i += 1u64
             port = (std.num.parse_u64(args[i]) ?? 0u64).to_u16()
+        } else if a == "--overlay-pipe" && i + 1u64 < args.len() {
+            i += 1u64
+            overlay_pipe = args[i].clone()
         } else if a == "--dry-run" {
             dry_run = true
         } else if a == "--oneshot" {
@@ -1618,8 +1821,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
 
     provide { Win32Platform } {
         Win32Platform.install_ctrl_handler()
+        if !overlay_pipe.is_empty() {
+            let pipe_raw: [u8] = overlay_pipe
+            Win32Platform.set_overlay_pipe(pipe_raw)
+        }
         let comp = WinCompositor.new(move hcfg, cfg_path, home, dry_run)
         comp.refresh_monitors()
+        comp.load_window_prefs()
+        comp.set_morphglass_config(osmund_wm_core.morphglass.load_morphglass_config(home))
+        comp.recompute_and_apply()
         comp.sync_live_windows()
         comp.register_config_hotkeys()
 
@@ -1645,9 +1855,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
             let hooks_ok = if !dry_run { Win32Platform.install_event_hooks() != 0u32 } else { false }
             let cmd_buf: [u8; 4096] = [0u8; 4096]
             let poll_tick = 0u32
+            let dragging = false
             while comp.running && Win32Platform.quit_requested() == 0u32 {
                 // Event-driven wait on IPC socket (0.0% idle CPU, instant <1ms wake on IPC!)
-                Win32Platform.wait_ipc(listen_sock, 40u32)
+                // While a window is being dragged, sample at ~120 Hz so previews keep up.
+                Win32Platform.wait_ipc(listen_sock, if dragging { 8u32 } else { 40u32 })
                 if listen_sock >= 0i64 {
                     loop () {
                         let c_sock: i64 = -1i64
@@ -1669,7 +1881,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
                     let _ = comp.run_dispatcher(d, a)
                 }
                 if hooks_ok {
-                    if Win32Platform.take_event_dirty() != 0u32 {
+                    let dirty = Win32Platform.take_event_dirty()
+                    let was_dragging = dragging
+                    dragging = comp.pump_drag()
+                    // Never re-tile under the user's hand; catch up once the drag ends.
+                    if !dragging && (dirty != 0u32 || was_dragging) {
                         comp.sync_live_windows()
                     }
                 } else {
@@ -1689,6 +1905,286 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     0u8
 }
 
+priv fn qs_wire(target: str, func: str, args_json: str) -> str {
+    "{\"target\":\"$target\",\"fn\":\"$func\",\"args\":[$args_json]}"
+}
+
+priv fn WinCompositor.set_snap_preview(mut c: WinCompositor, next: osmund_wm_core.layout_preset.SnapPreviewState) needs { Win32Platform } {
+    let prev = c.snap_preview
+    c.snap_preview = next
+    if c.dry_run { return }
+    if next.active == prev.active && (!next.active || next.rect == prev.rect) { return }
+    let wire = if next.active {
+        let lbl = osmund_wm_core.layout_preset.aero_snap_edge_label(next.edge)
+        qs_wire("snapPreview", "show", "\"${next.rect.x}\",\"${next.rect.y}\",\"${next.rect.w}\",\"${next.rect.h}\",\"$lbl\"")
+    } else {
+        qs_wire("snapPreview", "hide", "")
+    }
+    let raw: [u8] = wire
+    Win32Platform.qs_post(QS_SLOT_SNAP, raw)
+}
+
+/// Feeds one real mouse drag into the WM. Returns true while a drag is in progress.
+priv fn WinCompositor.pump_drag(mut c: WinCompositor) -> bool needs { Win32Platform } {
+    let hwnd: u64 = 0u64
+    let v: [i32; 12] = [0i32; 12]
+    let flags = Win32Platform.poll_drag(mut hwnd, mut v)
+    if flags == 0u32 { return false }
+    let s = DragSample {
+        hwnd: hwnd
+        start: osmund_wm_core.layout.Rect { x: v[0], y: v[1], w: v[2], h: v[3] }
+        cur: osmund_wm_core.layout.Rect { x: v[4], y: v[5], w: v[6], h: v[7] }
+        cx: v[8]
+        cy: v[9]
+        mods: v[10].to_u32()
+        kind: v[11]
+    }
+    if (flags & DRAG_ENDED) != 0u32 {
+        c.drag_end(s)
+        return false
+    }
+    c.drag_update(s)
+    true
+}
+
+/// A border drag resizes; a title-bar drag moves. Apps with custom frames report neither, so fall
+/// back to whether the size changed.
+priv fn drag_is_resize(s: DragSample) -> bool {
+    if s.kind == DRAG_KIND_RESIZE { return true }
+    if s.kind == DRAG_KIND_MOVE { return false }
+    s.cur.w != s.start.w || s.cur.h != s.start.h
+}
+
+/// False for a click, and for a drag cancelled with Esc (Windows puts the window back).
+priv fn drag_moved(s: DragSample) -> bool {
+    let dx = s.cur.x - s.start.x
+    let dy = s.cur.y - s.start.y
+    dx >= DRAG_MIN_PX || dx <= -DRAG_MIN_PX || dy >= DRAG_MIN_PX || dy <= -DRAG_MIN_PX
+        || s.cur.w != s.start.w || s.cur.h != s.start.h
+}
+
+priv fn WinCompositor.drag_update(mut c: WinCompositor, s: DragSample) needs { Win32Platform } {
+    let .Some(mi) = c.find_by_hwnd(s.hwnd) else { return }
+    let none = osmund_wm_core.layout_preset.SnapPreviewState.inactive()
+    let kind = c.morph_update(mi, s)
+    // A group is moved or resized as one, so its members never snap on their own.
+    if kind == .Group || kind == .Divider {
+        c.set_snap_preview(none)
+        return
+    }
+    if drag_is_resize(s) || !drag_moved(s) || !c.config.aero_snap_enabled {
+        c.set_snap_preview(none)
+        return
+    }
+    let next = c.eval_snap_preview_at(c.windows[mi].win_id, s.cx, s.cy, s.mods)
+    c.set_snap_preview(next)
+    if next.active && c.morphglass.active_bridge is .Some(_) {
+        // The edge wins: never show two different outcomes for one drop.
+        c.morphglass.active_bridge = .None
+        c.publish_morphglass()
+    }
+}
+
+/// Runs the MorphGlass side of a drag and says what the drag means.
+priv fn WinCompositor.morph_update(mut c: WinCompositor, mi: u64, s: DragSample) -> osmund_wm_core.morphglass.MorphDragKind needs { Win32Platform } {
+    if !c.morphglass_active() || !drag_moved(s) { return .Free }
+    let wid = c.windows[mi].win_id
+    let wa = c.work_area_at(s.cx, s.cy)
+    let resize = drag_is_resize(s)
+    let shift = (s.mods & osmund_wm_core.hypr_config.MOD_SHIFT) != 0u32
+    if c.morph_drag_win != wid {
+        c.sync_morphglass_for_drag(wid, s)
+        c.morph_drag_win = wid
+        c.morph_base = s.start
+        if c.morphglass.cluster_of(wid) != 0u32 {
+            if c.morphglass.find_window_idx(wid) is .Some(ei) { c.morph_base = c.morphglass.windows[ei].rect }
+        }
+        let intent = osmund_wm_core.morphglass.MorphDragIntent.Move
+        if resize { intent = .Resize } else if shift { intent = .TearOut }
+        c.morph_drag = osmund_wm_core.morphglass.MorphDrag.free()
+        if c.morphglass.begin_drag(wid, intent, s.cx, s.cy) is .Some(d) {
+            c.morph_drag = d
+        } else {
+            // Windows has already started this resize, so it cannot be refused: treat it as a shared-edge
+            // drag that goes nowhere, and the group's own rects are put back at the end.
+            c.morph_drag.kind = .Divider
+            c.morph_drag.cluster_id = c.morphglass.cluster_of(wid)
+            c.morph_drag.divider_index = 0xFFFFu64
+        }
+    } else if c.morph_drag.kind == .Group && shift {
+        // Shift pressed part-way: leave the group where it is and pull this window out of it.
+        if c.morphglass.begin_drag(wid, .TearOut, s.cx, s.cy) is .Some(d) { c.morph_drag = d }
+    }
+
+    let kind = c.morph_drag.kind
+    if kind == .Group {
+        let _ = c.morphglass.update_drag(c.morph_drag, s.cur.x - c.morph_base.x, s.cur.y - c.morph_base.y, wa)
+        // Windows itself is moving the window under the pointer.
+        c.apply_cluster(c.morph_drag.cluster_id, wid)
+    } else if kind == .Divider {
+        let (dx, dy) = c.shared_edge_travel(wid, s.cur)
+        let _ = c.morphglass.update_drag(c.morph_drag, dx, dy, wa)
+        c.apply_cluster(c.morph_drag.cluster_id, wid)
+    } else if !resize {
+        let _ = c.morphglass.preview_drag(wid, s.cur, wa)
+    }
+    c.publish_morphglass()
+    kind
+}
+
+/// How far the shared edge has moved: the far edge for the first window of the pair, the near edge for the second.
+priv fn WinCompositor.shared_edge_travel(c: WinCompositor, wid: u32, cur: osmund_wm_core.layout.Rect) -> (i32, i32) {
+    let .Some(ci) = c.morphglass.find_cluster_idx(c.morph_drag.cluster_id) else { return (0i32, 0i32) }
+    if c.morph_drag.divider_index >= c.morphglass.clusters[ci].dividers.len() { return (0i32, 0i32) }
+    let b = c.morph_base
+    if c.morphglass.clusters[ci].dividers[c.morph_drag.divider_index].first_id == wid {
+        return ((cur.x + cur.w) - (b.x + b.w), (cur.y + cur.h) - (b.y + b.h))
+    }
+    (cur.x - b.x, cur.y - b.y)
+}
+
+/// Gives the engine the real on-screen rects before a drag. It owns the rects of fused windows, so those
+/// are kept, unless the window is no longer where the group left it.
+priv fn WinCompositor.sync_morphglass_for_drag(mut c: WinCompositor, drag_win: u32, s: DragSample) needs { Win32Platform } {
+    let cur_ws = c.ws_idx().to_u32()
+    for i in 0..c.windows.len() {
+        let wid = c.windows[i].win_id
+        let r = c.windows[i].rect
+        let shown = true
+        if wid == drag_win {
+            r = s.start
+        } else if !c.dry_run {
+            let v: [i32; 4] = [0i32; 4]
+            shown = Win32Platform.get_visual_rect(c.windows[i].hwnd, mut v) != 0u32
+            if shown {
+                r = osmund_wm_core.layout.Rect { x: v[0], y: v[1], w: v[2], h: v[3] }
+                if c.windows[i].floating { c.windows[i].rect = r }
+            }
+        }
+        if c.morphglass.cluster_of(wid) != 0u32 {
+            if c.morphglass.find_window_idx(wid) is .Some(ei) {
+                let er = c.morphglass.windows[ei].rect
+                let lim = if wid == drag_win { DRAG_LAG_PX } else { SLOT_DRIFT_PX }
+                let near = std.num.max(er.x - r.x, r.x - er.x) <= lim && std.num.max(er.y - r.y, r.y - er.y) <= lim
+                if near || !shown { r = er } else { c.morphglass.unregister_window(wid) }
+            }
+        }
+        let mw = osmund_wm_core.morphglass.MorphWindow.new(wid, r)
+        mw.hidden = !shown || (c.windows[i].workspace != cur_ws && !c.windows[i].pinned)
+        c.morphglass.register_window(mw)
+    }
+}
+
+/// Puts every window of a group where the engine says, except `skip` (0 = none).
+priv fn WinCompositor.apply_cluster(mut c: WinCompositor, cid: u32, skip: u32) needs { Win32Platform } {
+    let .Some(ci) = c.morphglass.find_cluster_idx(cid) else { return }
+    for k in 0..c.morphglass.clusters[ci].members.len() {
+        let wid = c.morphglass.clusters[ci].members[k]
+        if wid == skip { continue }
+        let .Some(ei) = c.morphglass.find_window_idx(wid) else { continue }
+        let .Some(mi) = c.find_by_id(wid) else { continue }
+        let r = c.morphglass.windows[ei].rect
+        c.float_window(mi)
+        if !c.dry_run {
+            // Only on a real change, so nothing is sent while the pointer rests.
+            let v: [i32; 4] = [0i32; 4]
+            let ok = Win32Platform.get_visual_rect(c.windows[mi].hwnd, mut v) != 0u32
+            if !ok || v[0] != r.x || v[1] != r.y || v[2] != r.w || v[3] != r.h {
+                Win32Platform.unmaximize(c.windows[mi].hwnd)
+                Win32Platform.set_window_rect(c.windows[mi].hwnd, r.x, r.y, r.w, r.h)
+            }
+        }
+        c.windows[mi].rect = r
+    }
+}
+
+priv fn WinCompositor.drag_end(mut c: WinCompositor, s: DragSample) needs { Win32Platform } {
+    // Decide from where the button was released, not from the last preview frame.
+    c.set_snap_preview(osmund_wm_core.layout_preset.SnapPreviewState.inactive())
+    let .Some(mi) = c.find_by_hwnd(s.hwnd) else { return }
+    let wid = c.windows[mi].win_id
+    // Catches a drag so quick that it ended before any movement was sampled.
+    let kind = c.morph_update(mi, s)
+    let started = c.morph_drag_win == wid
+    let drag = c.morph_drag
+    let cid = drag.cluster_id
+    c.morph_drag_win = 0u32
+    c.morph_drag = osmund_wm_core.morphglass.MorphDrag.free()
+    if c.morphglass.active_bridge is .Some(_) { c.morphglass.active_bridge = .None }
+    if !drag_moved(s) {
+        // Esc: Windows puts this window back, so bring its group back too.
+        if started && c.morphglass.cluster_of(wid) != 0u32 {
+            if c.morphglass.find_window_idx(wid) is .Some(ei) {
+                let er = c.morphglass.windows[ei].rect
+                let g = c.morphglass.cluster_of(wid)
+                let home = c.work_area_at(s.start.x, s.start.y)
+                if drag.kind == .Divider {
+                    let _ = c.morphglass.update_drag(drag, 0i32, 0i32, home)
+                } else {
+                    let _ = c.morphglass.move_cluster(g, c.morph_base.x - er.x, c.morph_base.y - er.y, home)
+                }
+                c.apply_cluster(g, 0u32)
+            }
+        }
+        c.publish_morphglass()
+        return
+    }
+    if kind == .Group || kind == .Divider {
+        c.apply_cluster(cid, 0u32)
+        c.publish_morphglass()
+        return
+    }
+    if !drag_is_resize(s) && c.config.aero_snap_enabled {
+        let hit = c.eval_snap_preview_at(wid, s.cx, s.cy, s.mods)
+        if hit.active {
+            if c.morphglass.cluster_of(wid) != 0u32 { c.morphglass.unregister_window(wid) }
+            c.float_window(mi)
+            c.place_floating(mi, hit.rect)
+            c.publish_morphglass()
+            return
+        }
+    }
+    if started && !drag_is_resize(s) {
+        if c.morphglass.commit_drop(wid, s.cur, c.work_area_at(s.cx, s.cy)) is .Some(out) {
+            match out {
+                .Fused { cluster_id, member_count, bounds } => {
+                    c.apply_cluster(cluster_id, 0u32)
+                    c.publish_morphglass()
+                    return
+                }
+                _ => {}
+            }
+        }
+    }
+    c.publish_morphglass()
+    if c.windows[mi].floating {
+        c.windows[mi].rect = s.cur
+    }
+}
+
+/// Takes a window out of the tiling tree so it keeps the rect it is given.
+priv fn WinCompositor.float_window(mut c: WinCompositor, mi: u64) needs { Win32Platform } {
+    if c.windows[mi].floating { return }
+    let wid = c.windows[mi].win_id
+    let ws = c.windows[mi].workspace.to_u64()
+    if ws < WS_COUNT {
+        let _ = c.ws_trees[ws].remove_window(wid)
+        let _ = c.ws_masters[ws].remove_window(wid)
+    }
+    c.windows[mi].floating = true
+    c.recompute_and_apply()
+}
+
+priv fn WinCompositor.place_floating(mut c: WinCompositor, mi: u64, r: osmund_wm_core.layout.Rect) needs { Win32Platform } {
+    c.windows[mi].rect = r
+    if c.morphglass.find_window_idx(c.windows[mi].win_id) is .Some(mwi) {
+        c.morphglass.windows[mwi].rect = r
+    }
+    if c.dry_run { return }
+    Win32Platform.unmaximize(c.windows[mi].hwnd)
+    Win32Platform.set_window_rect(c.windows[mi].hwnd, r.x, r.y, r.w, r.h)
+}
+
 priv fn WinCompositor.eval_snap_preview_at(
     c: WinCompositor,
     win_id: u32,
@@ -1696,7 +2192,7 @@ priv fn WinCompositor.eval_snap_preview_at(
     cy: i32,
     mods: u32,
 ) -> osmund_wm_core.layout_preset.SnapPreviewState {
-    let wa = c.primary_work_area()
+    let wa = c.work_area_at(cx, cy)
     if osmund_wm_core.layout_preset.detect_snap_zone_dead_zone_safe_with_mods(cx, cy, wa, 20i32, mods) is .Some(edge) {
         let sr = osmund_wm_core.layout_preset.aero_snap_rect(wa, edge, c.config.palette.gaps_in, c.config.palette.gaps_out)
         return osmund_wm_core.layout_preset.SnapPreviewState {
@@ -2033,19 +2529,19 @@ test "WinCompositor supports all 15 dead-zone-safe snap zones, j/snappreview, an
             comp.windows.push(ManagedWin {
                 win_id: 1u32, hwnd: 101u64, pid: 1001u32, workspace: 1u32
                 title: "One", class_name: "Terminal", floating: true, minimized: false
-                fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, group_id: 0u32
+                fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, mode_float: false, group_id: 0u32
                 rect: osmund_wm_core.layout.Rect { x: 200i32, y: 100i32, w: 640i32, h: 600i32 }
             })
             comp.windows.push(ManagedWin {
                 win_id: 2u32, hwnd: 102u64, pid: 1002u32, workspace: 1u32
                 title: "Two", class_name: "Editor", floating: true, minimized: false
-                fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, group_id: 0u32
+                fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, mode_float: false, group_id: 0u32
                 rect: osmund_wm_core.layout.Rect { x: 1000i32, y: 100i32, w: 420i32, h: 300i32 }
             })
             comp.windows.push(ManagedWin {
                 win_id: 3u32, hwnd: 103u64, pid: 1003u32, workspace: 1u32
                 title: "Three", class_name: "Browser", floating: true, minimized: false
-                fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, group_id: 0u32
+                fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, mode_float: false, group_id: 0u32
                 rect: osmund_wm_core.layout.Rect { x: 1000i32, y: 500i32, w: 420i32, h: 298i32 }
             })
             comp.focused_win = 3u32
@@ -2100,6 +2596,253 @@ test "WinCompositor supports all 15 dead-zone-safe snap zones, j/snappreview, an
     }
 }
 
+test "Real mouse drags snap to every edge and corner, and ignore clicks, Esc and border resizes" {
+    let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+    provide { std.sys.MemFs } {
+        provide { std.sys.SystemEnv } {
+            provide { Win32Platform } {
+            let comp = WinCompositor.new(move cfg, "", "/home/windrag", true)
+            comp.refresh_monitors()
+            assert comp.handle_ipc("dispatch safearea DISPLAY-1 28 0 160 0") == "ok"
+            let home = osmund_wm_core.layout.Rect { x: 700i32, y: 300i32, w: 500i32, h: 360i32 }
+            // Tiled on purpose: dragging a tiled window to an edge has to float it first.
+            comp.windows.push(ManagedWin {
+                win_id: 1u32, hwnd: 201u64, pid: 1u32, workspace: comp.ws_idx().to_u32()
+                title: "Drag", class_name: "App", floating: false, minimized: false
+                fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, mode_float: false, group_id: 0u32
+                rect: home
+            })
+            let wsi = comp.ws_idx()
+            let _ = comp.ws_trees[wsi].insert_window(1u32, 0u32, comp.primary_work_area())
+            comp.focused_win = 1u32
+
+            let wa = comp.primary_work_area()
+            let l = wa.x + 2i32
+            let r = wa.x + wa.w - 2i32
+            let t = wa.y + 2i32
+            let b = wa.y + wa.h - 2i32
+            let mx = wa.x + wa.w / 2i32
+            let my = wa.y + wa.h / 2i32
+            // (cursor x, cursor y, modifiers) -> zone. x = 5 is inside the 160 px dead strip.
+            let xs: [i32; 14] = [l, 5i32, r, mx, mx, mx, l, r, l, r, l, r, mx, l]
+            let ys: [i32; 14] = [my, my, my, t, t, b, t, t, b, b, my, my, t, my]
+            let ms: [u32; 14] = [0u32, 0u32, 0u32, 0u32, osmund_wm_core.hypr_config.MOD_CTRL, 0u32, 0u32, 0u32, 0u32, 0u32, osmund_wm_core.hypr_config.MOD_SHIFT, osmund_wm_core.hypr_config.MOD_SHIFT, osmund_wm_core.hypr_config.MOD_SHIFT, osmund_wm_core.hypr_config.MOD_ALT]
+            let names: [str; 14] = ["left", "left", "right", "max", "top", "bottom", "tl", "tr", "bl", "br", "1/3", "third_right", "middlethird", "2/3"]
+            for i in 0..names.len() {
+                let s = DragSample {
+                    hwnd: 201u64, start: home
+                    cur: osmund_wm_core.layout.Rect { x: home.x + 60i32, y: home.y + 40i32, w: home.w, h: home.h }
+                    cx: xs[i], cy: ys[i], mods: ms[i], kind: DRAG_KIND_MOVE
+                }
+                comp.drag_update(s)
+                assert comp.snap_preview.active
+                comp.drag_end(s)
+                assert !comp.snap_preview.active && comp.windows[0u64].floating
+                let got = comp.windows[0u64].rect
+                assert comp.handle_ipc("dispatch aerosnap ${names[i]}") == "ok"
+                assert comp.windows[0u64].rect == got
+            }
+
+            // Away from every edge: the window stays exactly where it was dropped.
+            let free = osmund_wm_core.layout.Rect { x: 640i32, y: 340i32, w: 500i32, h: 360i32 }
+            let drop = DragSample { hwnd: 201u64, start: home, cur: free, cx: mx, cy: my, mods: 0u32, kind: DRAG_KIND_MOVE }
+            comp.drag_end(drop)
+            assert comp.windows[0u64].rect == free
+
+            // A click, or Esc during a drag, at the edge must not snap.
+            comp.drag_end(DragSample { hwnd: 201u64, start: free, cur: free, cx: l, cy: my, mods: 0u32, kind: DRAG_KIND_MOVE })
+            assert comp.windows[0u64].rect == free
+            // Resizing by the border up to the edge must not snap, even when the app hides the hit kind.
+            let wide = osmund_wm_core.layout.Rect { x: wa.x, y: 340i32, w: free.w + free.x - wa.x, h: 360i32 }
+            let kinds: [i32; 2] = [DRAG_KIND_RESIZE, 0i32]
+            for i in 0..kinds.len() {
+                let rs = DragSample { hwnd: 201u64, start: free, cur: wide, cx: l, cy: my, mods: 0u32, kind: kinds[i] }
+                comp.drag_update(rs)
+                assert !comp.snap_preview.active
+                comp.drag_end(rs)
+                assert comp.windows[0u64].rect == wide
+            }
+            // Edge snap switched off: nothing happens.
+            comp.config.aero_snap_enabled = false
+            comp.drag_end(DragSample { hwnd: 201u64, start: home, cur: free, cx: l, cy: my, mods: 0u32, kind: DRAG_KIND_MOVE })
+            assert comp.windows[0u64].rect == free
+            // A window the WM does not manage is left alone.
+            comp.drag_end(DragSample { hwnd: 999u64, start: home, cur: free, cx: l, cy: my, mods: 0u32, kind: DRAG_KIND_MOVE })
+            assert comp.pump_drag() == false
+            }
+        }
+    }
+}
+
+priv fn write_test_pref(name: str, text: str) -> bool needs { std.sys.Fs } {
+    let raw: [u8] = text
+    let b: Vec<u8> = Vec.with_capacity(raw.len())
+    for i in 0..raw.len() { b.push(raw[i]) }
+    try {
+        std.sys.Fs.make_dir_all("/home/winprefs/.config/osmund")?
+        std.sys.Fs.write("/home/winprefs/.config/osmund/$name", b)?
+        true
+    } catch { _ => false }
+}
+
+test "Changing layout applies to open windows, and the menu's choice survives a reload" {
+    let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+    provide { std.sys.MemFs } {
+        provide { std.sys.SystemEnv } {
+            provide { Win32Platform } {
+            let comp = WinCompositor.new(move cfg, "", "/home/winprefs", true)
+            comp.refresh_monitors()
+            let ws = comp.ws_idx()
+            for i in 1..=2u32 {
+                comp.windows.push(ManagedWin {
+                    win_id: i, hwnd: 300u64 + i.to_u64(), pid: i, workspace: ws.to_u32()
+                    title: "W", class_name: "App", floating: i == 2u32, minimized: false
+                    fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, mode_float: false, group_id: 0u32
+                    rect: osmund_wm_core.layout.Rect { x: 300i32, y: 200i32, w: 500i32, h: 400i32 }
+                })
+            }
+            let _ = comp.ws_trees[ws].insert_window(1u32, 0u32, comp.primary_work_area())
+            comp.ws_masters[ws].insert_window(1u32)
+            comp.recompute_and_apply()
+
+            // Tiling -> MorphGlass frees the tiled window; back to tiling takes back only that one.
+            assert comp.handle_ipc("keyword general:layout morphglass") == "ok"
+            assert comp.windows[0u64].floating && comp.ws_trees[ws].window_count == 0u32
+            assert comp.handle_ipc("keyword general:layout freedom") == "ok"
+            assert comp.windows[0u64].floating
+            assert comp.handle_ipc("keyword general:layout dwindle") == "ok"
+            assert !comp.windows[0u64].floating && comp.ws_trees[ws].window_count == 1u32
+            assert comp.windows[1u64].floating
+
+            assert write_test_pref("window-layout.conf", "# osmund-layout: morphglass\ngeneral {\n    layout = floating\n}\n")
+            assert write_test_pref("window-gestures.json", "{\n  \"shake_minimize\": true,\n  \"edge_snap\": false\n}")
+            assert comp.handle_ipc("reload") == "ok"
+            assert comp.config.layout_name == "morphglass" && !comp.config.aero_snap_enabled
+            assert comp.windows[0u64].floating
+            // A layout package rewrites the file without the marker: the old pick must not win.
+            assert write_test_pref("window-layout.conf", "# Managed by OSmund ShellLayoutAdapter\ngeneral {\n    layout = dwindle\n}\n")
+            assert write_test_pref("window-gestures.json", "{\"edge_snap\":true}")
+            assert comp.handle_ipc("reload") == "ok"
+            assert comp.config.layout_name == "dwindle" && comp.config.aero_snap_enabled
+            }
+        }
+    }
+}
+
+test "Real mouse drags fuse, move, resize, tear out and forget MorphGlass windows" {
+    let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+    provide { std.sys.MemFs } {
+        provide { std.sys.SystemEnv } {
+            provide { Win32Platform } {
+            let comp = WinCompositor.new(move cfg, "", "/home/winmorph", true)
+            comp.refresh_monitors()
+            let a0 = osmund_wm_core.layout.Rect { x: 300i32, y: 200i32, w: 400i32, h: 400i32 }
+            let b0 = osmund_wm_core.layout.Rect { x: 900i32, y: 200i32, w: 400i32, h: 400i32 }
+            for i in 1..=2u32 {
+                comp.windows.push(ManagedWin {
+                    win_id: i, hwnd: 400u64 + i.to_u64(), pid: i, workspace: comp.ws_idx().to_u32()
+                    title: "W", class_name: "App", floating: true, minimized: false
+                    fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, mode_float: false, group_id: 0u32
+                    rect: if i == 1u32 { a0 } else { b0 }
+                })
+            }
+            assert comp.handle_ipc("keyword general:layout freedom") == "ok"
+
+            // Switched off on Freedom: windows never join. The MorphGlass layout joins regardless.
+            let near = osmund_wm_core.layout.Rect { x: 710i32, y: 204i32, w: 400i32, h: 400i32 }
+            let join = DragSample { hwnd: 402u64, start: b0, cur: near, cx: 900i32, cy: 215i32, mods: 0u32, kind: DRAG_KIND_MOVE }
+            assert comp.handle_ipc("dispatch morphglass_enable off") == "ok"
+            comp.drag_update(join)
+            assert comp.morphglass.active_bridge is .None
+            comp.drag_end(join)
+            assert comp.morphglass.clusters.len() == 0u64 && comp.windows[1u64].rect == near
+            comp.windows[1u64].rect = b0
+            assert comp.handle_ipc("keyword general:layout morphglass") == "ok"
+
+            // Bridge preview, then join on release, side by side.
+            comp.drag_update(join)
+            assert comp.morphglass.active_bridge is .Some(_)
+            assert comp.morphglass.clusters.len() == 0u64
+            comp.drag_end(join)
+            assert comp.morphglass.clusters.len() == 1u64 && comp.morphglass.active_bridge is .None
+            let gap = comp.morphglass.config.inner_divider_px
+            let a = comp.windows[0u64].rect
+            let b = comp.windows[1u64].rect
+            assert b.x == a.x + a.w + gap && b.y == near.y
+
+            // A plain drag moves the whole group a long way, live, and stays joined.
+            let far = osmund_wm_core.layout.Rect { x: a.x + 260i32, y: a.y + 150i32, w: a.w, h: a.h }
+            let mv = DragSample { hwnd: 401u64, start: a, cur: far, cx: 800i32, cy: 365i32, mods: 0u32, kind: DRAG_KIND_MOVE }
+            comp.drag_update(mv)
+            assert comp.windows[1u64].rect.x == b.x + 260i32 && comp.windows[1u64].rect.y == b.y + 150i32
+            comp.drag_end(mv)
+            assert comp.windows[0u64].rect == far && comp.morphglass.clusters.len() == 1u64
+
+            // Esc puts the group back.
+            let off = osmund_wm_core.layout.Rect { x: far.x - 90i32, y: far.y, w: far.w, h: far.h }
+            comp.drag_update(DragSample { hwnd: 401u64, start: far, cur: off, cx: 700i32, cy: 365i32, mods: 0u32, kind: DRAG_KIND_MOVE })
+            assert comp.windows[1u64].rect.x == b.x + 170i32
+            comp.drag_end(DragSample { hwnd: 401u64, start: far, cur: far, cx: 700i32, cy: 365i32, mods: 0u32, kind: DRAG_KIND_MOVE })
+            assert comp.windows[1u64].rect.x == b.x + 260i32 && comp.windows[0u64].rect == far
+
+            // Esc during a shared-edge resize gives both sides their size back.
+            let half = osmund_wm_core.layout.Rect { x: far.x, y: far.y, w: far.w + 30i32, h: far.h }
+            let was_b = comp.windows[1u64].rect
+            comp.drag_update(DragSample { hwnd: 401u64, start: far, cur: half, cx: far.x + half.w, cy: 500i32, mods: 0u32, kind: DRAG_KIND_RESIZE })
+            assert comp.windows[1u64].rect.w == was_b.w - 30i32
+            comp.drag_end(DragSample { hwnd: 401u64, start: far, cur: far, cx: far.x + half.w, cy: 500i32, mods: 0u32, kind: DRAG_KIND_RESIZE })
+            assert comp.windows[1u64].rect == was_b && comp.windows[0u64].rect == far
+
+            // Dragging the shared edge resizes both sides and keeps the outer bounds.
+            let bb = comp.windows[1u64].rect
+            let wide = osmund_wm_core.layout.Rect { x: far.x, y: far.y, w: far.w + 50i32, h: far.h }
+            let rs = DragSample { hwnd: 401u64, start: far, cur: wide, cx: far.x + wide.w, cy: 500i32, mods: 0u32, kind: DRAG_KIND_RESIZE }
+            comp.drag_update(rs)
+            comp.drag_end(rs)
+            assert comp.windows[0u64].rect == wide
+            assert comp.windows[1u64].rect.x == bb.x + 50i32 && comp.windows[1u64].rect.w == bb.w - 50i32
+
+            // A group dragged to the screen edge does not snap one member away.
+            let wa = comp.primary_work_area()
+            let edge = DragSample {
+                hwnd: 401u64, start: wide
+                cur: osmund_wm_core.layout.Rect { x: wa.x - 200i32, y: wide.y, w: wide.w, h: wide.h }
+                cx: wa.x + 1i32, cy: 600i32, mods: 0u32, kind: DRAG_KIND_MOVE
+            }
+            comp.drag_update(edge)
+            assert !comp.snap_preview.active
+            comp.drag_end(edge)
+            assert comp.windows[0u64].rect.x == wa.x && comp.morphglass.clusters.len() == 1u64
+
+            // Shift + a short pull goes back to its slot; Shift + a long pull leaves the group.
+            let slot = comp.windows[1u64].rect
+            let sh = osmund_wm_core.hypr_config.MOD_SHIFT
+            let short = osmund_wm_core.layout.Rect { x: slot.x + 20i32, y: slot.y, w: slot.w, h: slot.h }
+            let pull = DragSample { hwnd: 402u64, start: slot, cur: short, cx: 800i32, cy: 500i32, mods: sh, kind: DRAG_KIND_MOVE }
+            comp.drag_update(pull)
+            comp.drag_end(pull)
+            assert comp.windows[1u64].rect == slot && comp.morphglass.cluster_of(2u32) != 0u32
+            let out = osmund_wm_core.layout.Rect { x: slot.x + 300i32, y: slot.y, w: slot.w, h: slot.h }
+            let tear = DragSample { hwnd: 402u64, start: slot, cur: out, cx: 1000i32, cy: 500i32, mods: sh, kind: DRAG_KIND_MOVE }
+            comp.drag_update(tear)
+            comp.drag_end(tear)
+            assert comp.windows[1u64].rect == out && comp.morphglass.cluster_of(2u32) == 0u32
+
+            // A closed window is dropped from tiling, focus and MorphGlass.
+            assert comp.handle_ipc("keyword general:layout dwindle") == "ok"
+            let ws = comp.ws_idx()
+            let _ = comp.ws_trees[ws].insert_window(1u32, 0u32, wa)
+            comp.focused_win = 1u32
+            comp.ws_focused[ws] = 1u32
+            comp.forget_window(0u64)
+            assert comp.windows.len() == 1u64 && comp.windows[0u64].win_id == 2u32
+            assert comp.ws_trees[ws].window_count == 0u32 && comp.focused_win == 0u32 && comp.ws_focused[ws] == 0u32
+            assert comp.morphglass.find_window_idx(1u32) is .None
+            }
+        }
+    }
+}
+
 test "The dock hears of every open app: its program, minimised or not, and where it is" {
     let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
     provide { std.sys.MemFs } {
@@ -2109,13 +2852,13 @@ test "The dock hears of every open app: its program, minimised or not, and where
             comp.refresh_monitors()
             let here = ManagedWin {
                 win_id: 1u32, hwnd: 525022u64, pid: 7u32, workspace: 1u32, title: "old title", class_name: "MozillaWindowClass"
-                floating: true, minimized: false, fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false
+                floating: true, minimized: false, fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: false, mode_float: false
                 group_id: 0u32, rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 }
             }
             comp.windows.push(here)
             comp.windows.push(ManagedWin {
                 win_id: 2u32, hwnd: 99u64, pid: 8u32, workspace: 3u32, title: "", class_name: "Away"
-                floating: true, minimized: false, fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: true
+                floating: true, minimized: false, fullscreen: false, pseudo: false, pinned: false, hidden_by_wm: true, mode_float: false
                 group_id: 0u32, rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 }
             })
             comp.focused_win = 1u32

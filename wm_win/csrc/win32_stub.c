@@ -33,6 +33,19 @@ void osw_win_sleep_ms(uint32_t ms) { usleep(ms * 1000u); }
 uint32_t osw_win_install_event_hooks(void) { return 1u; }
 void osw_win_uninstall_event_hooks(void) {}
 uint32_t osw_win_take_event_dirty(void) { return 0u; }
+uint32_t osw_win_poll_drag(uint64_t *hwnd_out, int32_t *out, size_t out_len) {
+    (void)out; (void)out_len;
+    if (hwnd_out) *hwnd_out = 0u;
+    return 0u;
+}
+uint32_t osw_win_get_visual_rect(uint64_t hwnd_raw, int32_t *out, size_t out_len) {
+    (void)hwnd_raw; (void)out; (void)out_len; return 0u;
+}
+uint32_t osw_win_window_state(uint64_t hwnd_raw) { (void)hwnd_raw; return 2u; }
+void osw_win_set_minimized(uint64_t hwnd_raw, uint32_t minimized) { (void)hwnd_raw; (void)minimized; }
+void osw_win_unmaximize(uint64_t hwnd_raw) { (void)hwnd_raw; }
+void osw_win_set_overlay_pipe(const uint8_t *name, size_t len) { (void)name; (void)len; }
+void osw_win_qs_post(uint32_t slot, const uint8_t *data, size_t len) { (void)slot; (void)data; (void)len; }
 uint32_t osw_win_get_dpi_for_window(uint64_t hwnd_raw) { (void)hwnd_raw; return 96u; }
 
 uint64_t osw_win_get_monitors(int32_t *out_rects, size_t out_len) {
@@ -62,7 +75,6 @@ void osw_win_get_window_meta(uint64_t hwnd_raw,
 }
 
 uint64_t osw_win_app_windows(uint64_t *out, size_t len) { (void)out; (void)len; return 0u; }
-uint32_t osw_win_window_state(uint64_t hwnd_raw) { return hwnd_raw != 0u ? 2u : 0u; }
 void osw_win_hide_minimized(void) {}
 uint32_t osw_win_window_pid(uint64_t hwnd_raw) { (void)hwnd_raw; return 0u; }
 uint64_t osw_win_window_program(uint64_t hwnd_raw, uint8_t *buf, size_t cap) { (void)hwnd_raw; (void)buf; (void)cap; return 0u; }
