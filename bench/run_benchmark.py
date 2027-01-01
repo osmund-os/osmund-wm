@@ -716,7 +716,7 @@ def bench_real_hyprland_ecosystem() -> dict:
                         and lp_rst.get("dock_floating") is False
                         and mon_rst[0]["reserved"] == [0, 0, 0, 0]
                         and len(sa_j.get("monitors", [])) == 1
-                        and sa_j["monitors"][0]["insets"]["right"] == 80
+                        and sa_j["monitors"][0]["goodPart"] == {"x": 10, "y": 20, "width": sa_j["monitors"][0]["panel"]["width"] - 90, "height": sa_j["monitors"][0]["panel"]["height"] - 80}
                     ),
                     "frame_hash": snap_j.get("frame_hash"),
                     "blur_allocated_bytes": snap_j.get("blur_allocated_bytes"),

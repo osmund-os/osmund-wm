@@ -1,0 +1,562 @@
+/// What the user marked as broken on each screen: the shared file `display-safe-areas.json`, and what was switched live.
+///
+/// The format is described in `core/docs/SCREEN-DAMAGE.md` of osmund-os/osmund.
+namespace osmund_wm_core.damage_file
+
+/// A page that needs the whole panel has to ask again within this time, so that one that crashed doesn't keep it.
+pub const WHOLE_NS: u64 = 5_000_000_000u64
+/// More rectangles than this are merged into fewer, which cover at least the same.
+priv const MAX_ZONES: u64 = 256u64
+priv const MAX_FILE: u64 = 1_000_000u64
+
+/// What is marked on one screen, by its output name or a name that stands for every screen.
+pub struct Marked {
+    pub output: str
+    pub damage: osmund_wm_core.screen_damage.Damage
+    pub touch_works: bool
+    pub mask: bool
+}
+
+priv struct Live {
+    output: str
+    /// Until then the whole panel is used (0 = no).
+    whole_until: u64
+    /// Marks being tried out, and until when.
+    trial: Option<Marked>
+    trial_until: u64
+    /// Switched on or off by hand, whatever the file says.
+    enabled: Option<bool>
+}
+
+pub struct ScreenDamage {
+    marked: Vec<Marked>
+    live: Vec<Live>
+    pub loaded_from_file: bool
+}
+
+/// What to do with a screen now.
+pub struct Part {
+    /// Something is marked, so the shell must not add margins of its own.
+    pub marked: bool
+    pub good: osmund_wm_core.screen_damage.GoodPart
+    pub touch_works: bool
+    pub mask: bool
+    pub whole: bool
+    pub trying: bool
+}
+
+pub fn ScreenDamage.none() -> ScreenDamage { ScreenDamage { marked: Vec.new(), live: Vec.new(), loaded_from_file: false } }
+
+// ---- Reading the file ----
+
+/// Reads the file again. `false` when it is there but can't be read: what was known then stays. With no file, nothing is marked.
+pub fn ScreenDamage.load(mut s: ScreenDamage, home: str) -> bool needs { std.sys.Fs } {
+    let .Some(text) = file_text(home) else {
+        s.set_marked(Vec.new(), false)
+        return true
+    }
+    let .Some((marked, _)) = read_marks(text, 0.0) else { return false }
+    s.set_marked(move marked, true)
+    true
+}
+
+priv fn ScreenDamage.set_marked(mut s: ScreenDamage, move marked: Vec<Marked>, from_file: bool) {
+    s.marked = move marked
+    s.loaded_from_file = from_file
+    for i in 0..s.live.len() { s.live[i].enabled = .None }
+}
+
+/// The file's text. An unreadable or oversized file gives an empty text, which is no valid file.
+priv fn file_text(home: str) -> Option<str> needs { std.sys.Fs } {
+    let paths: [str; 2] = [if home.is_empty() { "" } else { "$home/.config/osmund/display-safe-areas.json" }, "/usr/share/osmund/display-safe-areas.json"]
+    for i in 0..paths.len() {
+        if paths[i].is_empty() || !(try { std.sys.Fs.exists(paths[i])? } catch { _ => false }) { continue }
+        let text = try { std.sys.Fs.read_text(paths[i])? } catch { _ => "" }
+        return .Some(if text.len() > MAX_FILE { "" } else { text })
+    }
+    .None
+}
+
+/// Everything marked in the file, and the marks being tried. `.None` when it isn't valid.
+priv fn read_marks(text: str, unix_now: f64) -> Option<(Vec<Marked>, Vec<Marked>)> {
+    let .Some(root) = parse_json(text) else { return .None }
+    if !(root is .Object { .. }) { return .None }
+    let marked: Vec<Marked> = Vec.new()
+    let trying: Vec<Marked> = Vec.new()
+    // `displays` first: it is the source, and `monitors` only repeats its margins
+    let sections: [str; 3] = ["displays", "monitors", "outputs"]
+    for i in 0..sections.len() {
+        let .Some(sec) = root.get_view(sections[i]) else { continue }
+        if sec is .List { items } {
+            for k in 0..items.len() { add_marks(mut marked, mut trying, entry_name(items[k]), items[k], unix_now) }
+        } else if sec is .Object { keys, values } {
+            for k in 0..keys.len() { add_marks(mut marked, mut trying, keys[k], values[k], unix_now) }
+        }
+    }
+    // One screen's margins with no name
+    if marked.is_empty() && (root.get_view("top") is .Some(_) || root.get_view("left") is .Some(_) || root.get_view("dead_zones") is .Some(_)) {
+        add_marks(mut marked, mut trying, "*", root, unix_now)
+    }
+    .Some((move marked, move trying))
+}
+
+priv fn entry_name(v: Json) -> str {
+    let keys: [str; 4] = ["output", "monitor", "display", "name"]
+    for i in 0..keys.len() {
+        if v.get_view(keys[i]) is .Some(n) { if n.as_str() is .Some(s) { return s } }
+    }
+    "*"
+}
+
+priv fn add_marks(mut marked: Vec<Marked>, mut trying: Vec<Marked>, name: str, v: Json, unix_now: f64) {
+    if name.is_empty() || name.len() > 128u64 || !(v is .Object { .. }) { return }
+    for i in 0..marked.len() { if marked[i].output == name { return } }
+    // Nothing is kept for this screen yet, only tried: margins from an older program still count
+    if !(flag(v, "only_trying") ?? false) { marked.push(read_entry(name, v)) }
+    let .Some(t) = v.get_view("trying") else { return }
+    if !(t is .Object { .. }) { return }
+    // Over, as whoever started it said
+    if t.get_view("until") is .Some(u) { if (u.as_f64() ?? std.f64.MAX) <= unix_now { return } }
+    trying.push(read_entry(name, t))
+}
+
+priv fn read_entry(name: str, v: Json) -> Marked {
+    let d = osmund_wm_core.screen_damage.Damage.none()
+    d.enabled = flag(v, "enabled") ?? true
+    let choice = ""
+    if v.get_view("choice") is .Some(c) { choice = c.as_str() ?? "" } else if v.get_view("line_choice") is .Some(c) { choice = c.as_str() ?? "" }
+    d.beside = choice == "beside"
+    let nested = false
+    if v.get_view("insets") is .Some(i) {
+        if i is .Object { .. } {
+            nested = true
+            read_margins(mut d, i)
+        }
+    }
+    if !nested { read_margins(mut d, v) }
+    if v.get_view("marked_on") is .Some(m) {
+        d.marked_w = pixels(m, "width")
+        d.marked_h = pixels(m, "height")
+    }
+    if v.get_view("dead_zones") is .Some(z) {
+        if z is .List { items } {
+            for k in 0..items.len() {
+                let w = std.num.max(pixels(items[k], "width"), pixels(items[k], "w"))
+                let h = std.num.max(pixels(items[k], "height"), pixels(items[k], "h"))
+                // Also drops the `{"edge": "left", "px": 150}` form, which repeats the margins
+                if w > 0i32 && h > 0i32 { d.zones.push(osmund_wm_core.screen_damage.Area.of(pixels(items[k], "x"), pixels(items[k], "y"), w, h)) }
+            }
+        }
+    }
+    d.zones = fewer(move d.zones)
+    Marked {
+        output: name.clone(), damage: move d, touch_works: flag(v, "touch_works") ?? false
+        mask: flag(v, "mask_oled_black") ?? (flag(v, "blackout_mask") ?? (flag(v, "mask_black") ?? true))
+    }
+}
+
+priv fn read_margins(mut d: osmund_wm_core.screen_damage.Damage, v: Json) {
+    d.left = pixels(v, "left")
+    d.top = pixels(v, "top")
+    d.right = pixels(v, "right")
+    d.bottom = pixels(v, "bottom")
+}
+
+priv fn pixels(v: Json, key: str) -> i32 {
+    let .Some(n) = v.get_view(key) else { return 0i32 }
+    let f = n.as_f64() ?? 0.0
+    if f > 0.0 { (std.num.min(f, 32767.0) + 0.5).to_i32() } else { 0i32 }
+}
+
+priv fn flag(v: Json, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(b) { b.as_bool() } else { .None }
+}
+
+/// At most `MAX_ZONES` rectangles that cover at least the same: whole squares of a grid, as coarse as it takes.
+priv fn fewer(move zones: Vec<osmund_wm_core.screen_damage.Area>) -> Vec<osmund_wm_core.screen_damage.Area> {
+    if zones.len() <= MAX_ZONES { return zones }
+    let g = 8i32
+    loop () {
+        let out = on_grid(zones, g)
+        if out.len() <= MAX_ZONES { return out }
+        g *= 2i32
+        continue()
+    }
+}
+
+priv fn on_grid(zones: [osmund_wm_core.screen_damage.Area], g: i32) -> Vec<osmund_wm_core.screen_damage.Area> {
+    let (cols, rows) = (1i32, 1i32)
+    for i in 0..zones.len() {
+        cols = std.num.max(cols, (zones[i].x1 + g - 1i32) / g)
+        rows = std.num.max(rows, (zones[i].y1 + g - 1i32) / g)
+    }
+    let cells: Vec<bool> = Vec.filled(cols.to_u64() * rows.to_u64(), false)
+    for i in 0..zones.len() {
+        for y in zones[i].y0 / g..(zones[i].y1 + g - 1i32) / g {
+            for x in zones[i].x0 / g..(zones[i].x1 + g - 1i32) / g { cells[y.to_u64() * cols.to_u64() + x.to_u64()] = true }
+        }
+    }
+    let out: Vec<osmund_wm_core.screen_damage.Area> = Vec.new()
+    for y in 0..rows {
+        let x = 0i32
+        while x < cols {
+            if !cells[y.to_u64() * cols.to_u64() + x.to_u64()] { x += 1i32; continue }
+            let from = x
+            while x < cols && cells[y.to_u64() * cols.to_u64() + x.to_u64()] { x += 1i32 }
+            let run = osmund_wm_core.screen_damage.Area { x0: from * g, y0: y * g, x1: x * g, y1: (y + 1i32) * g }
+            // Grows the same run of the row above
+            let grown = for k in 0..out.len() {
+                if out[k].x0 == run.x0 && out[k].x1 == run.x1 && out[k].y1 == run.y0 { out[k].y1 = run.y1; break true }
+            } else { false }
+            if !grown { out.push(run) }
+        }
+    }
+    out
+}
+
+// ---- JSON ----
+// Strict, and only what this file needs. The standard library's reader made the program about 50 KB larger.
+
+priv enum Json {
+    Null
+    Bool { value: bool }
+    Number { value: f64 }
+    Str { value: str }
+    List { items: Vec<Json> }
+    Object { keys: Vec<str>, values: Vec<Json> }
+}
+
+priv fn Json.get_view(v: Json, key: str) -> Option<view Json> {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] == key { return .Some(values[i]) } }
+    }
+    .None
+}
+
+priv fn Json.as_str(v: Json) -> Option<str> { if v is .Str { value } { .Some(value.clone()) } else { .None } }
+priv fn Json.as_f64(v: Json) -> Option<f64> { if v is .Number { value } { .Some(value) } else { .None } }
+priv fn Json.as_bool(v: Json) -> Option<bool> { if v is .Bool { value } { .Some(value) } else { .None } }
+
+/// `.None` unless the whole text is one valid value.
+priv fn parse_json(text: str) -> Option<Json> {
+    let b: [u8] = text
+    // A byte order mark, as Windows editors write
+    let at = if text.starts_with("\u{feff}") { 3u64 } else { 0u64 }
+    let .Some(v) = json_value(text, b, mut at, 0u32) else { return .None }
+    skip_space(b, mut at)
+    if at == b.len() { .Some(move v) } else { .None }
+}
+
+priv fn skip_space(b: [u8], mut at: u64) { while at < b.len() && (b[at] == 32u8 || b[at] == 9u8 || b[at] == 10u8 || b[at] == 13u8) { at += 1u64 } }
+
+/// Is `c` next? Then goes past it.
+priv fn take(b: [u8], mut at: u64, c: u8) -> bool {
+    skip_space(b, mut at)
+    if at >= b.len() || b[at] != c { return false }
+    at += 1u64
+    true
+}
+
+priv fn json_value(text: str, b: [u8], mut at: u64, depth: u32) -> Option<Json> {
+    if depth > 32u32 { return .None }
+    skip_space(b, mut at)
+    if at >= b.len() { return .None }
+    let c = b[at]
+    if c == 34u8 {
+        let .Some(s) = json_string(text, b, mut at) else { return .None }
+        return .Some(.Str { value: s })
+    }
+    if c == 91u8 {
+        at += 1u64
+        let items: Vec<Json> = Vec.new()
+        if take(b, mut at, 93u8) { return .Some(.List { items: move items }) }
+        loop () {
+            let .Some(v) = json_value(text, b, mut at, depth + 1u32) else { return .None }
+            items.push(move v)
+            if take(b, mut at, 93u8) { return .Some(.List { items: move items }) }
+            if !take(b, mut at, 44u8) { return .None }
+            continue()
+        }
+    }
+    if c == 123u8 {
+        at += 1u64
+        let keys: Vec<str> = Vec.new()
+        let values: Vec<Json> = Vec.new()
+        if take(b, mut at, 125u8) { return .Some(.Object { keys: move keys, values: move values }) }
+        loop () {
+            skip_space(b, mut at)
+            let .Some(k) = json_string(text, b, mut at) else { return .None }
+            if !take(b, mut at, 58u8) { return .None }
+            let .Some(v) = json_value(text, b, mut at, depth + 1u32) else { return .None }
+            keys.push(k)
+            values.push(move v)
+            if take(b, mut at, 125u8) { return .Some(.Object { keys: move keys, values: move values }) }
+            if !take(b, mut at, 44u8) { return .None }
+            continue()
+        }
+    }
+    let from = at
+    while at < b.len() && (b[at] == 43u8 || b[at] == 45u8 || b[at] == 46u8 || (b[at] >= 48u8 && b[at] <= 57u8) || (b[at] >= 65u8 && b[at] <= 90u8) || (b[at] >= 97u8 && b[at] <= 122u8)) { at += 1u64 }
+    let word = text[from..at]
+    if word == "true" { return .Some(.Bool { value: true }) }
+    if word == "false" { return .Some(.Bool { value: false }) }
+    if word == "null" { return .Some(.Null) }
+    if !(c == 45u8 || (c >= 48u8 && c <= 57u8)) { return .None }
+    let n = std.num.parse_f64(word) ?? std.f64.NAN
+    if n == n { .Some(.Number { value: n }) } else { .None }
+}
+
+/// Escapes are checked but left as they are: no name or key that matters here has any.
+priv fn json_string(text: str, b: [u8], mut at: u64) -> Option<str> {
+    if at >= b.len() || b[at] != 34u8 { return .None }
+    at += 1u64
+    let from = at
+    while at < b.len() {
+        if b[at] == 34u8 {
+            at += 1u64
+            return .Some(text[from..at - 1u64].clone())
+        }
+        if b[at] < 32u8 { return .None }
+        at += if b[at] == 92u8 { 2u64 } else { 1u64 }
+    }
+    .None
+}
+
+// ---- What is in force ----
+
+priv fn find_marked(list: [Marked], output: str) -> Option<u64> {
+    for i in 0..list.len() { if list[i].output == output { return .Some(i) } }
+    let low = output.lower()
+    for i in 0..list.len() { if list[i].output.lower() == low { return .Some(i) } }
+    let any: [str; 4] = ["primary", "default", "*", "all"]
+    for k in 0..any.len() { for i in 0..list.len() { if list[i].output == any[k] { return .Some(i) } } }
+    .None
+}
+
+priv fn ScreenDamage.live_of(mut s: ScreenDamage, output: str) -> u64 {
+    for i in 0..s.live.len() { if s.live[i].output == output { return i } }
+    s.live.push(Live { output: output.clone(), whole_until: 0u64, trial: .None, trial_until: 0u64, enabled: .None })
+    s.live.len() - 1u64
+}
+
+/// The good part of the screen `output`, which is `w` by `h` logical pixels.
+pub fn ScreenDamage.part(s: ScreenDamage, output: str, w: i32, h: i32) -> Part {
+    let whole = osmund_wm_core.screen_damage.GoodPart { rect: osmund_wm_core.screen_damage.Area.of(0i32, 0i32, w, h), kept: Vec.new(), clamped: false }
+    let out = Part { marked: false, good: move whole, touch_works: false, mask: true, whole: false, trying: false }
+    // Phones need a taller part than a wide screen does
+    let limits = if h > w { osmund_wm_core.screen_damage.PHONE } else { osmund_wm_core.screen_damage.DESKTOP }
+    for i in 0..s.live.len() {
+        if s.live[i].output != output { continue }
+        if s.live[i].trial is .Some(t) {
+            out.trying = true
+            out.marked = true
+            if (s.live[i].enabled ?? t.damage.enabled) {
+                out.good = solve(t, w, h, limits)
+                out.touch_works = t.touch_works
+                out.mask = t.mask
+            }
+            return out
+        }
+        if s.live[i].whole_until != 0u64 {
+            out.marked = true
+            out.whole = true
+            return out
+        }
+    }
+    let .Some(k) = find_marked(s.marked, output) else { return out }
+    out.marked = true
+    let on = s.marked[k].damage.enabled
+    for i in 0..s.live.len() { if s.live[i].output == output { on = s.live[i].enabled ?? on } }
+    if on {
+        out.good = solve(s.marked[k], w, h, limits)
+        out.touch_works = s.marked[k].touch_works
+        out.mask = s.marked[k].mask
+    }
+    out
+}
+
+/// Works it out as if switched on: whether it is has been decided.
+priv fn solve(m: Marked, w: i32, h: i32, limits: osmund_wm_core.screen_damage.Limits) -> osmund_wm_core.screen_damage.GoodPart {
+    let d = m.damage.clone()
+    d.enabled = true
+    d.good_part(w, h, limits)
+}
+
+/// Is it in force on this screen?
+pub fn ScreenDamage.is_on(s: ScreenDamage, output: str) -> bool {
+    for i in 0..s.live.len() {
+        if s.live[i].output != output { continue }
+        if s.live[i].trial is .Some(t) { return s.live[i].enabled ?? t.damage.enabled }
+        if s.live[i].enabled is .Some(e) { return e }
+    }
+    if find_marked(s.marked, output) is .Some(k) { s.marked[k].damage.enabled } else { false }
+}
+
+// ---- Switching ----
+
+pub fn ScreenDamage.set_enabled(mut s: ScreenDamage, output: str, on: bool) {
+    let i = s.live_of(output)
+    s.live[i].enabled = .Some(on)
+}
+
+/// Uses the whole panel for five more seconds, for a page that shows all of it.
+pub fn ScreenDamage.use_whole(mut s: ScreenDamage, output: str, now: u64) {
+    let i = s.live_of(output)
+    s.live[i].whole_until = now + WHOLE_NS
+}
+
+/// Tries the marks the file has under `trying` for a while. `false` when it has none for this screen.
+pub fn ScreenDamage.try_marks(mut s: ScreenDamage, output: str, home: str, until: u64, unix_now: f64) -> bool needs { std.sys.Fs } {
+    let .Some(text) = file_text(home) else { return false }
+    let .Some((_, trying)) = read_marks(text, unix_now) else { return false }
+    let .Some(k) = find_marked(trying, output) else { return false }
+    let i = s.live_of(output)
+    s.live[i].trial = .Some(Marked {
+        output: output.clone(), damage: trying[k].damage.clone(), touch_works: trying[k].touch_works, mask: trying[k].mask
+    })
+    s.live[i].trial_until = until
+    s.live[i].enabled = .None
+    true
+}
+
+/// The marks being tried stay. Writing them to the file is up to whoever asked for the trial.
+pub fn ScreenDamage.keep(mut s: ScreenDamage, output: str) -> bool {
+    let i = s.live_of(output)
+    let .Some(t) = std.mem.replace(mut s.live[i].trial, .None) else { return false }
+    s.live[i].trial_until = 0u64
+    for k in 0..s.marked.len() {
+        if s.marked[k].output == output {
+            s.marked[k] = move t
+            return true
+        }
+    }
+    s.marked.push(move t)
+    true
+}
+
+pub fn ScreenDamage.go_back(mut s: ScreenDamage, output: str) -> bool {
+    let i = s.live_of(output)
+    let had = s.live[i].trial is .Some(_)
+    s.live[i].trial = .None
+    s.live[i].trial_until = 0u64
+    had
+}
+
+pub fn ScreenDamage.end_whole(mut s: ScreenDamage) { for i in 0..s.live.len() { s.live[i].whole_until = 0u64 } }
+
+/// Ends what has run out. `true` if anything did.
+pub fn ScreenDamage.expire(mut s: ScreenDamage, now: u64) -> bool {
+    let any = false
+    for i in 0..s.live.len() {
+        if s.live[i].whole_until != 0u64 && now >= s.live[i].whole_until { s.live[i].whole_until = 0u64; any = true }
+        if s.live[i].trial_until != 0u64 && now >= s.live[i].trial_until { s.live[i].trial = .None; s.live[i].trial_until = 0u64; any = true }
+    }
+    any
+}
+
+/// How long until something runs out.
+pub fn ScreenDamage.runs_out_in(s: ScreenDamage, now: u64) -> Option<u64> {
+    let first = 0u64
+    for i in 0..s.live.len() {
+        let (a, b) = (s.live[i].whole_until, s.live[i].trial_until)
+        if a != 0u64 && (first == 0u64 || a < first) { first = a }
+        if b != 0u64 && (first == 0u64 || b < first) { first = b }
+    }
+    if first == 0u64 { .None } else if first > now { .Some(first - now) } else { .Some(1u64) }
+}
+
+// ---- Marks set by command ----
+
+/// The marks under exactly this name, added if there are none.
+priv fn ScreenDamage.own(mut s: ScreenDamage, output: str) -> u64 {
+    for i in 0..s.marked.len() { if s.marked[i].output == output { return i } }
+    s.marked.push(Marked { output: output.clone(), damage: osmund_wm_core.screen_damage.Damage.none(), touch_works: false, mask: true })
+    s.marked.len() - 1u64
+}
+
+pub fn ScreenDamage.set_margins(mut s: ScreenDamage, output: str, top: i32, bottom: i32, left: i32, right: i32) {
+    let i = s.own(output)
+    s.marked[i].damage.top = std.num.max(top, 0i32)
+    s.marked[i].damage.bottom = std.num.max(bottom, 0i32)
+    s.marked[i].damage.left = std.num.max(left, 0i32)
+    s.marked[i].damage.right = std.num.max(right, 0i32)
+}
+
+pub fn ScreenDamage.add_zone(mut s: ScreenDamage, output: str, zone: osmund_wm_core.screen_damage.Area) {
+    let i = s.own(output)
+    if zone.x0 >= 0i32 && zone.y0 >= 0i32 && zone.x1 > zone.x0 && zone.y1 > zone.y0 && s.marked[i].damage.zones.len() < MAX_ZONES { s.marked[i].damage.zones.push(zone) }
+}
+
+pub fn ScreenDamage.set_mask(mut s: ScreenDamage, output: str, on: bool) {
+    let i = s.own(output)
+    s.marked[i].mask = on
+}
+
+/// Forgets the marks on one screen, or on all.
+pub fn ScreenDamage.clear(mut s: ScreenDamage, output: str) {
+    let all = output.is_empty() || output == "*" || output == "all"
+    let i = 0u64
+    while i < s.marked.len() {
+        if all || s.marked[i].output == output { let _ = try { let _ = s.marked.remove(i)?; true } catch { _ => false } } else { i += 1u64 }
+    }
+}
+
+// ---- Tests ----
+
+priv fn test_file(text: str) -> ScreenDamage {
+    let s = ScreenDamage.none()
+    if read_marks(text, 0.0) is .Some((m, _)) { s.set_marked(move m, true) }
+    s
+}
+
+test "damage file: displays win over monitors, older files still work, broken ones are refused" {
+    let s = test_file("{\"version\":2,\"displays\":[{\"output\":\"eDP-1\",\"marked_on\":{\"width\":1536,\"height\":960},\"insets\":{\"top\":0},\"dead_zones\":[{\"x\":0,\"y\":0,\"width\":150,\"height\":960},{\"edge\":\"left\",\"px\":9}],\"new\":[1,{}]}],\"monitors\":{\"eDP-1\":{\"left\":700},\"DP-1\":{\"top\":30,\"blackout_mask\":false}}}")
+    assert s.part("eDP-1", 1536i32, 960i32).good.rect == osmund_wm_core.screen_damage.Area.of(150i32, 0i32, 1386i32, 960i32)
+    assert s.part("edp-1", 1536i32, 960i32).marked && !s.part("HDMI-1", 1536i32, 960i32).marked
+    let dp = s.part("DP-1", 1920i32, 1080i32)
+    assert dp.good.rect == osmund_wm_core.screen_damage.Area.of(0i32, 30i32, 1920i32, 1050i32) && !dp.mask
+    let old = test_file("{\"monitors\":[{\"monitor\":\"*\",\"insets\":{\"right\":100}}]}")
+    assert old.part("any", 1920i32, 1080i32).good.rect.x1 == 1820i32
+    assert read_marks("", 0.0) is .None && read_marks("{\"displays\":[", 0.0) is .None && read_marks("[1]", 0.0) is .None
+    assert read_marks("{}", 0.0) is .Some(_)
+    let bad: [str; 9] = ["{\"a\":1,}", "{\"a\" 1}", "{} x", "{\"a\":tru}", "{\"a\":1x}", "{\"a", "{\"a\":[1 2]}", "{'a':1}", "{\"a\":\"b\\"]
+    for i in 0..bad.len() { assert read_marks(bad[i], 0.0) is .None }
+    assert read_marks(" {\"a\" : [ -1.5e2 , null, \"q\\\"}\", {} ], \"b\":true }\n", 0.0) is .Some(_)
+    let deep = ""
+    for _ in 0..5000u32 { deep = "$deep[" }
+    assert read_marks(deep, 0.0) is .None
+}
+
+test "damage file: a trial that is over is ignored, and a screen with only a trial keeps its older margins" {
+    let text = "{\"displays\":[{\"output\":\"A\",\"only_trying\":true,\"trying\":{\"until\":1000,\"token\":\"x\",\"insets\":{\"left\":300}}}],\"monitors\":{\"A\":{\"left\":90}}}"
+    let .Some((marked, trying)) = read_marks(text, 999.0) else { assert false; return }
+    assert marked.len() == 1u64 && marked[0u64].damage.left == 90i32 && trying.len() == 1u64 && trying[0u64].damage.left == 300i32
+    let .Some((_, over)) = read_marks(text, 1000.0) else { assert false; return }
+    assert over.is_empty()
+}
+
+test "damage file: whole and trial end by themselves, and switching by hand overrides the file" {
+    let s = test_file("{\"displays\":[{\"output\":\"A\",\"enabled\":true,\"insets\":{\"left\":200}}]}")
+    let cut = osmund_wm_core.screen_damage.Area.of(200i32, 0i32, 1720i32, 1080i32)
+    let all = osmund_wm_core.screen_damage.Area.of(0i32, 0i32, 1920i32, 1080i32)
+    s.use_whole("A", 1000u64)
+    assert s.part("A", 1920i32, 1080i32).good.rect == all && s.part("A", 1920i32, 1080i32).marked
+    assert !s.expire(WHOLE_NS) && s.runs_out_in(1000u64) == .Some(WHOLE_NS) && s.expire(1000u64 + WHOLE_NS)
+    assert s.part("A", 1920i32, 1080i32).good.rect == cut && s.runs_out_in(0u64) is .None
+    s.set_enabled("A", false)
+    assert !s.is_on("A") && s.part("A", 1920i32, 1080i32).good.rect == all && s.part("A", 1920i32, 1080i32).marked
+    s.set_enabled("A", true)
+    assert s.is_on("A") && s.part("A", 1920i32, 1080i32).good.rect == cut
+}
+
+test "damage file: thousands of marks become few that cover the same" {
+    let zones: Vec<osmund_wm_core.screen_damage.Area> = Vec.new()
+    for i in 0..3000i32 { zones.push(osmund_wm_core.screen_damage.Area.of(100i32 + i % 60i32 * 13i32, 50i32 + i / 60i32 * 17i32, 5i32, 5i32)) }
+    let few = fewer(zones.clone())
+    assert few.len() <= 256u64
+    for i in 0..zones.len() {
+        let z = zones[i]
+        let covered = for k in 0..few.len() { if few[k].x0 <= z.x0 && few[k].y0 <= z.y0 && few[k].x1 >= z.x1 && few[k].y1 >= z.y1 { break true } } else { false }
+        assert covered
+    }
+}

@@ -658,6 +658,7 @@ pub struct WlClient {
     pub fatal: bool                 // a protocol error was posted: flush it, then disconnect
     pub relative_pointers: Vec<u32>
     pub lock_notifications: Vec<u32>
+    lock_surfaces: Vec<(u32, u32)>          // (ext_session_lock_surface_v1, screen id)
     pub pending_ctms: Vec<OutputCtm>
     pub security_ctx: osmund_wm_core.protocols_live.SecurityContext
     pub text_inputs: Vec<TextInput>
@@ -716,6 +717,7 @@ pub fn WlClient.new(id: u32, raw_fd: i32, pid: i32) -> WlClient {
         fatal: false
         relative_pointers: Vec.new()
         lock_notifications: Vec.new()
+        lock_surfaces: Vec.new()
         pending_ctms: Vec.new()
         security_ctx: osmund_wm_core.protocols_live.SecurityContext {
             client_id: id, sandbox_engine: "", app_id: "", instance_id: ""
@@ -1188,6 +1190,12 @@ priv fn send_delete_id(mut c: WlClient, obj_id: u32) {
     drop_id(mut c.ctrl_devices, obj_id)
     drop_id(mut c.relative_pointers, obj_id)
     drop_id(mut c.lock_notifications, obj_id)
+    for i in 0..c.lock_surfaces.len() {
+        if c.lock_surfaces[i].0 == obj_id {
+            let _ = try { let _ = c.lock_surfaces.remove(i)?; true } catch { _ => false }
+            break
+        }
+    }
     let h = osmund_wm.wl_wire.begin_msg(mut c.out_buf, 1u32, 1u16)
     c.out_buf.push_u32_le(obj_id)
     osmund_wm.wl_wire.finish_msg(mut c.out_buf, h, 1u16)
@@ -3077,6 +3085,7 @@ priv fn dispatch_xdg_and_ext(
                 let surf_id = r.u32(payload) ?? 0u32
                 c.objects.insert(lsid, .SessionLockSurface)
                 let (screen, _, _) = named_screen(c, sc, r.u32(payload) ?? 0u32)
+                if screen != 0u32 { c.lock_surfaces.push((lsid, screen - 1u32)) }
                 let (lw, lh) = if find_screen(c.screens, screen - std.num.min(screen, 1u32)) is .Some(i) { c.screens[i].logical() } else { (sc.logical_w().to_u32(), sc.logical_h().to_u32()) }
                 let hc = osmund_wm.wl_wire.begin_msg(mut c.out_buf, lsid, 0u16)
                 c.out_buf.push_u32_le(sc.bump_serial())
@@ -5188,6 +5197,17 @@ pub fn WlServer.set_screens(mut s: WlServer, move screens: Vec<Screen>, current:
             for oi in 0..s.clients[ci].outputs.len() {
                 let (obj, on) = s.clients[ci].outputs[oi]
                 if on == id && output_version(s.clients[ci], obj) >= 2u32 { send_bare(mut s.clients[ci], obj, 2u16) }
+            }
+            for li in 0..s.clients[ci].lock_surfaces.len() {
+                let (obj, on) = s.clients[ci].lock_surfaces[li]
+                if on != id { continue }
+                let (lw, lh) = s.screens[i].logical()
+                s.next_serial += 1u32
+                let h = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, obj, 0u16)
+                s.clients[ci].out_buf.push_u32_le(s.next_serial)
+                s.clients[ci].out_buf.push_u32_le(lw)
+                s.clients[ci].out_buf.push_u32_le(lh)
+                osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h, 0u16)
             }
             for si in 0..s.clients[ci].surfaces.len() {
                 // Subsurfaces follow their parent
