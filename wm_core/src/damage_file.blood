@@ -79,7 +79,7 @@ priv fn file_text(home: str) -> Option<str> needs { std.sys.Fs } {
 
 /// Everything marked in the file, and the marks being tried. `.None` when it isn't valid.
 priv fn read_marks(text: str) -> Option<(Vec<Marked>, Vec<Marked>)> {
-    let root = try { std.json.decode<std.json.Value>(text)? } catch { _ => return .None }
+    let .Some(root) = parse_json(text) else { return .None }
     if !(root is .Object { .. }) { return .None }
     let marked: Vec<Marked> = Vec.new()
     let trying: Vec<Marked> = Vec.new()
@@ -100,7 +100,7 @@ priv fn read_marks(text: str) -> Option<(Vec<Marked>, Vec<Marked>)> {
     .Some((move marked, move trying))
 }
 
-priv fn entry_name(v: std.json.Value) -> str {
+priv fn entry_name(v: Json) -> str {
     let keys: [str; 4] = ["output", "monitor", "display", "name"]
     for i in 0..keys.len() {
         if v.get_view(keys[i]) is .Some(n) { if n.as_str() is .Some(s) { return s } }
@@ -108,14 +108,14 @@ priv fn entry_name(v: std.json.Value) -> str {
     "*"
 }
 
-priv fn add_marks(mut marked: Vec<Marked>, mut trying: Vec<Marked>, name: str, v: std.json.Value) {
+priv fn add_marks(mut marked: Vec<Marked>, mut trying: Vec<Marked>, name: str, v: Json) {
     if name.is_empty() || name.len() > 128u64 || !(v is .Object { .. }) { return }
     for i in 0..marked.len() { if marked[i].output == name { return } }
     marked.push(read_entry(name, v))
     if v.get_view("trying") is .Some(t) { if t is .Object { .. } { trying.push(read_entry(name, t)) } }
 }
 
-priv fn read_entry(name: str, v: std.json.Value) -> Marked {
+priv fn read_entry(name: str, v: Json) -> Marked {
     let d = osmund_wm_core.screen_damage.Damage.none()
     d.enabled = flag(v, "enabled") ?? true
     let choice = ""
@@ -150,20 +150,20 @@ priv fn read_entry(name: str, v: std.json.Value) -> Marked {
     }
 }
 
-priv fn read_margins(mut d: osmund_wm_core.screen_damage.Damage, v: std.json.Value) {
+priv fn read_margins(mut d: osmund_wm_core.screen_damage.Damage, v: Json) {
     d.left = pixels(v, "left")
     d.top = pixels(v, "top")
     d.right = pixels(v, "right")
     d.bottom = pixels(v, "bottom")
 }
 
-priv fn pixels(v: std.json.Value, key: str) -> i32 {
+priv fn pixels(v: Json, key: str) -> i32 {
     let .Some(n) = v.get_view(key) else { return 0i32 }
     let f = n.as_f64() ?? 0.0
     if f > 0.0 { (std.num.min(f, 32767.0) + 0.5).to_i32() } else { 0i32 }
 }
 
-priv fn flag(v: std.json.Value, key: str) -> Option<bool> {
+priv fn flag(v: Json, key: str) -> Option<bool> {
     if v.get_view(key) is .Some(b) { b.as_bool() } else { .None }
 }
 
@@ -207,6 +207,114 @@ priv fn on_grid(zones: [osmund_wm_core.screen_damage.Area], g: i32) -> Vec<osmun
         }
     }
     out
+}
+
+// ---- JSON ----
+// Strict, and only what this file needs. The standard library's reader made the program about 50 KB larger.
+
+priv enum Json {
+    Null
+    Bool { value: bool }
+    Number { value: f64 }
+    Str { value: str }
+    List { items: Vec<Json> }
+    Object { keys: Vec<str>, values: Vec<Json> }
+}
+
+priv fn Json.get_view(v: Json, key: str) -> Option<view Json> {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] == key { return .Some(values[i]) } }
+    }
+    .None
+}
+
+priv fn Json.as_str(v: Json) -> Option<str> { if v is .Str { value } { .Some(value.clone()) } else { .None } }
+priv fn Json.as_f64(v: Json) -> Option<f64> { if v is .Number { value } { .Some(value) } else { .None } }
+priv fn Json.as_bool(v: Json) -> Option<bool> { if v is .Bool { value } { .Some(value) } else { .None } }
+
+/// `.None` unless the whole text is one valid value.
+priv fn parse_json(text: str) -> Option<Json> {
+    let b: [u8] = text
+    // A byte order mark, as Windows editors write
+    let at = if text.starts_with("\u{feff}") { 3u64 } else { 0u64 }
+    let .Some(v) = json_value(text, b, mut at, 0u32) else { return .None }
+    skip_space(b, mut at)
+    if at == b.len() { .Some(move v) } else { .None }
+}
+
+priv fn skip_space(b: [u8], mut at: u64) { while at < b.len() && (b[at] == 32u8 || b[at] == 9u8 || b[at] == 10u8 || b[at] == 13u8) { at += 1u64 } }
+
+/// Is `c` next? Then goes past it.
+priv fn take(b: [u8], mut at: u64, c: u8) -> bool {
+    skip_space(b, mut at)
+    if at >= b.len() || b[at] != c { return false }
+    at += 1u64
+    true
+}
+
+priv fn json_value(text: str, b: [u8], mut at: u64, depth: u32) -> Option<Json> {
+    if depth > 32u32 { return .None }
+    skip_space(b, mut at)
+    if at >= b.len() { return .None }
+    let c = b[at]
+    if c == 34u8 {
+        let .Some(s) = json_string(text, b, mut at) else { return .None }
+        return .Some(.Str { value: s })
+    }
+    if c == 91u8 {
+        at += 1u64
+        let items: Vec<Json> = Vec.new()
+        if take(b, mut at, 93u8) { return .Some(.List { items: move items }) }
+        loop () {
+            let .Some(v) = json_value(text, b, mut at, depth + 1u32) else { return .None }
+            items.push(move v)
+            if take(b, mut at, 93u8) { return .Some(.List { items: move items }) }
+            if !take(b, mut at, 44u8) { return .None }
+            continue()
+        }
+    }
+    if c == 123u8 {
+        at += 1u64
+        let keys: Vec<str> = Vec.new()
+        let values: Vec<Json> = Vec.new()
+        if take(b, mut at, 125u8) { return .Some(.Object { keys: move keys, values: move values }) }
+        loop () {
+            skip_space(b, mut at)
+            let .Some(k) = json_string(text, b, mut at) else { return .None }
+            if !take(b, mut at, 58u8) { return .None }
+            let .Some(v) = json_value(text, b, mut at, depth + 1u32) else { return .None }
+            keys.push(k)
+            values.push(move v)
+            if take(b, mut at, 125u8) { return .Some(.Object { keys: move keys, values: move values }) }
+            if !take(b, mut at, 44u8) { return .None }
+            continue()
+        }
+    }
+    let from = at
+    while at < b.len() && (b[at] == 43u8 || b[at] == 45u8 || b[at] == 46u8 || (b[at] >= 48u8 && b[at] <= 57u8) || (b[at] >= 65u8 && b[at] <= 90u8) || (b[at] >= 97u8 && b[at] <= 122u8)) { at += 1u64 }
+    let word = text[from..at]
+    if word == "true" { return .Some(.Bool { value: true }) }
+    if word == "false" { return .Some(.Bool { value: false }) }
+    if word == "null" { return .Some(.Null) }
+    if !(c == 45u8 || (c >= 48u8 && c <= 57u8)) { return .None }
+    let n = std.num.parse_f64(word) ?? std.f64.NAN
+    if n == n { .Some(.Number { value: n }) } else { .None }
+}
+
+/// Escapes are checked but left as they are: no name or key that matters here has any.
+priv fn json_string(text: str, b: [u8], mut at: u64) -> Option<str> {
+    if at >= b.len() || b[at] != 34u8 { return .None }
+    at += 1u64
+    let from = at
+    while at < b.len() {
+        if b[at] == 34u8 {
+            at += 1u64
+            return .Some(text[from..at - 1u64].clone())
+        }
+        if b[at] < 32u8 { return .None }
+        at += if b[at] == 92u8 { 2u64 } else { 1u64 }
+    }
+    .None
 }
 
 // ---- What is in force ----
@@ -406,6 +514,12 @@ test "damage file: displays win over monitors, older files still work, broken on
     assert old.part("any", 1920i32, 1080i32).good.rect.x1 == 1820i32
     assert read_marks("") is .None && read_marks("{\"displays\":[") is .None && read_marks("[1]") is .None
     assert read_marks("{}") is .Some(_)
+    let bad: [str; 9] = ["{\"a\":1,}", "{\"a\" 1}", "{} x", "{\"a\":tru}", "{\"a\":1x}", "{\"a", "{\"a\":[1 2]}", "{'a':1}", "{\"a\":\"b\\"]
+    for i in 0..bad.len() { assert read_marks(bad[i]) is .None }
+    assert read_marks(" {\"a\" : [ -1.5e2 , null, \"q\\\"}\", {} ], \"b\":true }\n") is .Some(_)
+    let deep = ""
+    for _ in 0..5000u32 { deep = "$deep[" }
+    assert read_marks(deep) is .None
 }
 
 test "damage file: whole and trial end by themselves, and switching by hand overrides the file" {
