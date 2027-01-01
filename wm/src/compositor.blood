@@ -866,6 +866,14 @@ pub fn Compositor.work_area(c: Compositor) -> osmund_wm_core.layout.Rect {
     let eff_b = std.num.max(m.reserved_b, c.config.layout_bar_bottom)
     let eff_l = std.num.max(m.reserved_l, c.config.layout_bar_left)
     let eff_r = std.num.max(m.reserved_r, c.config.layout_bar_right)
+    for i in 0..c.config.added_reserved.len() {
+        let a = c.config.added_reserved[i]
+        if a.name != m.name && !a.name.is_empty() { continue }
+        eff_t += a.top
+        eff_b += a.bottom
+        eff_l += a.left
+        eff_r += a.right
+    }
     osmund_wm_core.layout_preset.apply_bar_insets(sr, eff_t, eff_b, eff_l, eff_r)
 }
 
@@ -4388,17 +4396,26 @@ priv fn Compositor.handle_single_ipc(
             let k = rest[0u64..sp].trim()
             let v = rest[sp + 1u64..rest.len()].trim()
             if k == "monitor" {
+                if osmund_wm_core.hypr_config.parse_added_reserved(v) is .Some(_) {
+                    let _ = osmund_wm_core.hypr_config.apply_keyword(mut c.config, k, v)
+                    c.apply_layout_to_clients(mut srv)
+                    return "ok"
+                }
                 let ms = osmund_wm_core.dmabuf.parse_monitor_rule(v)
+                if ms.disabled { return "err: disabling a monitor is not supported yet" }
                 for mi in 0..c.monitors.len() {
                     if ms.name.is_empty() || c.monitors[mi].name == ms.name {
-                        c.monitors[mi].width = ms.width
-                        c.monitors[mi].height = ms.height
-                        c.monitors[mi].refresh_mhz = ms.refresh_mhz.to_i32()
+                        // A real screen keeps the mode it was set up with
+                        if ms.has_size && c.monitors[mi].drm_handle < 0i32 {
+                            c.monitors[mi].width = ms.width
+                            c.monitors[mi].height = ms.height
+                            c.monitors[mi].refresh_mhz = ms.refresh_mhz.to_i32()
+                        }
                         if !ms.auto_pos { c.monitors[mi].x = ms.x; c.monitors[mi].y = ms.y }
-                        c.monitors[mi].scale_120 = ms.scale_120
+                        if ms.has_scale { c.monitors[mi].scale_120 = ms.scale_120 }
                         c.monitors[mi].transform = ms.transform.to_i32()
                         c.monitors[mi].vrr = ms.vrr > 0u32
-                        if mi == c.focused_monitor { c.width = ms.width; c.height = ms.height }
+                        if mi == c.focused_monitor { c.width = c.monitors[mi].width; c.height = c.monitors[mi].height }
                     }
                 }
                 c.publish_screens(mut srv)
