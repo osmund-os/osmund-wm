@@ -594,8 +594,9 @@ priv fn Compositor.notify_user_activity(
 pub fn scale_for(rules: [osmund_wm_core.hypr_config.MonitorConfig], name: str, fallback: u32) -> u32 {
     let any = fallback
     for i in 0..rules.len() {
-        if rules[i].name == name { return rules[i].scale_120 }
-        if rules[i].name.is_empty() { any = rules[i].scale_120 }
+        let s = if rules[i].auto_scale { fallback } else { rules[i].scale_120 }
+        if rules[i].name == name { return s }
+        if rules[i].name.is_empty() { any = s }
     }
     any
 }
@@ -7471,7 +7472,7 @@ test "a mapped layer surface follows later size changes, and exclusive or clicke
 
 priv fn test_rule(name: str, scale: u32) -> osmund_wm_core.hypr_config.MonitorConfig {
     osmund_wm_core.hypr_config.MonitorConfig {
-        name: name.clone(), desc: "", width: 0i32, height: 0i32, refresh_mhz: 0i32, x: 0i32, y: 0i32, scale_120: scale, transform: 0i32, disabled: false, auto_pos: true
+        name: name.clone(), desc: "", width: 0i32, height: 0i32, refresh_mhz: 0i32, x: 0i32, y: 0i32, scale_120: scale, transform: 0i32, disabled: false, auto_pos: true, auto_scale: false
     }
 }
 
@@ -7482,6 +7483,12 @@ test "moving to another screen: its own scale rule, and floating windows keep th
     // The last rule used to win whatever the screen was called
     assert scale_for(rules, "eDP-1", 120u32) == 150u32 && scale_for(rules, "HDMI-A-1", 240u32) == 120u32
     assert scale_for(rules, "DP-3", 120u32) == 180u32 && scale_for(rules[0u64..1u64], "DP-3", 240u32) == 240u32
+
+    // `auto` leaves it to --scale
+    let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+    let _ = osmund_wm_core.hypr_config.apply_keyword(mut cfg, "monitor", ", preferred, auto, auto")
+    let _ = osmund_wm_core.hypr_config.apply_keyword(mut cfg, "monitor", "DP-1, preferred, auto, 2")
+    assert scale_for(cfg.monitors, "DSI-1", 360u32) == 360u32 && scale_for(cfg.monitors, "DP-1", 360u32) == 240u32
 
     // Edges stay edges, the middle stays the middle, and what no longer fits starts at the corner
     assert moved_along(0i32, 400i32, 1920i32, 400i32, 1280i32) == 0i32
