@@ -1211,9 +1211,21 @@ pub fn Compositor.on_session_active(mut c: Compositor, mut srv: osmund_wm.wl_ser
     srv.kbd_depressed = 0u32
     c.input.drag_active = false
     c.morph_drag = osmund_wm_core.morphglass.MorphDrag.free()
-    srv.set_keyboard_focus(if active { c.keyboard_target() } else { 0u32 })
+    if active { c.refocus_keyboard(mut srv) } else { srv.set_keyboard_focus(0u32) }
     c.bg_dirty = true
     c.damage_dirty = true
+}
+
+/// Gives the keyboard to whoever should have it. While locked that is the lock screen and nothing else, whatever windows
+/// open or move underneath.
+priv fn Compositor.refocus_keyboard(c: Compositor, mut srv: osmund_wm.wl_server.WlServer) needs { osmund_wm.os_unix.PosixScm } {
+    if !c.session_lock.is_locked() {
+        srv.set_keyboard_focus(c.keyboard_target())
+    } else if c.session_lock.state == .LockedActive && c.session_lock.lock_surface_id != 0u32 {
+        srv.set_keyboard_focus_surface(c.session_lock.lock_client_id, c.session_lock.lock_surface_id, 0u32)
+    } else {
+        srv.set_keyboard_focus(0u32)
+    }
 }
 
 /// Who receives typing: a top or overlay layer asking for exclusive focus (launcher, password prompt), then an
@@ -1252,7 +1264,7 @@ pub fn Compositor.apply_layout_to_clients(
         c.swap_monitor(back)
         c.focused_win = focus
     }
-    if c.top_grabbed_popup_idx() is .None || c.fullscreen_window() != 0u32 { srv.set_keyboard_focus(c.keyboard_target()) }
+    if c.top_grabbed_popup_idx() is .None || c.fullscreen_window() != 0u32 { c.refocus_keyboard(mut srv) }
 }
 
 /// The fullscreen window on the current monitor, if there is one.
@@ -1379,7 +1391,7 @@ priv fn Compositor.restore_focus_after_popup_change(
     if c.top_grabbed_popup_idx() is .Some(pi) {
         srv.set_keyboard_focus_surface(c.popups[pi].client_id, c.popups[pi].surface_id, 0u32)
     } else {
-        srv.set_keyboard_focus(c.keyboard_target())
+        c.refocus_keyboard(mut srv)
     }
 }
 
@@ -1753,9 +1765,10 @@ pub fn Compositor.handle_backend_event(
             if !c.session_lock.is_locked() && srv.focused_client_id != 0u32 {
                 srv.send_relative_pointer_motion(srv.focused_client_id, now_ns / 1000u64, dx, dy)
             }
+            let (tx, ty) = c.cross_monitors(mut srv, mut ipc, c.input.cursor_x + dx, c.input.cursor_y + dy)
             let mname = c.monitors[c.focused_monitor].name
             let (sx, sy) = osmund_wm_core.safe_area.clamp_cursor_to_safe(
-                c.input.cursor_x + dx, c.input.cursor_y + dy, c.logical_width(), c.logical_height(),
+                tx, ty, c.logical_width(), c.logical_height(),
                 c.safe_areas.insets_for(mname), c.safe_areas.clamp_cursor_for(mname),
             )
             let nx = c.ptr_constraint.constrain_x(sx)
@@ -1944,7 +1957,7 @@ priv fn Compositor.focus_pressed(
         }
         if on_layer != c.focused_layer {
             c.focused_layer = on_layer
-            srv.set_keyboard_focus(c.keyboard_target())
+            c.refocus_keyboard(mut srv)
         }
     }
     if !hit.is_popup && c.find_window_meta(hit.win_id) is .Some(_) && hit.win_id != c.focused_win {
@@ -2100,6 +2113,57 @@ priv fn Compositor.handle_key(
 
 /// Moves the pointer to an absolute logical position, honouring safe areas and pointer constraints.
 /// Virtual pointers and warps already speak logical coordinates; hardware events are unscaled first.
+/// The pointer is about to go to `x`, `y` on the current monitor. If another monitor is there, makes that the current one
+/// and returns the place on it. A window being dragged goes along.
+priv fn Compositor.cross_monitors(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+    mut ipc: osmund_wm.hypr_ipc.IpcServer,
+    x: i32,
+    y: i32,
+) -> (i32, i32) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    if c.monitors.len() < 2u64 || (x >= 0i32 && y >= 0i32 && x < c.logical_width() && y < c.logical_height()) { return (x, y) }
+    // Things that hold on to the pointer keep it here: a game, selecting text, a resize, a whole MorphGlass group
+    let moving = c.input.drag_active && !c.input.drag_is_resize && c.morph_drag.kind != .Group && c.morph_drag.kind != .Divider
+    if c.input.drag_active && !moving { return (x, y) }
+    if !c.input.drag_active && !srv.drag.active && !c.buttons_down.is_empty() { return (x, y) }
+    if c.ptr_constraint.constrain_x(x) != x || c.ptr_constraint.constrain_y(y) != y { return (x, y) }
+    let (from_x, from_y) = (c.monitors[c.focused_monitor].x, c.monitors[c.focused_monitor].y)
+    let (gx, gy) = (x + from_x, y + from_y)
+    for i in 0..c.monitors.len() {
+        if i == c.focused_monitor { continue }
+        let (mx, my) = (c.monitors[i].x, c.monitors[i].y)
+        let (w, h) = (unscale_px(c.monitors[i].width, c.monitors[i].scale_120), unscale_px(c.monitors[i].height, c.monitors[i].scale_120))
+        if gx < mx || gy < my || gx >= mx + w || gy >= my + h { continue }
+        let win = if moving { c.input.drag_win_id } else { 0u32 }
+        let from_ws = c.ws_idx()
+        // A pointer we draw ourselves has to go from the old picture
+        c.bg_dirty = true
+        c.focus_monitor(mut srv, mut ipc, i)
+        if win != 0u32 {
+            if c.find_window_meta(win) is .Some(wi) {
+                let ws = c.ws_idx()
+                c.windows[wi].workspace = ws.to_u32()
+                c.windows[wi].monitor_id = c.monitors[i].id
+                c.windows[wi].float_rect.x += from_x - mx
+                c.windows[wi].float_rect.y += from_y - my
+                c.input.drag_orig_rect.x += from_x - mx
+                c.input.drag_orig_rect.y += from_y - my
+                c.input.drag_start_x += from_x - mx
+                c.input.drag_start_y += from_y - my
+                if c.ws_focused[from_ws] == win { c.ws_focused[from_ws] = 0u32 }
+                c.ws_focused[ws] = win
+                c.focused_win = win
+                srv.notify_win_output_scale(win, c.monitors[i].id, c.monitors[i].scale_120)
+                c.apply_layout_to_clients(mut srv)
+                ipc.broadcast_event("movewindow>>$win,${c.ws_name(ws.to_u32())}")
+            }
+        }
+        return (gx - mx, gy - my)
+    }
+    (x, y)
+}
+
 priv fn Compositor.pointer_to_logical(
     mut c: Compositor,
     mut srv: osmund_wm.wl_server.WlServer,
@@ -2109,9 +2173,10 @@ priv fn Compositor.pointer_to_logical(
     now_ms: u32,
 ) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     c.notify_user_activity(mut srv, std.perf.now_ns())
+    let (tx, ty) = c.cross_monitors(mut srv, mut ipc, lx, ly)
     let mname = c.monitors[c.focused_monitor].name
     let (sx, sy) = osmund_wm_core.safe_area.clamp_cursor_to_safe(
-        lx, ly, c.logical_width(), c.logical_height(), c.safe_areas.insets_for(mname), c.safe_areas.clamp_cursor_for(mname),
+        tx, ty, c.logical_width(), c.logical_height(), c.safe_areas.insets_for(mname), c.safe_areas.clamp_cursor_for(mname),
     )
     c.handle_pointer_move(mut srv, mut ipc, c.ptr_constraint.constrain_x(sx), c.ptr_constraint.constrain_y(sy), now_ms)
 }
@@ -2551,7 +2616,7 @@ pub fn Compositor.handle_wl_action(
         .SessionLockUnlock { client_id } => {
             if c.session_lock.unlock(client_id) {
                 c.sync_session_lock_flags(mut srv)
-                srv.set_keyboard_focus(c.keyboard_target())
+                c.refocus_keyboard(mut srv)
                 c.bg_dirty = true
                 c.damage_dirty = true
             }
@@ -2671,7 +2736,9 @@ pub fn Compositor.handle_wl_action(
         }
         .VirtualPointerMotion { dx, dy, abs, x, y } => {
             if abs {
-                c.pointer_to_logical(mut srv, mut ipc, x, y, (std.perf.now_ns() / 1_000_000u64).to_u32())
+                // Places in the whole desktop
+                let m = c.focused_monitor
+                c.pointer_to_logical(mut srv, mut ipc, x - c.monitors[m].x, y - c.monitors[m].y, (std.perf.now_ns() / 1_000_000u64).to_u32())
             } else {
                 c.handle_backend_event(mut srv, mut ipc, .PointerMotionRel { dx: dx, dy: dy })
             }
@@ -4478,6 +4545,9 @@ priv fn Compositor.enter_monitor(mut c: Compositor, idx: u64) {
 pub fn Compositor.focus_monitor(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, mut ipc: osmund_wm.hypr_ipc.IpcServer, idx: u64) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     if idx >= c.monitors.len() || idx == c.focused_monitor { return }
     c.enter_monitor(idx)
+    // The pointer comes along: the current monitor is the one it is on
+    c.input.cursor_x = c.logical_width() / 2i32
+    c.input.cursor_y = c.logical_height() / 2i32
     c.publish_screens(mut srv)
     c.apply_layout_to_clients(mut srv)
     ipc.broadcast_event("focusedmon>>${c.monitors[idx].name},${c.ws_name(c.active_workspace)}")

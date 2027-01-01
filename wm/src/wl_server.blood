@@ -297,7 +297,7 @@ priv enum ObjKind {
     ForeignToplevelMgr
     ExtWorkspaceMgr
     VirtualPointerMgr
-    VirtualPointer
+    VirtualPointer { screen: u32 }     // id + 1 of the monitor it is tied to, 0 = the whole desktop
     VirtualKeyboardMgr
     VirtualKeyboard
     DmabufMgr { ver: u32 }
@@ -585,6 +585,20 @@ priv fn Screen.same_place(a: Screen, b: Screen) -> bool {
 priv fn find_screen(screens: [Screen], id: u32) -> Option<u64> {
     for i in 0..screens.len() { if screens[i].id == id { return .Some(i) } }
     .None
+}
+
+/// The place and size of monitor `screen` - 1 in the desktop, or of everything for 0, in logical pixels.
+priv fn desktop_area(screens: [Screen], screen: u32) -> (i32, i32, i32, i32) {
+    let (x0, y0, x1, y1) = (std.i32.MAX, std.i32.MAX, std.i32.MIN, std.i32.MIN)
+    for i in 0..screens.len() {
+        if screen != 0u32 && screens[i].id + 1u32 != screen { continue }
+        let (w, h) = screens[i].logical()
+        x0 = std.num.min(x0, screens[i].x)
+        y0 = std.num.min(y0, screens[i].y)
+        x1 = std.num.max(x1, screens[i].x + w.to_i32())
+        y1 = std.num.max(y1, screens[i].y + h.to_i32())
+    }
+    if x1 <= x0 || y1 <= y0 { (0i32, 0i32, 1i32, 1i32) } else { (x0, y0, x1 - x0, y1 - y0) }
 }
 
 priv fn clone_screens(from: [Screen]) -> Vec<Screen> {
@@ -3076,14 +3090,16 @@ priv fn dispatch_xdg_and_ext(
         }
         .VirtualPointerMgr => {
             if opcode == 0u16 || opcode == 2u16 {
-                let _ = r.u32(payload) // seat
-                if r.u32(payload) is .Some(vpid) { c.objects.insert(vpid, .VirtualPointer) }
+                // create_virtual_pointer(seat, new_id), create_virtual_pointer_with_output(seat, output, new_id)
+                let _ = r.u32(payload)
+                let (screen, _, _) = if opcode == 2u16 { named_screen(c, sc, r.u32(payload) ?? 0u32) } else { (0u32, 0i32, 0i32) }
+                if r.u32(payload) is .Some(vpid) { c.objects.insert(vpid, .VirtualPointer { screen: screen }) }
             } else if opcode == 1u16 {
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
             }
         }
-        .VirtualPointer => {
+        .VirtualPointer { screen } => {
             if opcode == 0u16 {
                 let _ = r.u32(payload) // time
                 let dx = (r.i32(payload) ?? 0i32) >> 8i32
@@ -3095,8 +3111,9 @@ priv fn dispatch_xdg_and_ext(
                 let y = r.u32(payload) ?? 0u32
                 let xe = std.num.max(r.u32(payload) ?? 1u32, 1u32)
                 let ye = std.num.max(r.u32(payload) ?? 1u32, 1u32)
-                let px = ((x.to_u64() * sc.logical_w().to_u64()) / xe.to_u64()).to_i32()
-                let py = ((y.to_u64() * sc.logical_h().to_u64()) / ye.to_u64()).to_i32()
+                let (ax, ay, aw, ah) = desktop_area(c.screens, screen)
+                let px = ax + (x.to_u64() * aw.to_u64() / xe.to_u64()).to_i32()
+                let py = ay + (y.to_u64() * ah.to_u64() / ye.to_u64()).to_i32()
                 actions.push(.VirtualPointerMotion { dx: 0i32, dy: 0i32, abs: true, x: px, y: py })
             } else if opcode == 2u16 {
                 let _ = r.u32(payload)
