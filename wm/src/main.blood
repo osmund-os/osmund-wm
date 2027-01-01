@@ -11,6 +11,9 @@ priv const TOK_WL_LISTEN: u64 = 1u64
 priv const TOK_IPC1_LISTEN: u64 = 2u64
 priv const TOK_IPC2_LISTEN: u64 = 3u64
 priv const TOK_BACKEND_WL: u64 = 4u64
+priv const TOK_SYNC: u64 = 5u64
+priv const TOK_SEAT: u64 = 6u64
+priv const TOK_HOTPLUG: u64 = 7u64
 priv const TOK_EVDEV_BASE: u64 = 100u64
 priv const TOK_CLIENT_BASE: u64 = 1000u64
 
@@ -31,6 +34,7 @@ priv struct CliConfig {
     virtual_outputs: u32
     enable_mcp: bool
     experimental_dmabuf: bool
+    renderer: str
     render_fb: bool
     enable_ipc: bool
     run_exec_once: bool
@@ -55,6 +59,7 @@ priv fn default_cli() -> CliConfig {
         virtual_outputs: 1u32
         enable_mcp: false
         experimental_dmabuf: true
+        renderer: "auto"
         render_fb: true
         enable_ipc: true
         run_exec_once: false
@@ -114,6 +119,9 @@ priv fn parse_args(args: [str]) -> CliConfig {
             cfg.enable_mcp = true
         } else if a == "--experimental-dmabuf" {
             cfg.experimental_dmabuf = true
+        } else if a == "--renderer" && i + 1u64 < args.len() {
+            i += 1u64
+            cfg.renderer = args[i].clone()
         } else if a == "--no-dmabuf" {
             cfg.experimental_dmabuf = false
         } else if a == "--no-fb" {
@@ -282,6 +290,7 @@ priv fn run_mcp_bench(iters: u64) needs { std.sys.Stdio } fails { std.sys.IoErro
             fullscreen_mode: 0u32, force_rgbx: false, tags: Vec.new()
             xdg_tag: "", xdg_description: "", is_xwayland: false
             float_rect: osmund_wm_core.layout.Rect { x: (wi.to_i32() - 1i32) * 320i32, y: 32i32, w: 310i32, h: 1020i32 }
+            snapped_to: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }, free_w: 0i32, free_h: 0i32, above_full: false
         })
     }
     comp.focused_win = 1u32
@@ -316,40 +325,42 @@ priv fn run_mcp_bench(iters: u64) needs { std.sys.Stdio } fails { std.sys.IoErro
     std.sys.Stdio.write_out("{\"bench\":\"osmund_ui_observe_and_click\",\"server\":\"osmund-ui\",\"iters\":$iters,\"nodes\":7,\"payload_bytes\":$last_bytes,\"observe_p50_ns\":${obs_samples[iters / 2u64]},\"click_resolve_p50_ns\":${click_samples[iters / 2u64]},\"pair_avg_ns\":$pair_avg_ns}\n")?
 }
 
-priv fn open_selected_backend(cli: CliConfig, runtime_dir: str) -> osmund_wm.backend.DisplayBackend needs { osmund_wm.os_unix.PosixScm, std.sys.Env } {
-    let host_wl = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
-    if cli.backend == "drm" {
-        if osmund_wm.backend.DisplayBackend.open_drm() is .Some(b) { return b }
-        return osmund_wm.backend.DisplayBackend.headless(cli.width, cli.height)
-    }
-    if cli.backend == "wayland" {
-        if !host_wl.is_empty() {
-            let p = if host_wl.starts_with("/") { host_wl } else { "${runtime_dir}/${host_wl}" }
-            if osmund_wm.backend.DisplayBackend.open_nested(p, cli.width, cli.height) is .Some(b) { return b }
-        }
-        return osmund_wm.backend.DisplayBackend.headless(cli.width, cli.height)
-    }
-    if cli.backend == "auto" {
-        if !host_wl.is_empty() {
-            let p = if host_wl.starts_with("/") { host_wl } else { "${runtime_dir}/${host_wl}" }
-            if osmund_wm.backend.DisplayBackend.open_nested(p, cli.width, cli.height) is .Some(b) { return b }
-        }
-        if osmund_wm.backend.DisplayBackend.open_drm() is .Some(b) { return b }
-    }
-    osmund_wm.backend.DisplayBackend.headless(cli.width, cli.height)
+/// Opens the requested backend. `.None` means a real session was asked for and cannot run: the caller must exit with an
+/// error, so the login falls back to another desktop instead of sitting on a black screen.
+priv fn process_name(pid: i32) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text("/proc/$pid/comm")?.trim().clone() } catch { _ => "unknown" }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll } {
+priv fn open_selected_backend(cli: CliConfig, runtime_dir: str) -> Option<osmund_wm.backend.DisplayBackend> needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let host_wl = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    let want_drm = cli.backend == "drm" || (cli.backend == "auto" && host_wl.is_empty())
+    if want_drm {
+        return osmund_wm.backend.DisplayBackend.open_drm(
+            std.sys.Env.var("DBUS_SYSTEM_BUS_ADDRESS") ?? "", std.sys.Env.var("XDG_SESSION_ID") ?? "auto",
+        )
+    }
+    if cli.backend == "wayland" || cli.backend == "auto" {
+        let p = if host_wl.starts_with("/") { host_wl } else { "${runtime_dir}/${host_wl}" }
+        if !host_wl.is_empty() {
+            if osmund_wm.backend.DisplayBackend.open_nested(p, cli.width, cli.height) is .Some(b) { return .Some(b) }
+        }
+        std.sys.Stdio.eprintln("osmund-wm: cannot connect to the Wayland display '$host_wl'")
+        return .None
+    }
+    .Some(osmund_wm.backend.DisplayBackend.headless(cli.width, cli.height))
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
     let start_ns = std.perf.now_ns()
     let args = std.os.args()
     // Answer before any socket or DRM setup, so asking for the version never starts a compositor
     for i in 0..args.len() {
         if args[i] == "--version" || args[i] == "-V" {
-            let _ = try { std.sys.Stdio.write_out("osmund-wm 2.0.0\n")?; true } catch { _ => false }
+            let _ = try { std.sys.Stdio.write_out("osmund-wm ${osmund_wm_core.version.VERSION}\n")?; true } catch { _ => false }
             return 0u8
         }
         if args[i] == "--help" || args[i] == "-h" {
-            let _ = try { std.sys.Stdio.write_out("usage: osmund-wm [--backend auto|drm|wayland|headless] [--config auto|PATH] [--width N] [--height N] [--scale F] [--no-dmabuf] [--no-ipc] [--run-exec-once] [--version]\n")?; true } catch { _ => false }
+            let _ = try { std.sys.Stdio.write_out("usage: osmund-wm [--backend auto|drm|wayland|headless] [--config auto|PATH] [--width N] [--height N] [--scale F] [--renderer auto|gpu|cpu|software] [--no-dmabuf] [--no-ipc] [--run-exec-once] [--version]\n")?; true } catch { _ => false }
             return 0u8
         }
     }
@@ -399,23 +410,20 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
         hypr_cfg.ai_mcp_enabled = true
     }
 
-    // Apply monitor scale from hyprland.conf / monitors.conf if present
-    let eff_scale_120 = cli.scale_120
     let mon_desc = "osmund-wm"
     for mi in 0..hypr_cfg.monitors.len() {
-        let mc = hypr_cfg.monitors[mi]
-        if mc.scale_120 != 120u32 { eff_scale_120 = mc.scale_120 }
-        if !mc.desc.is_empty() { mon_desc = mc.desc.clone() }
+        if !hypr_cfg.monitors[mi].desc.is_empty() { mon_desc = hypr_cfg.monitors[mi].desc.clone() }
     }
 
     provide { std.os.Libc } {
         provide { osmund_wm.os_unix.PosixScm } {
             osmund_wm.os_unix.PosixScm.install_signals()
 
-            let disp = open_selected_backend(cli, runtime_dir)
+            let .Some(disp) = open_selected_backend(cli, runtime_dir) else { return 1u8 }
             let eff_w = disp.width
             let eff_h = disp.height
             let mon_name = disp.monitor_name.clone()
+            let eff_scale_120 = osmund_wm.compositor.scale_for(hypr_cfg.monitors, mon_name, cli.scale_120)
             let draw_cursor = disp.kind != .Headless
 
             let srv_opt = osmund_wm.wl_server.WlServer.create(
@@ -435,6 +443,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 return 1u8
             }
             srv.experimental_dmabuf = cli.experimental_dmabuf
+            let sync_fd = if cli.experimental_dmabuf { srv.init_explicit_sync() } else { -1i32 }
 
             let sig = "osmund_wm_${start_ns & 0xFFFF_FFFFu64}"
             let sig_b: [u8] = sig
@@ -466,6 +475,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 if disp.nested.sock_fd >= 0i32 {
                     std.sys.Poll.register(mut poller, disp.nested.sock_fd, std.sys.Token { raw: TOK_BACKEND_WL }, read_interest)?
                 }
+                if disp.hotplug_fd >= 0i32 {
+                    std.sys.Poll.register(mut poller, disp.hotplug_fd, std.sys.Token { raw: TOK_HOTPLUG }, read_interest)?
+                }
+                if disp.seat.fd >= 0i32 {
+                    std.sys.Poll.register(mut poller, disp.seat.fd, std.sys.Token { raw: TOK_SEAT }, read_interest)?
+                }
+                if sync_fd >= 0i32 {
+                    std.sys.Poll.register(mut poller, sync_fd, std.sys.Token { raw: TOK_SYNC }, read_interest)?
+                }
                 for ei in 0..disp.evdev_fds.len() {
                     let efd = disp.evdev_fds[ei]
                     if efd >= 0i32 {
@@ -493,13 +511,38 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 },
                 move hypr_cfg,
             )
-            comp.drm_handle = disp.drm_handle
-            if cli.virtual_outputs > 1u32 { comp.add_virtual_outputs(cli.virtual_outputs) }
-            if comp.config_path == "auto" {
-                comp.safe_areas = osmund_wm_core.safe_area.load_safe_areas(comp.home_dir)
-                comp.set_morphglass_config(osmund_wm_core.morphglass.load_morphglass_config(comp.home_dir))
-                if comp.safe_areas.monitors.len() > 0u64 { comp.recompute_layers() }
+            comp.default_scale_120 = cli.scale_120
+            srv.set_touch_capability(disp.has_touchscreen())
+            // auto: the GPU for a real or nested screen; a headless session stays small and needs no driver
+            let want_gpu = cli.renderer == "gpu" || cli.renderer == "software" || (cli.renderer == "auto" && disp.kind != .Headless)
+            if want_gpu {
+                let sw = cli.renderer == "software"
+                if comp.gpu.open(if sw { 0u64 } else { osmund_wm.os_unix.PosixScm.drm_render_rdev() }, sw) {
+                    let fmts: [u32; 8] = [
+                        osmund_wm_core.dmabuf.DRM_FORMAT_XRGB8888, osmund_wm_core.dmabuf.DRM_FORMAT_ARGB8888,
+                        osmund_wm_core.dmabuf.DRM_FORMAT_XBGR8888, osmund_wm_core.dmabuf.DRM_FORMAT_ABGR8888,
+                        osmund_wm_core.dmabuf.DRM_FORMAT_XRGB2101010, osmund_wm_core.dmabuf.DRM_FORMAT_XBGR2101010,
+                        osmund_wm_core.dmabuf.DRM_FORMAT_ABGR16161616F, osmund_wm_core.dmabuf.DRM_FORMAT_NV12,
+                    ]
+                    for fi in 0..fmts.len() {
+                        let mods = comp.gpu.modifiers(fmts[fi])
+                        for mi in 0..mods.len() {
+                            let (m, _) = mods[mi]
+                            srv.dmabuf_formats.push((fmts[fi], m))
+                        }
+                    }
+                } else {
+                    std.sys.Stdio.eprintln("osmund-wm: no usable GPU renderer, drawing on the CPU")
+                }
             }
+            if cli.virtual_outputs > 1u32 { comp.add_virtual_outputs(cli.virtual_outputs) }
+            comp.publish_screens(mut srv)
+            if disp.kind == .DrmKms { comp.match_outputs(mut srv, mut ipc, disp.outputs) }
+            if comp.config_path == "auto" {
+                if !comp.damaged.load(comp.home_dir) { std.sys.Stdio.eprintln("osmund-wm: display-safe-areas.json can't be read, so the whole screen is used") }
+                comp.set_morphglass_config(osmund_wm_core.morphglass.load_morphglass_config(comp.home_dir))
+            }
+            comp.refit_all(mut srv, mut ipc)
             if osmund_wm.compositor.should_run_exec_once(cli.run_exec_once, disp.kind) {
                 comp.run_exec_once_list()
             } else if cli.run_exec_once {
@@ -516,11 +559,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
 
             let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
             let new_fds: Vec<i32> = Vec.with_capacity(16u64)
+            let gone_fds: Vec<i32> = Vec.with_capacity(16u64)
             let action_batch: Vec<osmund_wm.wl_server.WlAction> = Vec.with_capacity(64u64)
             let backend_evs: Vec<osmund_wm.backend.BackendEvent> = Vec.with_capacity(32u64)
 
+            let exit_code = 0u8
             while comp.running {
                 if osmund_wm.os_unix.PosixScm.quit_requested() != 0u32 {
+                    // Otherwise a session that someone else stopped looks like one that vanished
+                    let from = osmund_wm.os_unix.PosixScm.quit_sender()
+                    std.sys.Stdio.eprintln("osmund-wm: stopping, signal ${osmund_wm.os_unix.PosixScm.quit_signal()} from process $from (${process_name(from)})")
                     comp.running = false
                     break
                 }
@@ -528,11 +576,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 let anim_active = comp.tick_animations()
                 let now_ns = std.perf.now_ns()
                 comp.tick_idle(mut srv, now_ns)
+                comp.tick_damage(mut srv, mut ipc, now_ns)
                 let retry_rem = comp.retry.remaining_backoff_ns(now_ns)
                 let timeout_opt = osmund_wm_core.pipeline.PresentGate.poll_timeout_ns(
                     osmund_wm_core.pipeline.PollDemand {
-                        has_damage: comp.damage_dirty
-                        anim_active: anim_active
+                        has_damage: comp.damage_dirty && !disp.blind() && comp.dpms_on
+                        anim_active: anim_active && !disp.blind() && comp.dpms_on
                         retry_remaining_ns: retry_rem
                         vfr_enabled: comp.config.vfr
                     },
@@ -554,9 +603,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                     }
                     if min_rem_ns > 0u64 { timeout_opt = .Some(min_rem_ns) }
                 }
+                if comp.damaged.runs_out_in(now_ns) is .Some(left) {
+                    if timeout_opt is .Some(t) { if left < t { timeout_opt = .Some(left) } } else { timeout_opt = .Some(left) }
+                }
                 let ready_n = try { std.sys.Poll.wait(mut poller, mut events, timeout_opt)? } catch { _ => 0u64 }
 
                 let poll_backend = false
+                let seat_ready = false
+                let rescan = false
                 for ei in 0..ready_n {
                     let tok = events[ei].token.raw
                     if tok == TOK_WL_LISTEN {
@@ -585,6 +639,17 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                         }
                     } else if tok == TOK_IPC2_LISTEN {
                         ipc.accept_event_subscribers()
+                    } else if tok == TOK_HOTPLUG {
+                        rescan = true
+                    } else if tok == TOK_SEAT {
+                        seat_ready = true
+                    } else if tok == TOK_SYNC {
+                        srv.take_sync_waiters(mut new_fds)
+                        for fi in 0..new_fds.len() {
+                            if !srv.handle_client_readable(new_fds[fi]) {
+                                try { std.sys.Poll.deregister(mut poller, new_fds[fi])? } catch { _ => {} }
+                            }
+                        }
                     } else if tok == TOK_BACKEND_WL || (tok >= TOK_EVDEV_BASE && tok < TOK_CLIENT_BASE) {
                         poll_backend = true
                     } else if tok >= TOK_CLIENT_BASE {
@@ -596,8 +661,54 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                     }
                 }
 
-                if poll_backend {
+                // Asking logind for a device can bring other messages in with the answer. Those are already off the socket, so
+                // nothing would wake us for them: "you have the screen again" would wait for ever.
+                if seat_ready || !disp.seat.events.is_empty() {
+                    let changed = false
+                    if !disp.poll_seat(mut new_fds, mut gone_fds, mut changed) {
+                        std.sys.Stdio.eprintln("osmund-wm: lost systemd-logind, ending the session")
+                        comp.running = false
+                        exit_code = 1u8
+                    }
+                    for fi in 0..gone_fds.len() {
+                        try { std.sys.Poll.deregister(mut poller, gone_fds[fi])? } catch { _ => {} }
+                        osmund_wm.os_unix.close_raw_fd(gone_fds[fi])
+                    }
+                    for fi in 0..new_fds.len() {
+                        try {
+                            std.sys.Poll.register(mut poller, new_fds[fi], std.sys.Token { raw: TOK_EVDEV_BASE }, read_interest)?
+                        } catch { _ => {} }
+                    }
+                    if changed {
+                        comp.on_session_active(mut srv, !disp.paused)
+                        // Something may have been plugged in or out meanwhile
+                        if !disp.paused { rescan = true }
+                    }
+                }
+                if rescan {
+                    new_fds.clear()
+                    gone_fds.clear()
+                    disp.rescan_input(mut new_fds, mut gone_fds)
+                    for fi in 0..gone_fds.len() {
+                        try { std.sys.Poll.deregister(mut poller, gone_fds[fi])? } catch { _ => {} }
+                        osmund_wm.os_unix.close_raw_fd(gone_fds[fi])
+                    }
+                    for fi in 0..new_fds.len() {
+                        try {
+                            std.sys.Poll.register(mut poller, new_fds[fi], std.sys.Token { raw: TOK_EVDEV_BASE }, read_interest)?
+                        } catch { _ => {} }
+                    }
+                    srv.set_touch_capability(disp.has_touchscreen())
+                }
+
+                if poll_backend || !disp.owed.is_empty() {
+                    disp.settings = comp.input_settings()
                     disp.poll_events(mut backend_evs)
+                    for fi in 0..disp.dead_fds.len() {
+                        try { std.sys.Poll.deregister(mut poller, disp.dead_fds[fi])? } catch { _ => {} }
+                        osmund_wm.os_unix.close_raw_fd(disp.dead_fds[fi])
+                    }
+                    disp.dead_fds.clear()
                     for bi in 0..backend_evs.len() {
                         comp.handle_backend_event(mut srv, mut ipc, backend_evs[bi])
                     }
@@ -612,12 +723,41 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                     action_batch = move swapped
                 }
 
-                if comp.damage_dirty {
+                if !disp.seat.events.is_empty() { timeout_opt = .Some(1u64) }
+                if comp.vt_request != 0u32 {
+                    disp.seat.switch_vt(comp.vt_request)
+                    comp.vt_request = 0u32
+                }
+
+                if disp.rescan_screens() { comp.match_outputs(mut srv, mut ipc, disp.outputs) }
+                comp.settle_pointer(mut srv, mut ipc)
+                for mi in 0..comp.monitors.len() {
+                    if comp.monitors[mi].drm_handle < 0i32 { continue }
+                    if !disp.switch_output(comp.monitors[mi].drm_handle, comp.monitors[mi].dpms) {
+                        let was = comp.monitors[mi].dpms
+                        std.sys.Stdio.eprintln("osmund-wm: ${comp.monitors[mi].name} would not switch ${if was { "on" } else { "off" }}")
+                        comp.set_dpms(mut srv, mut ipc, !was, .Some(mi))
+                    }
+                }
+                if comp.damage_dirty && !disp.blind() && comp.dpms_on {
+                    srv.hold_releases = comp.direct_scanout_active
                     comp.composite_and_present(mut srv)
-                    if !comp.direct_scanout_active && disp.kind != .Headless && comp.fb.len() == (comp.width.to_u64() * comp.height.to_u64()) {
+                    // The new buffer is composited or queued for flip, so the ones it replaced are free
+                    srv.release_after_flip()
+                    if disp.kind != .Headless {
+                        comp.sync_fb()
                         let pnow = std.perf.now_ns()
-                        if comp.retry.can_attempt(pnow) {
-                            let outcome = disp.present(comp.fb, comp.width, comp.height)
+                        let can = comp.retry.can_attempt(pnow)
+                        for mi in 0..comp.monitors.len() {
+                            if !comp.monitors[mi].drawn || !can { continue }
+                            comp.monitors[mi].drawn = false
+                            let current = mi == comp.focused_monitor
+                            if current && comp.direct_scanout_active { continue }
+                            let (w, h) = (comp.monitors[mi].width, comp.monitors[mi].height)
+                            let handle = comp.monitors[mi].drm_handle
+                            let damaged = comp.needs_panel(mi)
+                            if damaged { comp.draw_panel(mi) }
+                            let outcome = if damaged { disp.present(handle, comp.panel, comp.monitors[mi].panel_w, comp.monitors[mi].panel_h) } else if current { disp.present(handle, comp.fb, w, h) } else { disp.present(handle, comp.monitors[mi].fb, w, h) }
                             comp.retry.record(outcome, pnow)
                         }
                     }
@@ -625,7 +765,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 srv.flush_all()
             }
 
+            if exit_code == 0u8 && osmund_wm.os_unix.PosixScm.quit_requested() == 0u32 {
+                std.sys.Stdio.eprintln("osmund-wm: stopping, asked to by `dispatch exit` or by closing its window")
+            }
+
             if !cli.dump_ppm.is_empty() {
+                comp.sync_fb()
                 try { comp.dump_ppm(cli.dump_ppm)? } catch {
                     e => { std.sys.Stdio.eprintln("osmund-wm: dump-ppm failed: $e") }
                 }
@@ -645,6 +790,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
             ipc.destroy()
             srv.destroy()
             disp.close()
+            if exit_code != 0u8 { return exit_code }
         }
     }
     0u8

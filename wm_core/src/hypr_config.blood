@@ -40,6 +40,8 @@ pub struct MonitorConfig {
     pub scale_120: u32
     pub transform: i32
     pub disabled: bool
+    pub auto_pos: bool          // no place given: beside the others
+    pub auto_scale: bool        // no scale given: the one from the command line
 }
 
 pub struct BezierCurve {
@@ -171,6 +173,9 @@ pub struct HyprConfig {
     pub sensitivity: f64
     pub natural_scroll: bool
     pub tap_to_click: bool
+    pub mouse_natural_scroll: bool
+    pub clickfinger: bool
+    pub disable_while_typing: bool
     pub resize_on_border: bool
     pub allow_tearing: bool
     // Decoration
@@ -216,6 +221,8 @@ pub struct HyprConfig {
     pub vfr: bool
     pub vrr: i32
     pub focus_on_activate: bool
+    pub mouse_enables_dpms: bool
+    pub key_enables_dpms: bool
     pub cursor_no_warps: bool
     pub ai_mcp_enabled: bool
     // Collections
@@ -225,6 +232,7 @@ pub struct HyprConfig {
     pub envs: Vec<EnvVar>
     pub monitors: Vec<MonitorConfig>
     pub workspace_rules: Vec<WorkspaceRule>
+    pub added_reserved: Vec<AddedReserved>
     pub binds: Vec<KeyBind>
     pub window_rules: Vec<WindowRule>
     pub layer_rules: Vec<LayerRule>
@@ -259,6 +267,9 @@ pub fn HyprConfig.default_osmund(kind: osmund_wm_core.theme.ThemeKind) -> HyprCo
         sensitivity: 0.0
         natural_scroll: true
         tap_to_click: true
+        mouse_natural_scroll: false
+        clickfinger: false
+        disable_while_typing: true
         resize_on_border: true
         allow_tearing: false
         active_opacity: 1.0
@@ -304,6 +315,8 @@ pub fn HyprConfig.default_osmund(kind: osmund_wm_core.theme.ThemeKind) -> HyprCo
         vfr: true
         vrr: 1i32
         focus_on_activate: true
+        mouse_enables_dpms: false
+        key_enables_dpms: false
         cursor_no_warps: true
         ai_mcp_enabled: false
         vars: Map.new()
@@ -312,6 +325,7 @@ pub fn HyprConfig.default_osmund(kind: osmund_wm_core.theme.ThemeKind) -> HyprCo
         envs: Vec.with_capacity(16u64)
         monitors: Vec.with_capacity(4u64)
         workspace_rules: Vec.with_capacity(8u64)
+        added_reserved: Vec.new()
         binds: Vec.with_capacity(64u64)
         window_rules: Vec.with_capacity(24u64)
         layer_rules: Vec.with_capacity(8u64)
@@ -382,6 +396,24 @@ priv fn expand_tilde(path: str, home: str) -> str {
     path.clone()
 }
 
+/// `monitor = NAME, addreserved, TOP, BOTTOM, LEFT, RIGHT`: space that panels and windows keep out of, except panels that ask for the
+/// whole screen (zone -1).
+pub struct AddedReserved {
+    pub name: str
+    pub top: i32
+    pub bottom: i32
+    pub left: i32
+    pub right: i32
+}
+
+pub fn parse_added_reserved(val: str) -> Option<AddedReserved> {
+    let p = val.split(",")
+    if p.len() < 6u64 || p[1u64].trim() != "addreserved" { return .None }
+    let n: [i32; 4] = [0i32; 4]
+    for i in 0..4u64 { n[i] = std.num.clamp(std.num.parse_i64(p[i + 2u64].trim()) ?? 0i64, 0i64, 10000i64).to_i32() }
+    .Some(AddedReserved { name: p[0u64].trim(), top: n[0u64], bottom: n[1u64], left: n[2u64], right: n[3u64] })
+}
+
 priv fn parse_monitor_line(val: str) -> MonitorConfig {
     let parts = val.split(",")
     let m = MonitorConfig {
@@ -395,6 +427,8 @@ priv fn parse_monitor_line(val: str) -> MonitorConfig {
         scale_120: 120u32
         transform: 0i32
         disabled: false
+        auto_pos: true
+        auto_scale: true
     }
     if parts.len() >= 1u64 {
         let n = parts[0u64].trim()
@@ -428,6 +462,7 @@ priv fn parse_monitor_line(val: str) -> MonitorConfig {
         let pos = parts[2u64].trim()
         let x_idx = pos.find("x") ?? pos.len()
         if x_idx < pos.len() && !pos.starts_with("auto") {
+            m.auto_pos = false
             m.x = (std.num.parse_i64(pos[0u64..x_idx]) ?? 0i64).to_i32()
             m.y = (std.num.parse_i64(pos[x_idx + 1u64..pos.len()]) ?? 0i64).to_i32()
         }
@@ -438,6 +473,7 @@ priv fn parse_monitor_line(val: str) -> MonitorConfig {
             let f = std.num.parse_f64(sc) ?? 1.0
             let s120 = (f * 120.0 + 0.5).to_i64()
             m.scale_120 = std.num.clamp(s120, 60i64, 480i64).to_u32()
+            m.auto_scale = false
         }
     }
     // Optional trailing key,val pairs like `, transform, 1`
@@ -514,10 +550,15 @@ pub fn parse_config_text(mut cfg: HyprConfig, text: str, home: str, mut pending_
     let in_layerrule = false
     let cur_layerrule = LayerRule.empty()
 
+    // Written for Hyprland by the damaged-screen tool. We cut the screen ourselves, and would count it twice.
+    let for_hyprland = false
     let lines = text.lines()
     for i in 0..lines.len() {
         let (body, comment) = split_comment(lines[i])
-        if body.is_empty() { continue }
+        if body.is_empty() {
+            if lines[i].contains("BEGIN OSMUND SAFE-AREA") { for_hyprland = true } else if lines[i].contains("END OSMUND SAFE-AREA") { for_hyprland = false }
+            continue
+        }
 
         if body.ends_with("{") {
             let name = body[0u64..body.len() - 1u64].trim()
@@ -626,7 +667,17 @@ pub fn parse_config_text(mut cfg: HyprConfig, text: str, home: str, mut pending_
             continue
         }
         if key == "monitor" {
-            cfg.monitors.push(parse_monitor_line(val))
+            if parse_added_reserved(val) is .Some(r) {
+                if for_hyprland { continue }
+                // Replaces what was added to that monitor before
+                let i = 0u64
+                while i < cfg.added_reserved.len() {
+                    if cfg.added_reserved[i].name == r.name { let _ = try { let _ = cfg.added_reserved.remove(i)?; true } catch { _ => false } } else { i += 1u64 }
+                }
+                cfg.added_reserved.push(r)
+            } else {
+                cfg.monitors.push(parse_monitor_line(val))
+            }
             continue
         }
         if key == "workspace" && sec.is_empty() {
@@ -844,8 +895,14 @@ priv fn apply_scoped_setting(mut cfg: HyprConfig, full_key: str, val: str) {
         cfg.sensitivity = std.num.parse_f64(val) ?? cfg.sensitivity
     } else if full_key == "input:touchpad:natural_scroll" {
         cfg.natural_scroll = parse_bool(val)
-    } else if full_key == "input:touchpad:tap-to-click" {
+    } else if full_key == "input:touchpad:tap-to-click" || full_key == "input:touchpad:tap_to_click" {
         cfg.tap_to_click = parse_bool(val)
+    } else if full_key == "input:natural_scroll" {
+        cfg.mouse_natural_scroll = parse_bool(val)
+    } else if full_key == "input:touchpad:clickfinger_behavior" {
+        cfg.clickfinger = parse_bool(val)
+    } else if full_key == "input:touchpad:disable_while_typing" {
+        cfg.disable_while_typing = parse_bool(val)
     } else if full_key == "dwindle:pseudotile" {
         cfg.dwindle_pseudotile = parse_bool(val)
     } else if full_key == "dwindle:preserve_split" {
@@ -915,6 +972,10 @@ priv fn apply_scoped_setting(mut cfg: HyprConfig, full_key: str, val: str) {
         cfg.vfr = parse_bool(val)
     } else if full_key == "misc:vrr" {
         cfg.vrr = (std.num.parse_i64(val) ?? cfg.vrr.to_i64()).to_i32()
+    } else if full_key == "misc:mouse_move_enables_dpms" {
+        cfg.mouse_enables_dpms = parse_bool(val)
+    } else if full_key == "misc:key_press_enables_dpms" {
+        cfg.key_enables_dpms = parse_bool(val)
     } else if full_key == "misc:focus_on_activate" {
         cfg.focus_on_activate = parse_bool(val)
     } else if full_key == "misc:ai_mcp_enabled" {
@@ -1019,20 +1080,20 @@ pub fn descriptions_json(cfg: HyprConfig) -> str {
     let foa_v = if cfg.focus_on_activate { "true" } else { "false" }
     let nw_v = if cfg.cursor_no_warps { "true" } else { "false" }
     out.push_str("[")
-    out.push_str("{\"value\":\"general:gaps_in\",\"description\":\"gaps between windows\",\"type\":1,\"flags\":0,\"data\":{\"value\":5,\"min\":0,\"max\":100,\"current\":${cfg.palette.gaps_in},\"explicit\":true}},")
-    out.push_str("{\"value\":\"general:gaps_out\",\"description\":\"gaps between windows and monitor edges\",\"type\":1,\"flags\":0,\"data\":{\"value\":10,\"min\":0,\"max\":100,\"current\":${cfg.palette.gaps_out},\"explicit\":true}},")
-    out.push_str("{\"value\":\"general:border_size\",\"description\":\"size of the border around windows\",\"type\":1,\"flags\":0,\"data\":{\"value\":2,\"min\":0,\"max\":20,\"current\":${cfg.palette.border_size},\"explicit\":true}},")
-    out.push_str("{\"value\":\"general:layout\",\"description\":\"which layout to use [dwindle/master/freedom/morphglass]\",\"type\":3,\"flags\":0,\"data\":{\"value\":\"dwindle\",\"current\":\"${cfg.layout_name}\",\"explicit\":true}},")
-    out.push_str("{\"value\":\"decoration:rounding\",\"description\":\"rounded corners radius in layout px\",\"type\":1,\"flags\":0,\"data\":{\"value\":8,\"min\":0,\"max\":40,\"current\":${cfg.palette.rounding},\"explicit\":true}},")
-    out.push_str("{\"value\":\"decoration:active_opacity\",\"description\":\"opacity of active windows [0.0 - 1.0]\",\"type\":2,\"flags\":0,\"data\":{\"value\":1.0,\"min\":0.0,\"max\":1.0,\"current\":${cfg.active_opacity},\"explicit\":true}},")
-    out.push_str("{\"value\":\"decoration:inactive_opacity\",\"description\":\"opacity of inactive windows [0.0 - 1.0]\",\"type\":2,\"flags\":0,\"data\":{\"value\":1.0,\"min\":0.0,\"max\":1.0,\"current\":${cfg.inactive_opacity},\"explicit\":true}},")
-    out.push_str("{\"value\":\"animations:enabled\",\"description\":\"enable animations\",\"type\":0,\"flags\":0,\"data\":{\"value\":true,\"current\":$anim_v,\"explicit\":true}},")
-    out.push_str("{\"value\":\"input:kb_layout\",\"description\":\"appropriate XKB keymap parameter\",\"type\":3,\"flags\":0,\"data\":{\"value\":\"us\",\"current\":\"${cfg.kb_layout}\",\"explicit\":true}},")
-    out.push_str("{\"value\":\"input:follow_mouse\",\"description\":\"specify if and how cursor movement should affect window focus\",\"type\":1,\"flags\":0,\"data\":{\"value\":1,\"min\":0,\"max\":3,\"current\":${cfg.follow_mouse},\"explicit\":true}},")
-    out.push_str("{\"value\":\"misc:vfr\",\"description\":\"controls the VFR status of the compositor\",\"type\":0,\"flags\":0,\"data\":{\"value\":true,\"current\":$vfr_v,\"explicit\":true}},")
-    out.push_str("{\"value\":\"misc:vrr\",\"description\":\"controls the VRR (Adaptive Sync) of your monitors\",\"type\":1,\"flags\":0,\"data\":{\"value\":0,\"min\":0,\"max\":3,\"current\":${cfg.vrr},\"explicit\":true}},")
-    out.push_str("{\"value\":\"misc:focus_on_activate\",\"description\":\"whether to focus an app that requests to be activated\",\"type\":0,\"flags\":0,\"data\":{\"value\":false,\"current\":$foa_v,\"explicit\":true}},")
-    out.push_str("{\"value\":\"cursor:no_warps\",\"description\":\"if true, will not warp the cursor in many cases\",\"type\":0,\"flags\":0,\"data\":{\"value\":false,\"current\":$nw_v,\"explicit\":true}}")
+    out.push_str("{\"value\":\"general:gaps_in\",\"description\":\"space between neighbouring windows\",\"type\":1,\"flags\":0,\"data\":{\"value\":5,\"min\":0,\"max\":100,\"current\":${cfg.palette.gaps_in},\"explicit\":true}},")
+    out.push_str("{\"value\":\"general:gaps_out\",\"description\":\"space between the outermost windows and the screen's edge\",\"type\":1,\"flags\":0,\"data\":{\"value\":10,\"min\":0,\"max\":100,\"current\":${cfg.palette.gaps_out},\"explicit\":true}},")
+    out.push_str("{\"value\":\"general:border_size\",\"description\":\"window border thickness\",\"type\":1,\"flags\":0,\"data\":{\"value\":2,\"min\":0,\"max\":20,\"current\":${cfg.palette.border_size},\"explicit\":true}},")
+    out.push_str("{\"value\":\"general:layout\",\"description\":\"how windows are arranged: dwindle, master, freedom or morphglass\",\"type\":3,\"flags\":0,\"data\":{\"value\":\"dwindle\",\"current\":\"${cfg.layout_name}\",\"explicit\":true}},")
+    out.push_str("{\"value\":\"decoration:rounding\",\"description\":\"corner radius of windows, in logical pixels\",\"type\":1,\"flags\":0,\"data\":{\"value\":8,\"min\":0,\"max\":40,\"current\":${cfg.palette.rounding},\"explicit\":true}},")
+    out.push_str("{\"value\":\"decoration:active_opacity\",\"description\":\"how solid the focused window is, from 0 (clear) to 1\",\"type\":2,\"flags\":0,\"data\":{\"value\":1.0,\"min\":0.0,\"max\":1.0,\"current\":${cfg.active_opacity},\"explicit\":true}},")
+    out.push_str("{\"value\":\"decoration:inactive_opacity\",\"description\":\"how solid the other windows are, from 0 (clear) to 1\",\"type\":2,\"flags\":0,\"data\":{\"value\":1.0,\"min\":0.0,\"max\":1.0,\"current\":${cfg.inactive_opacity},\"explicit\":true}},")
+    out.push_str("{\"value\":\"animations:enabled\",\"description\":\"animate windows as they move, open and close\",\"type\":0,\"flags\":0,\"data\":{\"value\":true,\"current\":$anim_v,\"explicit\":true}},")
+    out.push_str("{\"value\":\"input:kb_layout\",\"description\":\"keyboard layout, by its XKB name\",\"type\":3,\"flags\":0,\"data\":{\"value\":\"us\",\"current\":\"${cfg.kb_layout}\",\"explicit\":true}},")
+    out.push_str("{\"value\":\"input:follow_mouse\",\"description\":\"when moving the pointer over a window focuses it: 0 never, 1 always, 2 and 3 only for the pointer\",\"type\":1,\"flags\":0,\"data\":{\"value\":1,\"min\":0,\"max\":3,\"current\":${cfg.follow_mouse},\"explicit\":true}},")
+    out.push_str("{\"value\":\"misc:vfr\",\"description\":\"draw only when something changes\",\"type\":0,\"flags\":0,\"data\":{\"value\":true,\"current\":$vfr_v,\"explicit\":true}},")
+    out.push_str("{\"value\":\"misc:vrr\",\"description\":\"variable refresh rate: 0 off, 1 always, 2 fullscreen, 3 fullscreen games and video\",\"type\":1,\"flags\":0,\"data\":{\"value\":0,\"min\":0,\"max\":3,\"current\":${cfg.vrr},\"explicit\":true}},")
+    out.push_str("{\"value\":\"misc:focus_on_activate\",\"description\":\"let an app that asks for attention take the focus\",\"type\":0,\"flags\":0,\"data\":{\"value\":false,\"current\":$foa_v,\"explicit\":true}},")
+    out.push_str("{\"value\":\"cursor:no_warps\",\"description\":\"leave the pointer where it is when the focus changes\",\"type\":0,\"flags\":0,\"data\":{\"value\":false,\"current\":$nw_v,\"explicit\":true}}")
     out.push_str("]")
     out.to_str() ?? "[]"
 }

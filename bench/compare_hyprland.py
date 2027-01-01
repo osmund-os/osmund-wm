@@ -23,6 +23,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "bench"))
+import explicit_sync_e2e  # noqa: E402
 WM_BIN = ROOT / "build" / "osmund-wm"
 WM_OPTZ_BIN = ROOT / "build" / "osmund-wm-optz"
 CLIENT_BIN = ROOT / "build" / "wl-bench-client"
@@ -574,9 +576,12 @@ def main():
     else:
         print(f"RAM (RSS/PSS/PD): osmund-wm idle={osm_idle_mem.get('rss_mb')} / {osm_idle_mem.get('pss_mb')} / {osm_idle_mem.get('private_dirty_mb')} MB")
 
-    # Explicit sync is not implemented, so it must not be advertised: Mesa would wait forever on release points
-    known_missing = {"wp_linux_drm_syncobj_manager_v1"} | ({"wl_drm", "zwp_linux_dmabuf_v1"} if no_dmabuf else set())
-    assert "wp_linux_drm_syncobj_manager_v1" not in osm_globals, "explicit sync advertised without release-point signalling"
+    # Explicit sync is advertised only where the kernel supports it (never on CI runners, which have no GPU)
+    can_sync = not no_dmabuf and explicit_sync_e2e.open_node() is not None
+    known_missing = {"wl_drm", "zwp_linux_dmabuf_v1"} if no_dmabuf else set()
+    if not can_sync:
+        known_missing.add("wp_linux_drm_syncobj_manager_v1")
+    assert ("wp_linux_drm_syncobj_manager_v1" in osm_globals) == can_sync, f"explicit sync advertised != supported ({can_sync})"
     unexpected_missing = sorted(set(missing_globals) - known_missing)
     print(f"Known missing   : {sorted(set(missing_globals) & known_missing)}")
     assert len(unexpected_missing) == 0, f"Unexpected missing Wayland globals: {unexpected_missing}"

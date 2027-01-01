@@ -1,23 +1,25 @@
-# `osmund-wm` v2.0.0 — Head-to-Head Benchmark & Real-App Verification Report
+# `osmund-wm`: Head-to-Head Benchmark & Real-App Verification Report
+
+> **Which version was measured.** Binary size, line counts and idle memory: development builds of 31 December 2026, between 2.0.0 and 2.1.0-alpha.1. The published 2.1.0-alpha.1 Linux files are 1.19 MiB (`osmund-wm-optz`) and 1.76 MiB (`osmund-wm`). **Everything else is from 2.0.0 or earlier, with the CPU renderer, and has not been measured again**, including the comparison with Hyprland, start-up, layout, drawing, blur and Windows figures. The automatic comment on each pull request has current frame times from GitHub's machines.
 
 Measured on **Ubuntu 26.04 LTS (`x86_64` AVX2)** against live system **Hyprland 0.53.3** using [`bench/run_benchmark.py`](bench/run_benchmark.py), [`bench/compare_hyprland.py`](bench/compare_hyprland.py) (with `--config auto` loading the same 12-file / 224-bind `hyprland.conf` and per-query payload byte counts), and [`bench/soak_1000.py`](bench/soak_1000.py). Every compositor test runs in an isolated temporary `XDG_RUNTIME_DIR` without disturbing the live desktop.
 
 ---
 
-## 1. Head-to-Head Summary: `osmund-wm` v2.0.0 (Zero-Unsafe Bloodlang + Thin C UAPI Shims) vs Live Hyprland 0.53.3
+## 1. Head-to-Head Summary: `osmund-wm` (Zero-Unsafe Bloodlang + Thin C UAPI Shims) vs Live Hyprland 0.53.3
 
-| Metric | Live Hyprland 0.53.3 (C++ / Aquamarine) | `osmund-wm` v2.0.0 (Bloodlang `v0.0.26` + C UAPI) | Notes |
+| Metric | Live Hyprland 0.53.3 (C++ / Aquamarine) | `osmund-wm` (Bloodlang `v0.0.26` + C UAPI; versions above) | Notes |
 | --- | ---: | ---: | --- |
-| **Unsafe Bloodlang (`std.Unsafe`)** | C++ manual pointers | **0** (CI-enforced; `28,227` Blood LOC including tests + `1,705` C shim LOC) | Pure safe Bloodlang core + thin OS shims |
-| **Binary size** | **9.97 MiB** | **1.10 MiB (`1.15 MB`, `--opt z`)** / **1.69 MiB (`1.77 MB`, `--opt 3`)** | **5.9× – 9.1× smaller** |
+| **Unsafe Bloodlang (`std.Unsafe`)** | C++ manual pointers | **0** (CI-enforced; about `32,600` lines of Bloodlang including tests and `2,100` of C) | Pure safe Bloodlang core + thin OS shims |
+| **Binary size** | **9.97 MiB** | **1.18 MiB (`--opt z`)** / **1.74 MiB (`--opt 3`)** | **5.7× – 8.4× smaller** |
 | **MCP server binary** | N/A | **790.4 KB (`0.77 MiB`)** (`osmund-wm-mcp`, 37 tools / 11 resources) | Opt-in default OFF (`osmund-wm mcp` exec handoff) |
-| **Shared libraries (`ldd`)** | **135** libs | **2** (`libc.so.6` + `ld-linux-x86-64.so.2`) | **67× fewer deps** |
-| **Wayland globals** | **63** | **64 default (linear dmabuf + `wl_shm`)** / **62 (`--no-dmabuf`)** | `1` missing (`wp_linux_drm_syncobj_manager_v1`, explicit sync) / `0` older versions vs Hyprland 0.53.3 |
+| **Shared libraries (`ldd`)** | **135** libs | **2** linked (`libc.so.6` + `ld-linux-x86-64.so.2`); the GPU renderer loads 54 in all | **67× fewer linked** |
+| **Wayland globals** | **63** | **65** (64 without timeline sync, 62 with `--no-dmabuf`) | `0` missing / `0` older versions vs Hyprland 0.53.3 |
 | **`hyprctl` IPC parity & median speedup** | 17/18 (`j/instances` CLI-side) | **18/18** (`11/11` schema checks PASS, **1.08×–1.30×** comparable-payload median) | Same `--config auto` (12 files, 224 binds) |
 | **Cold startup (1080p lazy-FB, 10 runs)** | ~400–1,200+ ms | **3.11 ms wall median** / **813 µs internal** | Sub-millisecond internal boot |
 | **Idle CPU / Active CPU (5-client burst)** | — | **0.00% idle** (1s VFR sleep) / **~10–16% active** | True zero-wakeup idle |
-| **Idle PSS / Private Dirty** | **24.5–140 MiB PSS / 10–94 MiB Dirty** | **1.57–1.93 MiB PSS / 270–367 KB Dirty** (`1.82–1.93 MiB` w/ `--config auto`) | **13× – 75× lower PSS** |
-| **10 Wayland clients (`--no-fb`)** | — | **1.93–1.95 MiB PSS / 420 KB Private Dirty** | **~15 KB/client** |
+| **Idle PSS / Private Dirty** | **24.5–140 MiB PSS / 10–94 MiB Dirty** | **CPU renderer: 1.7–1.8 MiB** with no window, **~10 MiB** with one. **GPU renderer (the default on a screen): 56–75 MiB**, 64–83 MiB with one window | Far lower on the CPU; **about the same as Hyprland on the GPU** |
+| **10 Wayland clients (`--no-fb`: nothing is drawn)** | — | **1.93–1.95 MiB PSS / 420 KB Private Dirty** | **~15 KB/client** |
 | **1,000-client concurrent soak (`soak_1000.py`)** | — | **`7 FDs → 7 FDs` (`fd_leak: false`)**, `+148–172 KB` dirty | **Zero FD leaks across 1,000 clients** |
 | **BSP/Dwindle layout p50 (10,000 iters)** | — | **63 ns** (1w) / **227 ns** (5w) / **350 ns** (10w) / **1,653 ns** (50w) | `@budget(max_heap_allocs: 0)` |
 | **AVX2 1080p clear / partial `946×24` / half-tile** | — | **690 µs** / **6.0 µs** / **621 µs** | Pure-Blood AVX2 CPU pipeline |
@@ -32,7 +34,7 @@ Every test executed live against `build/osmund-wm` in an isolated `XDG_RUNTIME_D
 
 | Real Application / Subsystem | Protocol / Interface Exercised | Result |
 | --- | --- | --- |
-| **`/usr/bin/hyprctl`** | `.socket.sock` (`18/18` JSON queries, `11/11` schema parity checks vs live Hyprland 0.53.3, real `getpid()` in `j/instances`, honest `j/devices`, `[[BATCH]]`) | **PASS** (`version: 2.0.0`, `64` default / `62` with `--no-dmabuf` globals) |
+| **`/usr/bin/hyprctl`** | `.socket.sock` (`18/18` JSON queries, `11/11` schema parity checks vs live Hyprland 0.53.3, real `getpid()` in `j/instances`, honest `j/devices`, `[[BATCH]]`) | **PASS** (`version: 2.0.0`, `65` globals, `64` without timeline sync, `62` with `--no-dmabuf`) |
 | **`/usr/bin/grim`** | `zwlr_screencopy_manager_v1` + `zxdg_output_manager_v1` + ref-counted `ShmPool` | **PASS** (valid 1920×1080 PNG) |
 | **`/usr/bin/wl-copy` + `/usr/bin/wl-paste`** | `zwlr_data_control_manager_v1` + zero-copy `SCM_RIGHTS` kernel pipe transfer | **PASS** |
 | **`/usr/bin/fuzzel --dmenu`** | `zwlr_layer_shell_v1` v5 overlay (`j/layers` per-monitor levels dict) | **PASS** |

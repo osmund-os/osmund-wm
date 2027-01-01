@@ -24,9 +24,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang \
+            foot \
             grim \
             wl-clipboard \
             libwayland-dev \
+            libegl1 \
+            libgles2 \
+            libegl-mesa0 \
+            libgl1-mesa-dri \
             wayland-protocols
 
       - name: Install Bloodlang v0.0.26 (SHA-256 verified)
@@ -70,6 +75,18 @@ jobs:
           ./build/osmund-wm --bench-mcp 2000
           python3 bench/run_benchmark.py
           python3 bench/soak_1000.py
+          python3 bench/input_e2e.py
+          python3 bench/panels_e2e.py
+          python3 bench/layers_e2e.py
+          python3 bench/monitors_e2e.py
+          python3 bench/monitors_e2e.py build/osmund-wm software
+          python3 bench/pointer_monitors_e2e.py
+          python3 bench/fullscreen_e2e.py
+          python3 bench/screen_damage_e2e.py
+          python3 bench/screen_damage_e2e.py build/osmund-wm software
+          python3 bench/text_input_e2e.py
+          python3 bench/gpu_parity.py build/osmund-wm software # Mesa's CPU rasteriser: must not be skipped
+          python3 bench/explicit_sync_e2e.py || [ $? -eq 77 ] # 77 = skipped: runners have no GPU
           python3 bench/run_windows_benchmark.py
           python3 -c '
           import json
@@ -124,6 +141,71 @@ jobs:
             build/osmund-wm-optz
             build/osmund-wm-mcp
           if-no-files-found: error
+
+  arm64:
+    name: Linux arm64 (phone)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Bloodlang v0.0.26 for arm64 (SHA-256 verified)
+        run: |
+          mkdir -p "$HOME/.local/opt/blood-0.0.26"
+          cd "$HOME/.local/opt/blood-0.0.26"
+          curl -fsSL -O https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-arm64.tar.gz
+          curl -fsSL -O https://github.com/anomalyco/blood/releases/download/v0.0.26/SHA256SUMS.txt
+          grep blood-0.0.26-linux-arm64.tar.gz SHA256SUMS.txt | sha256sum -c -
+          tar -xzf blood-0.0.26-linux-arm64.tar.gz
+          echo "$HOME/.local/opt/blood-0.0.26" >> "$GITHUB_PATH"
+      - name: Test and build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang foot grim
+          mkdir -p build
+          blood test wm wm_core --release
+          blood build osmund_wm.main --release --opt 3 -o build/osmund-wm
+          python3 bench/panels_e2e.py build/osmund-wm
+          python3 bench/layers_e2e.py build/osmund-wm
+          python3 bench/monitors_e2e.py build/osmund-wm
+          python3 bench/pointer_monitors_e2e.py build/osmund-wm
+          python3 bench/fullscreen_e2e.py build/osmund-wm
+          python3 bench/screen_damage_e2e.py build/osmund-wm
+          python3 bench/input_e2e.py build/osmund-wm
+          python3 bench/text_input_e2e.py build/osmund-wm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osmund-wm-linux-arm64
+          path: build/osmund-wm
+          if-no-files-found: error
+
+  login:
+    name: Login safety (virtual machine)
+    runs-on: ubuntu-latest
+    needs: linux
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: osmund-wm-linux-x86_64
+          path: build
+      - name: Run osmund-wm as a real login session in QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 busybox-static zstd foot fonts-dejavu-core linux-image-generic
+          sudo chmod 666 /dev/kvm
+          sudo install -m 644 "$(ls /boot/vmlinuz-*-generic | tail -1)" /tmp/vmlinuz # the cloud kernel has no display drivers
+          chmod +x build/osmund-wm
+          python3 bench/login_safety.py /tmp/vmlinuz build/osmund-wm login-screens
+      - name: Plug in a touchpad, a mouse and a touchscreen while it runs
+        run: python3 bench/input_devices_vm.py /tmp/vmlinuz build/osmund-wm
+      - name: Plug and unplug its screens
+        run: |
+          python3 bench/monitor_hotplug_vm.py /tmp/vmlinuz build/osmund-wm || { rc=$?; [ $rc -eq 77 ] && echo "::warning::monitor hotplug test SKIPPED: kernel $(uname -r) is too old for it"; [ $rc -eq 77 ]; }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: login-screens
+          path: login-screens
+          if-no-files-found: ignore
 
   windows:
     name: Windows (Win32 / DWM / MCP)

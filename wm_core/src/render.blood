@@ -52,6 +52,21 @@ pub fn fill_rect(mut fb: [u32], fb_w: i32, fb_h: i32, rx: i32, ry: i32, rw: i32,
     }
 }
 
+/// Blends a premultiplied colour over a clipped rectangle.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+pub fn blend_rect(mut fb: [u32], fb_w: i32, fb_h: i32, rx: i32, ry: i32, rw: i32, rh: i32, argb: u32, opa: u8) {
+    if opa == 255u8 && (argb >> 24u32) == 255u32 {
+        fill_rect(mut fb, fb_w, fb_h, rx, ry, rw, rh, argb)
+        return
+    }
+    let x0 = std.num.clamp(rx, 0i32, fb_w).to_u64()
+    let x1 = std.num.clamp(rx + rw, 0i32, fb_w).to_u64()
+    for y in std.num.clamp(ry, 0i32, fb_h)..std.num.clamp(ry + rh, 0i32, fb_h) {
+        let off = y.to_u64() * fb_w.to_u64()
+        for x in x0..x1 { fb[off + x] = blend_src_over(fb[off + x], argb, opa.to_u32()) }
+    }
+}
+
 /// Blends straight (non-premultiplied) `rgb` at `alpha` over one pixel row, clipped to the framebuffer.
 @inline @overflow(wrap) @budget(max_heap_allocs: 0)
 priv fn blend_span(mut fb: [u32], fb_w: i32, fb_h: i32, x0: i32, x1: i32, y: i32, rgb: u32, alpha: u32) {

@@ -1,0 +1,647 @@
+/// Turns raw evdev events into pointer, scroll, gesture and touch actions. No I/O: the backend reads the devices.
+///
+/// Touchpads: one finger points, two scroll, three or more swipe; taps click with the number of fingers. Clickpads get a
+/// right-button area at the bottom right. Movement is measured in millimetres, so pads of any resolution feel the same.
+namespace osmund_wm_core.input_devices
+
+priv const EV_SYN: u16 = 0u16
+priv const EV_KEY: u16 = 1u16
+priv const EV_REL: u16 = 2u16
+priv const EV_ABS: u16 = 3u16
+priv const SYN_DROPPED: u16 = 3u16
+priv const ABS_MT_SLOT: u16 = 47u16
+priv const ABS_MT_X: u16 = 53u16
+priv const ABS_MT_Y: u16 = 54u16
+priv const ABS_MT_ID: u16 = 57u16
+pub const BTN_LEFT: u32 = 272u32
+pub const BTN_RIGHT: u32 = 273u32
+pub const BTN_MIDDLE: u32 = 274u32
+priv const MAX_SLOTS: u64 = 10u64
+
+// wl_pointer.axis_source
+pub const SOURCE_WHEEL: u32 = 0u32
+pub const SOURCE_FINGER: u32 = 1u32
+
+priv const TAP_MS: u64 = 180u64
+priv const TAP_MOVE_MM: f64 = 1.5
+priv const POINT_START_MM: f64 = 0.4
+priv const SCROLL_START_MM: f64 = 1.0
+priv const TYPING_MS: u64 = 300u64
+/// Movement and scrolling in logical pixels per millimetre.
+priv const SLOW_PX: f64 = 5.0
+priv const FAST_PX: f64 = 16.0
+priv const FAST_MM_S: f64 = 250.0
+priv const SCROLL_PX: f64 = 5.0
+
+@derive(Copy, Eq, Show)
+pub enum DeviceKind {
+    Keyboard        // and anything else that only sends keys or switches
+    Mouse
+    Touchpad
+    Touchscreen
+    AbsolutePointer // a mouse with absolute position, as virtual machines have
+    Tablet
+}
+
+@derive(Copy, Eq, Show)
+pub enum InputAction {
+    Motion { dx: i32, dy: i32 }
+    /// Position across the screen, 0..=65535 on each axis.
+    MotionAbs { x: i32, y: i32 }
+    Button { button: u32, pressed: bool }
+    /// `axis`: 0 vertical, 1 horizontal. `value_q8`: pixels in 24.8. `v120`: wheel steps in 120ths. `stop`: fingers lifted.
+    Scroll { axis: u32, value_q8: i32, v120: i32, source: u32, stop: bool }
+    SwipeBegin { fingers: u32 }
+    SwipeUpdate { dx: i32, dy: i32 }
+    SwipeEnd { cancelled: bool }
+    TouchDown { slot: u32, x: i32, y: i32 }
+    TouchMotion { slot: u32, x: i32, y: i32 }
+    TouchUp { slot: u32 }
+    TouchCancel
+    TouchFrame
+    /// A key that was still down when its device went away.
+    KeyUp { keycode: u32 }
+}
+
+/// User settings that shape the actions (`input:` in the config).
+@derive(Copy, Eq)
+pub struct InputSettings {
+    pub sensitivity: f64            // -1..1
+    pub touchpad_natural: bool
+    pub mouse_natural: bool
+    pub tap_to_click: bool
+    pub clickfinger: bool           // click with two or three fingers instead of button areas
+    pub disable_while_typing: bool
+}
+
+pub fn InputSettings.default_settings() -> InputSettings {
+    InputSettings {
+        sensitivity: 0.0, touchpad_natural: true, mouse_natural: false, tap_to_click: true, clickfinger: false, disable_while_typing: true
+    }
+}
+
+/// `EVIOCGABS` for one axis.
+@derive(Copy, Eq)
+pub struct AxisRange {
+    pub min: i32
+    pub max: i32
+    pub per_mm: i32                 // 0 = unknown
+}
+
+@derive(Copy)
+priv struct Slot {
+    active: bool
+    began: bool                     // became active since the last report
+    ended: bool
+    x: i32
+    y: i32
+    px: i32
+    py: i32
+}
+
+@derive(Copy, Eq)
+priv enum PadMode {
+    Idle
+    Pointing
+    Scrolling
+    Swiping
+    Spent                           // the gesture ended with fingers still down: wait until they lift
+}
+
+pub struct Device {
+    pub kind: DeviceKind
+    clickpad: bool
+    ax: AxisRange
+    ay: AxisRange
+    slots: [Slot; 10]
+    cur: u64
+    single: bool                    // no multitouch: ABS_X, ABS_Y and BTN_TOUCH stand for slot 0
+    // relative motion and wheel since the last report
+    rx: i32
+    ry: i32
+    wheel: i32
+    hwheel: i32
+    hires: bool                     // sends REL_WHEEL_HI_RES, so REL_WHEEL is a duplicate
+    // fractions of a pixel carried over
+    fx: f64
+    fy: f64
+    // touchpad gesture
+    mode: PadMode
+    fingers: u64
+    most: u64
+    since: u64
+    last: u64
+    moved: f64
+    held: u32                       // button currently pressed on a clickpad (0 = none)
+    clicked: bool
+    down: Vec<u16>                  // keys and buttons held, except a clickpad's
+}
+
+priv const NO_SLOT: Slot = Slot { active: false, began: false, ended: false, x: 0i32, y: 0i32, px: 0i32, py: 0i32 }
+
+/// What `classify` found out about a device.
+@derive(Copy, Eq, Show)
+pub struct DeviceClass {
+    pub kind: DeviceKind
+    pub clickpad: bool              // the pad itself is the button
+    pub single: bool                // no multitouch
+}
+
+pub fn DeviceClass.of(kind: DeviceKind) -> DeviceClass { DeviceClass { kind: kind, clickpad: false, single: false } }
+
+/// The capability masks of `/sys/class/input/eventN/device`.
+pub struct DeviceMasks {
+    pub properties: str
+    pub abs: str
+    pub key: str
+    pub rel: str
+}
+
+pub fn Device.new(class: DeviceClass, ax: AxisRange, ay: AxisRange) -> Device {
+    Device {
+        kind: class.kind, clickpad: class.clickpad, ax: ax, ay: ay, slots: [NO_SLOT; 10], cur: 0u64, single: class.single
+        rx: 0i32, ry: 0i32, wheel: 0i32, hwheel: 0i32, hires: false, fx: 0.0, fy: 0.0
+        mode: .Idle, fingers: 0u64, most: 0u64, since: 0u64, last: 0u64, moved: 0.0, held: 0u32, clicked: false, down: Vec.new()
+    }
+}
+
+/// Bit `n` of a sysfs capability mask: hexadecimal 64-bit words, most significant first.
+pub fn capability(mask: str, n: u64) -> bool {
+    let words = mask.trim().split(" ")
+    let w = n / 64u64
+    if w >= words.len() { return false }
+    let word: [u8] = words[words.len() - 1u64 - w]
+    let v = 0u64
+    for i in 0..word.len() {
+        let c = word[i]
+        let digit = if c >= 48u8 && c <= 57u8 { c - 48u8 } else if c >= 97u8 && c <= 102u8 { c - 87u8 } else { return false }
+        v = (v << 4u64) | digit.to_u64()
+    }
+    ((v >> (n % 64u64)) & 1u64) != 0u64
+}
+
+pub fn classify(m: DeviceMasks) -> DeviceClass {
+    let mt = capability(m.abs, 53u64) && capability(m.abs, 54u64)
+    let direct = capability(m.properties, 1u64)
+    if capability(m.key, 320u64) { return DeviceClass.of(.Tablet) }                       // BTN_TOOL_PEN
+    if mt && (direct || !capability(m.key, 325u64)) { return DeviceClass.of(.Touchscreen) } // no BTN_TOOL_FINGER
+    if mt { return DeviceClass { kind: .Touchpad, clickpad: capability(m.properties, 2u64), single: false } }
+    if capability(m.rel, 0u64) && capability(m.rel, 1u64) { return DeviceClass.of(.Mouse) }
+    if capability(m.abs, 0u64) && capability(m.abs, 1u64) {
+        if capability(m.key, 330u64) && direct { return DeviceClass { kind: .Touchscreen, clickpad: false, single: true } }     // BTN_TOUCH
+        if capability(m.key, 272u64) { return DeviceClass { kind: .AbsolutePointer, clickpad: false, single: true } }
+    }
+    DeviceClass.of(.Keyboard)
+}
+
+@inline
+priv fn norm(v: i32, r: AxisRange) -> i32 {
+    let span = std.num.max(r.max - r.min, 1i32).to_i64()
+    std.num.clamp((v - r.min).to_i64() * 65535i64 / span, 0i64, 65535i64).to_i32()
+}
+
+/// Feeds one evdev event. Actions come out when a report completes. `typing_ms`: when a key was last pressed (0 = never).
+pub fn Device.feed(mut d: Device, kind: u16, code: u16, value: i32, now_ms: u64, typing_ms: u64, set: InputSettings, mut out: Vec<InputAction>) {
+    if kind == EV_KEY {
+        d.track(code, value)
+        d.button(code, value, set, mut out)
+    } else if kind == EV_REL {
+        if code == 0u16 { d.rx += value }
+        else if code == 1u16 { d.ry += value }
+        else if code == 11u16 { d.hires = true; d.wheel += value }
+        else if code == 12u16 { d.hires = true; d.hwheel += value }
+        else if code == 8u16 && !d.hires { d.wheel += value * 120i32 }
+        else if code == 6u16 && !d.hires { d.hwheel += value * 120i32 }
+    } else if kind == EV_ABS {
+        if code == ABS_MT_SLOT { d.cur = std.num.clamp(value, 0i32, 1000i32).to_u64() }
+        else if d.cur < MAX_SLOTS {
+            if code == ABS_MT_X || (d.single && code == 0u16) { d.slots[d.cur].x = value }
+            else if code == ABS_MT_Y || (d.single && code == 1u16) { d.slots[d.cur].y = value }
+            else if code == ABS_MT_ID { d.contact(d.cur, value >= 0i32) }
+        }
+    } else if kind == EV_SYN && code == SYN_DROPPED {
+        // Events were lost, so contacts may be gone: end everything rather than leave a finger stuck
+        d.reset(mut out)
+    } else if kind == EV_SYN && code == 0u16 {
+        d.report(now_ms, typing_ms, set, mut out)
+    }
+}
+
+priv fn Device.contact(mut d: Device, i: u64, down: bool) {
+    // A new finger can take over a slot within one report: the old contact still has to end
+    if d.slots[i].active && !d.slots[i].began { d.slots[i].ended = true }
+    d.slots[i].began = down
+    d.slots[i].active = down
+}
+
+/// Remembers which keys and buttons are held. Touch contacts and clickpad buttons have their own state.
+priv fn Device.track(mut d: Device, code: u16, value: i32) {
+    let is_button = code >= 272u16 && code <= 279u16
+    if value == 2i32 || (code >= 256u16 && code <= 351u16 && !is_button) || (is_button && d.kind == .Touchpad && d.clickpad) { return }
+    let i = 0u64
+    while i < d.down.len() {
+        if d.down[i] == code { let _ = try { let _ = d.down.remove(i)?; true } catch { _ => false } } else { i += 1u64 }
+    }
+    if value == 1i32 { d.down.push(code) }
+}
+
+/// Where a contact slot is, as the kernel reports it. The kernel only sends what changes, so a device that was not read
+/// for a while (another console, lost events) needs this before its next event makes sense.
+pub fn Device.sync_slot(mut d: Device, slot: u64, x: i32, y: i32) {
+    if slot >= MAX_SLOTS { return }
+    d.slots[slot].x = x
+    d.slots[slot].y = y
+    d.slots[slot].px = x
+    d.slots[slot].py = y
+}
+
+pub fn Device.sync_current(mut d: Device, slot: i32) { d.cur = std.num.clamp(slot, 0i32, 1000i32).to_u64() }
+
+/// Ends whatever is in progress: the device is going away, or its state is no longer known.
+pub fn Device.reset(mut d: Device, mut out: Vec<InputAction>) {
+    if d.mode == .Scrolling { stop_scroll(mut out) }
+    if d.mode == .Swiping { out.push(.SwipeEnd { cancelled: true }) }
+    if d.held != 0u32 { out.push(.Button { button: d.held, pressed: false }) }
+    if d.kind == .Touchscreen {
+        for i in 0..MAX_SLOTS {
+            if d.slots[i].active { out.push(.TouchCancel); break }
+        }
+    }
+    for i in 0..d.down.len() {
+        let code = d.down[i].to_u32()
+        if code >= 272u32 && code <= 279u32 { out.push(.Button { button: code, pressed: false }) } else { out.push(.KeyUp { keycode: code }) }
+    }
+    d.down.clear()
+    for i in 0..MAX_SLOTS {
+        // Positions stay: the kernel won't repeat a coordinate that has not changed
+        d.slots[i].active = false
+        d.slots[i].began = false
+        d.slots[i].ended = false
+    }
+    d.rx = 0i32
+    d.ry = 0i32
+    d.wheel = 0i32
+    d.hwheel = 0i32
+    d.mode = .Idle
+    d.held = 0u32
+    d.fingers = 0u64
+}
+
+priv fn stop_scroll(mut out: Vec<InputAction>) {
+    out.push(.Scroll { axis: 0u32, value_q8: 0i32, v120: 0i32, source: SOURCE_FINGER, stop: true })
+    out.push(.Scroll { axis: 1u32, value_q8: 0i32, v120: 0i32, source: SOURCE_FINGER, stop: true })
+}
+
+priv fn Device.button(mut d: Device, code: u16, value: i32, set: InputSettings, mut out: Vec<InputAction>) {
+    if code == 330u16 && d.single && d.kind == .Touchscreen { d.contact(0u64, value != 0i32) }
+    if code < 272u16 || code > 279u16 || value == 2i32 { return }
+    if d.kind != .Touchpad || !d.clickpad {
+        out.push(.Button { button: code.to_u32(), pressed: value != 0i32 })
+        return
+    }
+    if value == 0i32 {
+        if d.held != 0u32 { out.push(.Button { button: d.held, pressed: false }) }
+        d.held = 0u32
+        return
+    }
+    let n = d.count()
+    let b = BTN_LEFT
+    if set.clickfinger {
+        if n == 2u64 { b = BTN_RIGHT } else if n >= 3u64 { b = BTN_MIDDLE }
+    } else {
+        // The lowest finger is the one pressing
+        let low = -1i32
+        let at = 0u64
+        for i in 0..MAX_SLOTS {
+            if d.slots[i].active && d.slots[i].y > low { low = d.slots[i].y; at = i }
+        }
+        let h = d.ay.max - d.ay.min
+        if low >= d.ay.max - h * 18i32 / 100i32 && d.slots[at].x > d.ax.min + (d.ax.max - d.ax.min) / 2i32 { b = BTN_RIGHT }
+    }
+    d.held = b
+    d.clicked = true
+    out.push(.Button { button: b, pressed: true })
+}
+
+priv fn Device.count(d: Device) -> u64 {
+    let n = 0u64
+    for i in 0..MAX_SLOTS { if d.slots[i].active { n += 1u64 } }
+    n
+}
+
+/// Emits whole pixels and keeps the rest for next time.
+priv fn Device.take_pixels(mut d: Device, dx: f64, dy: f64) -> (i32, i32) {
+    d.fx += dx
+    d.fy += dy
+    let ix = d.fx.to_i32()
+    let iy = d.fy.to_i32()
+    d.fx -= ix.to_f64()
+    d.fy -= iy.to_f64()
+    (ix, iy)
+}
+
+priv fn Device.report(mut d: Device, now: u64, typing_ms: u64, set: InputSettings, mut out: Vec<InputAction>) {
+    if d.rx != 0i32 || d.ry != 0i32 {
+        let k = speed(set.sensitivity)
+        let (x, y) = d.take_pixels(d.rx.to_f64() * k, d.ry.to_f64() * k)
+        if x != 0i32 || y != 0i32 { out.push(.Motion { dx: x, dy: y }) }
+        d.rx = 0i32
+        d.ry = 0i32
+    }
+    // A wheel step is 15 px; REL_WHEEL is positive away from the user, wl_pointer.axis towards them
+    let flip = if set.mouse_natural { 1i32 } else { -1i32 }
+    if d.wheel != 0i32 { out.push(.Scroll { axis: 0u32, value_q8: flip * d.wheel * 32i32, v120: flip * d.wheel, source: SOURCE_WHEEL, stop: false }) }
+    if d.hwheel != 0i32 { out.push(.Scroll { axis: 1u32, value_q8: -flip * d.hwheel * 32i32, v120: -flip * d.hwheel, source: SOURCE_WHEEL, stop: false }) }
+    d.wheel = 0i32
+    d.hwheel = 0i32
+
+    if d.kind == .AbsolutePointer {
+        if d.slots[0u64].x != d.slots[0u64].px || d.slots[0u64].y != d.slots[0u64].py {
+            out.push(.MotionAbs { x: norm(d.slots[0u64].x, d.ax), y: norm(d.slots[0u64].y, d.ay) })
+        }
+        d.settle()
+    } else if d.kind == .Touchscreen {
+        d.report_touch(mut out)
+        d.settle()
+    } else if d.kind == .Touchpad {
+        d.report_pad(now, typing_ms, set, mut out)
+        d.settle()
+    }
+    d.last = now
+}
+
+/// The report has been handled: positions become the previous ones.
+priv fn Device.settle(mut d: Device) {
+    for i in 0..MAX_SLOTS {
+        d.slots[i].px = d.slots[i].x
+        d.slots[i].py = d.slots[i].y
+        d.slots[i].began = false
+        d.slots[i].ended = false
+    }
+}
+
+priv fn Device.report_touch(mut d: Device, mut out: Vec<InputAction>) {
+    let any = false
+    for i in 0..MAX_SLOTS {
+        let s = d.slots[i]
+        let id = i.to_u32()
+        if s.ended { out.push(.TouchUp { slot: id }); any = true }
+        if s.active && s.began {
+            out.push(.TouchDown { slot: id, x: norm(s.x, d.ax), y: norm(s.y, d.ay) })
+            any = true
+        } else if s.active && (s.x != s.px || s.y != s.py) {
+            out.push(.TouchMotion { slot: id, x: norm(s.x, d.ax), y: norm(s.y, d.ay) })
+            any = true
+        }
+    }
+    if any { out.push(.TouchFrame) }
+}
+
+priv fn speed(sensitivity: f64) -> f64 {
+    // -1 = half speed, 0 = as is, 1 = double
+    let s = std.num.clamp(sensitivity, -1.0, 1.0)
+    if s < 0.0 { 1.0 + s * 0.5 } else { 1.0 + s }
+}
+
+priv fn abs_f(v: f64) -> f64 { if v < 0.0 { -v } else { v } }
+
+priv fn Device.report_pad(mut d: Device, now: u64, typing_ms: u64, set: InputSettings, mut out: Vec<InputAction>) {
+    let n = d.count()
+    if n != d.fingers {
+        if d.fingers == 0u64 {
+            d.since = now
+            d.most = 0u64
+            d.moved = 0.0
+            d.clicked = d.held != 0u32
+            d.fx = 0.0
+            d.fy = 0.0
+            // A palm brushing the pad while typing must not move or click anything
+            let typing = set.disable_while_typing && typing_ms != 0u64 && now < typing_ms + TYPING_MS
+            d.mode = if typing { .Spent } else { .Idle }
+        }
+        d.most = std.num.max(d.most, n)
+        if d.mode == .Scrolling && n != 2u64 {
+            stop_scroll(mut out)
+            d.mode = .Spent
+        } else if d.mode == .Swiping && n < 3u64 {
+            out.push(.SwipeEnd { cancelled: false })
+            d.mode = .Spent
+        } else if d.mode == .Pointing && n > 1u64 {
+            d.mode = .Idle
+            d.moved = 0.0
+        }
+        if n == 0u64 {
+            if d.mode == .Idle && set.tap_to_click && !d.clicked && now - d.since <= TAP_MS && d.moved <= TAP_MOVE_MM && d.most <= 3u64 {
+                let b = if d.most == 2u64 { BTN_RIGHT } else if d.most == 3u64 { BTN_MIDDLE } else { BTN_LEFT }
+                out.push(.Button { button: b, pressed: true })
+                out.push(.Button { button: b, pressed: false })
+            }
+            d.mode = .Idle
+        }
+        // Fingers came or went: this report's positions are the new reference, not a movement
+        d.fingers = n
+        return
+    }
+    if n == 0u64 || d.mode == .Spent { return }
+
+    // Movement in millimetres: the average, or while a button is held the finger that moves most (the other one presses)
+    let mx = std.num.max(if d.ax.per_mm > 0i32 { d.ax.per_mm } else { (d.ax.max - d.ax.min) / 100i32 }, 1i32).to_f64()
+    let my = std.num.max(if d.ay.per_mm > 0i32 { d.ay.per_mm } else { (d.ay.max - d.ay.min) / 60i32 }, 1i32).to_f64()
+    let sx = 0.0
+    let sy = 0.0
+    let bx = 0.0
+    let by = 0.0
+    for i in 0..MAX_SLOTS {
+        if !d.slots[i].active { continue }
+        let x = (d.slots[i].x - d.slots[i].px).to_f64() / mx
+        let y = (d.slots[i].y - d.slots[i].py).to_f64() / my
+        sx += x / n.to_f64()
+        sy += y / n.to_f64()
+        if abs_f(x) + abs_f(y) > abs_f(bx) + abs_f(by) { bx = x; by = y }
+    }
+    let dist = abs_f(sx) + abs_f(sy)
+    d.moved += dist
+    let dragging = d.held != 0u32
+    if dragging || n == 1u64 {
+        if !dragging && d.mode == .Idle {
+            if d.moved < POINT_START_MM { return }
+            d.mode = .Pointing
+        }
+        let dt = std.num.clamp(now - d.last, 1u64, 50u64).to_f64()
+        let v = (abs_f(bx) + abs_f(by)) * 1000.0 / dt
+        let k = (SLOW_PX + (FAST_PX - SLOW_PX) * std.num.clamp(v / FAST_MM_S, 0.0, 1.0)) * speed(set.sensitivity)
+        let (px, py) = d.take_pixels(bx * k, by * k)
+        if px != 0i32 || py != 0i32 { out.push(.Motion { dx: px, dy: py }) }
+    } else if n == 2u64 {
+        if d.mode == .Idle {
+            if d.moved < SCROLL_START_MM { return }
+            d.mode = .Scrolling
+        }
+        // Natural: content follows the fingers, so moving down scrolls up
+        let f = (if set.touchpad_natural { -1.0 } else { 1.0 }) * SCROLL_PX * 256.0
+        let vy = (sy * f).to_i32()
+        let vx = (sx * f).to_i32()
+        if vy != 0i32 { out.push(.Scroll { axis: 0u32, value_q8: vy, v120: 0i32, source: SOURCE_FINGER, stop: false }) }
+        if vx != 0i32 { out.push(.Scroll { axis: 1u32, value_q8: vx, v120: 0i32, source: SOURCE_FINGER, stop: false }) }
+    } else {
+        if d.mode == .Idle {
+            if d.moved < SCROLL_START_MM { return }
+            d.mode = .Swiping
+            out.push(.SwipeBegin { fingers: n.to_u32() })
+        }
+        let (px, py) = d.take_pixels(sx * FAST_PX, sy * FAST_PX)
+        if px != 0i32 || py != 0i32 { out.push(.SwipeUpdate { dx: px, dy: py }) }
+    }
+}
+
+// ---- Tests ----
+
+/// A 100 x 60 mm clickpad with 10 units per millimetre.
+priv fn test_pad() -> Device {
+    Device.new(DeviceClass { kind: .Touchpad, clickpad: true, single: false }, AxisRange { min: 0i32, max: 1000i32, per_mm: 10i32 }, AxisRange { min: 0i32, max: 600i32, per_mm: 10i32 })
+}
+
+priv fn test_finger(mut d: Device, slot: i32, id: i32, x: i32, y: i32, mut out: Vec<InputAction>) {
+    let s = InputSettings.default_settings()
+    d.feed(3u16, 47u16, slot, 0u64, 0u64, s, mut out)
+    if id != 0i32 { d.feed(3u16, 57u16, id, 0u64, 0u64, s, mut out) }
+    if id >= 0i32 {
+        d.feed(3u16, 53u16, x, 0u64, 0u64, s, mut out)
+        d.feed(3u16, 54u16, y, 0u64, 0u64, s, mut out)
+    }
+}
+
+priv fn test_sync(mut d: Device, now: u64, typing: u64, mut out: Vec<InputAction>) {
+    d.feed(0u16, 0u16, 0i32, now, typing, InputSettings.default_settings(), mut out)
+}
+
+test "touchpad: pointing, tapping, two-finger scroll, swipe, clicks and palm rejection" {
+    let out: Vec<InputAction> = Vec.new()
+
+    // Putting a finger down does not move the pointer; sliding does, faster when the finger is faster
+    let d = test_pad()
+    test_finger(mut d, 0i32, 5i32, 500i32, 300i32, mut out); test_sync(mut d, 1000u64, 0u64, mut out)
+    assert out.is_empty()
+    test_finger(mut d, 0i32, 0i32, 510i32, 300i32, mut out); test_sync(mut d, 1050u64, 0u64, mut out)
+    assert out.len() == 1u64 && out[0u64] is .Motion { dx: slow, dy: 0i32 } && slow >= 5i32 && slow <= 7i32
+    out.clear()
+    test_finger(mut d, 0i32, 0i32, 540i32, 300i32, mut out); test_sync(mut d, 1058u64, 0u64, mut out)
+    assert out.len() == 1u64 && out[0u64] is .Motion { dx: fast, .. } && fast > 3i32 * 7i32
+    out.clear()
+    // Lifting after moving is not a tap
+    test_finger(mut d, 0i32, -1i32, 0i32, 0i32, mut out); test_sync(mut d, 1100u64, 0u64, mut out)
+    assert out.is_empty()
+
+    // One, two and three finger taps
+    let buttons: [u32; 3] = [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE]
+    for n in 0..3u64 {
+        for i in 0..n.to_i32() + 1i32 { test_finger(mut d, i, 10i32 + i, 300i32 + i * 100i32, 200i32, mut out) }
+        test_sync(mut d, 2000u64, 0u64, mut out)
+        for i in 0..n.to_i32() + 1i32 { test_finger(mut d, i, -1i32, 0i32, 0i32, mut out) }
+        test_sync(mut d, 2090u64, 0u64, mut out)
+        assert out.len() == 2u64 && out[0u64] == .Button { button: buttons[n], pressed: true } && out[1u64] == .Button { button: buttons[n], pressed: false }
+        out.clear()
+    }
+    // Resting too long is not a tap
+    test_finger(mut d, 0i32, 20i32, 300i32, 200i32, mut out); test_sync(mut d, 3000u64, 0u64, mut out)
+    test_finger(mut d, 0i32, -1i32, 0i32, 0i32, mut out); test_sync(mut d, 3400u64, 0u64, mut out)
+    assert out.is_empty()
+
+    // Two fingers down 4 mm: natural scrolling moves the content down, so the axis is negative; lifting one stops it,
+    // and the finger still on the pad does not move the pointer
+    test_finger(mut d, 0i32, 30i32, 400i32, 200i32, mut out); test_finger(mut d, 1i32, 31i32, 600i32, 200i32, mut out); test_sync(mut d, 4000u64, 0u64, mut out)
+    test_finger(mut d, 0i32, 0i32, 400i32, 240i32, mut out); test_finger(mut d, 1i32, 0i32, 600i32, 240i32, mut out); test_sync(mut d, 4020u64, 0u64, mut out)
+    assert out.len() == 1u64 && out[0u64] == .Scroll { axis: 0u32, value_q8: -5120i32, v120: 0i32, source: SOURCE_FINGER, stop: false }
+    out.clear()
+    test_finger(mut d, 1i32, -1i32, 0i32, 0i32, mut out); test_sync(mut d, 4040u64, 0u64, mut out)
+    assert out.len() == 2u64 && out[0u64] is .Scroll { stop: true, axis: 0u32, .. } && out[1u64] is .Scroll { stop: true, axis: 1u32, .. }
+    out.clear()
+    test_finger(mut d, 0i32, 0i32, 500i32, 300i32, mut out); test_sync(mut d, 4060u64, 0u64, mut out)
+    test_finger(mut d, 0i32, -1i32, 0i32, 0i32, mut out); test_sync(mut d, 4070u64, 0u64, mut out)
+    assert out.is_empty()
+
+    // Three fingers swipe
+    for i in 0..3i32 { test_finger(mut d, i, 40i32 + i, 300i32 + i * 100i32, 300i32, mut out) }
+    test_sync(mut d, 5000u64, 0u64, mut out)
+    for i in 0..3i32 { test_finger(mut d, i, 0i32, 200i32 + i * 100i32, 300i32, mut out) }
+    test_sync(mut d, 5050u64, 0u64, mut out)
+    assert out.len() == 2u64 && out[0u64] == .SwipeBegin { fingers: 3u32 } && out[1u64] == .SwipeUpdate { dx: -160i32, dy: 0i32 }
+    out.clear()
+    for i in 0..3i32 { test_finger(mut d, i, -1i32, 0i32, 0i32, mut out) }
+    test_sync(mut d, 5100u64, 0u64, mut out)
+    assert out.len() == 1u64 && out[0u64] == .SwipeEnd { cancelled: false }
+    out.clear()
+
+    // Pressing the pad: right button at the bottom right, left elsewhere; the release matches the press, and is not a tap
+    let s = InputSettings.default_settings()
+    test_finger(mut d, 0i32, 50i32, 900i32, 580i32, mut out); test_sync(mut d, 6000u64, 0u64, mut out)
+    d.feed(1u16, 272u16, 1i32, 6010u64, 0u64, s, mut out); test_sync(mut d, 6010u64, 0u64, mut out)
+    d.feed(1u16, 272u16, 0i32, 6050u64, 0u64, s, mut out); test_sync(mut d, 6050u64, 0u64, mut out)
+    test_finger(mut d, 0i32, -1i32, 0i32, 0i32, mut out); test_sync(mut d, 6060u64, 0u64, mut out)
+    assert out.len() == 2u64 && out[0u64] == .Button { button: BTN_RIGHT, pressed: true } && out[1u64] == .Button { button: BTN_RIGHT, pressed: false }
+    out.clear()
+
+    // Drag: one finger holds the button, another moves
+    test_finger(mut d, 0i32, 60i32, 200i32, 580i32, mut out); test_sync(mut d, 7000u64, 0u64, mut out)
+    d.feed(1u16, 272u16, 1i32, 7010u64, 0u64, s, mut out); test_sync(mut d, 7010u64, 0u64, mut out)
+    test_finger(mut d, 1i32, 61i32, 500i32, 300i32, mut out); test_sync(mut d, 7100u64, 0u64, mut out)
+    test_finger(mut d, 1i32, 0i32, 600i32, 300i32, mut out); test_sync(mut d, 7150u64, 0u64, mut out)
+    assert out.len() == 2u64 && out[0u64] == .Button { button: BTN_LEFT, pressed: true } && out[1u64] is .Motion { dx: drag, dy: 0i32 } && drag > 50i32
+    out.clear()
+    // Lost events release the button instead of leaving it stuck
+    d.feed(0u16, 3u16, 0i32, 7200u64, 0u64, s, mut out)
+    assert out.len() == 1u64 && out[0u64] == .Button { button: BTN_LEFT, pressed: false }
+    out.clear()
+
+    // Touching the pad just after a key press does nothing until the finger lifts
+    test_finger(mut d, 0i32, 70i32, 300i32, 300i32, mut out); test_sync(mut d, 8100u64, 8000u64, mut out)
+    test_finger(mut d, 0i32, 0i32, 500i32, 300i32, mut out); test_sync(mut d, 8900u64, 8000u64, mut out)
+    test_finger(mut d, 0i32, -1i32, 0i32, 0i32, mut out); test_sync(mut d, 8910u64, 8000u64, mut out)
+    assert out.is_empty()
+}
+
+test "mice, wheels, touchscreens, and what a device is" {
+    let s = InputSettings.default_settings()
+    let none = AxisRange { min: 0i32, max: 0i32, per_mm: 0i32 }
+    let out: Vec<InputAction> = Vec.new()
+    let m = Device.new(DeviceClass.of(.Mouse), none, none)
+    // Both axes of a diagonal move arrive as one motion
+    m.feed(2u16, 0u16, 3i32, 1u64, 0u64, s, mut out); m.feed(2u16, 1u16, -2i32, 1u64, 0u64, s, mut out); test_sync(mut m, 1u64, 0u64, mut out)
+    assert out.len() == 1u64 && out[0u64] == .Motion { dx: 3i32, dy: -2i32 }
+    out.clear()
+    // One notch towards the user scrolls down by 15 px; a high-resolution wheel is not counted twice
+    m.feed(2u16, 8u16, -1i32, 2u64, 0u64, s, mut out); test_sync(mut m, 2u64, 0u64, mut out)
+    m.feed(2u16, 11u16, -120i32, 3u64, 0u64, s, mut out); m.feed(2u16, 8u16, -1i32, 3u64, 0u64, s, mut out); test_sync(mut m, 3u64, 0u64, mut out)
+    assert out.len() == 2u64
+    for i in 0..2u64 { assert out[i] == .Scroll { axis: 0u32, value_q8: 3840i32, v120: 120i32, source: SOURCE_WHEEL, stop: false } }
+    out.clear()
+
+    let t = Device.new(DeviceClass.of(.Touchscreen), AxisRange { min: 0i32, max: 1000i32, per_mm: 0i32 }, AxisRange { min: 0i32, max: 2000i32, per_mm: 0i32 })
+    test_finger(mut t, 0i32, 1i32, 500i32, 1000i32, mut out); test_finger(mut t, 1i32, 2i32, 1000i32, 0i32, mut out); test_sync(mut t, 10u64, 0u64, mut out)
+    assert out.len() == 3u64 && out[0u64] == .TouchDown { slot: 0u32, x: 32767i32, y: 32767i32 } && out[1u64] == .TouchDown { slot: 1u32, x: 65535i32, y: 0i32 } && out[2u64] == .TouchFrame
+    out.clear()
+    test_finger(mut t, 1i32, 0i32, 0i32, 0i32, mut out); test_finger(mut t, 0i32, -1i32, 0i32, 0i32, mut out); test_sync(mut t, 20u64, 0u64, mut out)
+    assert out.len() == 3u64 && out[0u64] == .TouchUp { slot: 0u32 } && out[1u64] == .TouchMotion { slot: 1u32, x: 0i32, y: 0i32 } && out[2u64] == .TouchFrame
+    out.clear()
+
+    // Pulled out with a button and a key down: both are let go, once
+    m.feed(1u16, 272u16, 1i32, 30u64, 0u64, s, mut out); m.feed(1u16, 30u16, 1i32, 30u64, 0u64, s, mut out)
+    m.feed(1u16, 48u16, 1i32, 30u64, 0u64, s, mut out); m.feed(1u16, 48u16, 0i32, 31u64, 0u64, s, mut out)
+    out.clear()
+    m.reset(mut out); m.reset(mut out)
+    assert out.len() == 2u64 && out[0u64] == .Button { button: 272u32, pressed: false } && out[1u64] == .KeyUp { keycode: 30u32 }
+    out.clear()
+    // After a gap, a finger landing where the kernel last had it sends no coordinates: it must not appear in the corner
+    t.reset(mut out)
+    out.clear()
+    t.sync_current(1i32); t.sync_slot(1u64, 500i32, 1000i32)
+    t.feed(3u16, 57u16, 9i32, 40u64, 0u64, s, mut out); test_sync(mut t, 40u64, 0u64, mut out)
+    assert out.len() == 2u64 && out[0u64] == .TouchDown { slot: 1u32, x: 32767i32, y: 32767i32 }
+    out.clear()
+
+    // Real masks: a laptop clickpad, a mouse, a keyboard, a phone touchscreen
+    assert classify(DeviceMasks { properties: "5", abs: "2e0800000000003", key: "e520 10000 0 0 0 0", rel: "0" }) == DeviceClass { kind: .Touchpad, clickpad: true, single: false }
+    assert classify(DeviceMasks { properties: "0", abs: "0", key: "ff0000 0 0 0 0", rel: "1943" }) == DeviceClass.of(.Mouse)
+    assert classify(DeviceMasks { properties: "0", abs: "0", key: "402000000 3803078f800d001 feffffdfffefffff fffffffffffffffe", rel: "0" }) == DeviceClass.of(.Keyboard)
+    assert classify(DeviceMasks { properties: "2", abs: "660800000000000", key: "400 0 0 0 0 0", rel: "0" }) == DeviceClass.of(.Touchscreen)
+}

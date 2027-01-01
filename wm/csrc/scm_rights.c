@@ -28,6 +28,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <linux/netlink.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -39,10 +41,18 @@
 
 static volatile sig_atomic_t g_quit_flag = 0;
 
-static void on_quit_signal(int sig) {
-    (void)sig;
+static volatile sig_atomic_t g_quit_signal = 0;
+static volatile sig_atomic_t g_quit_sender = 0;
+static void on_quit_signal(int sig, siginfo_t *info, void *ctx) {
+    (void)ctx;
+    g_quit_signal = sig;
+    g_quit_sender = info ? (sig_atomic_t)info->si_pid : 0;
     g_quit_flag = 1;
 }
+
+/* Which signal asked us to stop, and the process that sent it (0 = the kernel or a terminal). */
+int32_t osw_sys_quit_signal(void) { return (int32_t)g_quit_signal; }
+int32_t osw_sys_quit_sender(void) { return (int32_t)g_quit_sender; }
 
 static void on_sigchld(int sig) {
     (void)sig;
@@ -71,7 +81,8 @@ void osw_sys_install_signals(void) {
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = on_quit_signal;
+    sa.sa_sigaction = on_quit_signal;
+    sa.sa_flags = SA_SIGINFO;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
@@ -344,9 +355,12 @@ typedef struct {
     uint32_t saved_x, saved_y;
     struct drm_mode_modeinfo saved_mode;
     int has_saved;
+    uint32_t type, type_id;
 } DrmOutput;
 
-static DrmOutput g_drm[4];
+/* One per screen in use. All of them share the card's descriptor. */
+#define DRM_MAX 8
+static DrmOutput g_drm[DRM_MAX];
 
 static const char *drm_conn_type_name(uint32_t t) {
     switch (t) {
@@ -411,6 +425,84 @@ static int drm_create_dumb_fb(int fd, uint32_t w, uint32_t h,
     return 0;
 }
 
+/* Explicit sync (wp_linux_drm_syncobj_v1). Timelines are plain DRM syncobjs, so any render node can wait on and
+ * signal them, whichever GPU the client uses. -1 = no node supports timelines and SYNCOBJ_EVENTFD. */
+static int g_sync_fd = -1;
+
+uint32_t osw_sys_syncobj_init(void) {
+    for (int n = 128; n < 144 && g_sync_fd < 0; n++) {
+        char path[32];
+        snprintf(path, sizeof(path), "/dev/dri/renderD%d", n);
+        int fd = open(path, O_RDWR | O_CLOEXEC);
+        if (fd < 0) continue;
+        struct drm_get_cap cap = { .capability = DRM_CAP_SYNCOBJ_TIMELINE };
+        struct drm_syncobj_eventfd probe = { .fd = -1 };
+        /* An unknown ioctl fails with ENOTTY/EINVAL; a known one rejects handle 0 with ENOENT */
+        if (ioctl(fd, DRM_IOCTL_GET_CAP, &cap) == 0 && cap.value == 1
+            && ioctl(fd, DRM_IOCTL_SYNCOBJ_EVENTFD, &probe) < 0 && errno == ENOENT) {
+            g_sync_fd = fd;
+        } else {
+            close(fd);
+        }
+    }
+    return g_sync_fd >= 0 ? 1u : 0u;
+}
+
+/* Returns a syncobj handle, or 0. Does not take ownership of `fd`. */
+uint32_t osw_sys_syncobj_import(int32_t fd) {
+    struct drm_syncobj_handle h = { .fd = fd };
+    if (g_sync_fd < 0 || fd < 0 || ioctl(g_sync_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &h) < 0) return 0u;
+    return h.handle;
+}
+
+/* A second handle to the same timeline, so a pending point outlives the client's timeline object. */
+uint32_t osw_sys_syncobj_dup(uint32_t handle) {
+    struct drm_syncobj_handle h = { .handle = handle, .fd = -1 };
+    if (g_sync_fd < 0 || handle == 0u || ioctl(g_sync_fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &h) < 0) return 0u;
+    uint32_t out = osw_sys_syncobj_import(h.fd);
+    close(h.fd);
+    return out;
+}
+
+void osw_sys_syncobj_destroy(uint32_t handle) {
+    struct drm_syncobj_destroy d = { .handle = handle };
+    if (g_sync_fd >= 0 && handle != 0u) (void)ioctl(g_sync_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &d);
+}
+
+uint32_t osw_sys_syncobj_signal(uint32_t handle, uint64_t point) {
+    struct drm_syncobj_timeline_array a = {
+        .handles = (uintptr_t)&handle, .points = (uintptr_t)&point, .count_handles = 1
+    };
+    if (g_sync_fd < 0 || handle == 0u) return 0u;
+    return ioctl(g_sync_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &a) == 0 ? 1u : 0u;
+}
+
+/* Never blocks: 1 = the point has signalled. */
+uint32_t osw_sys_syncobj_ready(uint32_t handle, uint64_t point) {
+    struct drm_syncobj_timeline_wait w = {
+        .handles = (uintptr_t)&handle, .points = (uintptr_t)&point, .timeout_nsec = 0,
+        .count_handles = 1, .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT
+    };
+    if (g_sync_fd < 0 || handle == 0u) return 0u;
+    return ioctl(g_sync_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &w) == 0 ? 1u : 0u;
+}
+
+int32_t osw_sys_eventfd_create(void) {
+    return eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+}
+
+void osw_sys_eventfd_drain(int32_t fd) {
+    uint64_t v;
+    if (fd >= 0) { ssize_t n = read(fd, &v, sizeof(v)); (void)n; }
+}
+
+/* Makes `efd` readable once the point signals. */
+uint32_t osw_sys_syncobj_notify(uint32_t handle, uint64_t point, int32_t efd) {
+    struct drm_syncobj_eventfd e = { .handle = handle, .point = point, .fd = efd };
+    if (g_sync_fd < 0 || handle == 0u || efd < 0) return 0u;
+    return ioctl(g_sync_fd, DRM_IOCTL_SYNCOBJ_EVENTFD, &e) == 0 ? 1u : 0u;
+}
+
 uint64_t osw_sys_drm_render_rdev(void) {
     /* Prefer a render node on a KMS card that actually has connectors. */
     for (int card = 0; card < 8; card++) {
@@ -441,140 +533,212 @@ uint64_t osw_sys_drm_render_rdev(void) {
     return 0;
 }
 
-int32_t osw_sys_drm_open(int32_t *out_w, int32_t *out_h, int32_t *out_refresh_mhz,
-                         uint8_t *name_buf, size_t name_cap, uint64_t *name_len) {
-    if (name_len) *name_len = 0;
-    int slot = -1;
-    for (int i = 0; i < 4; i++) {
-        if (!g_drm[i].in_use) { slot = i; break; }
-    }
-    if (slot < 0) return -1;
+uint32_t osw_sys_drm_off(int32_t handle);
 
-    for (int card = 0; card < 8; card++) {
-        char path[32];
-        snprintf(path, sizeof(path), "/dev/dri/card%d", card);
-        int fd = open(path, O_RDWR | O_CLOEXEC);
-        if (fd < 0) continue;
+typedef struct {
+    uint32_t conn_id, type, type_id;
+    uint32_t crtcs[32]; /* those that can drive it, the one that does now first */
+    int n_crtcs;
+    struct drm_mode_modeinfo mode;
+} DrmScreen;
 
-        struct drm_mode_card_res res;
-        memset(&res, 0, sizeof(res));
-        if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0 || res.count_connectors == 0 || res.count_crtcs == 0) {
-            close(fd);
-            continue;
-        }
-        uint32_t conns[32], crtcs[16], encs[32], fbs[32];
-        res.connector_id_ptr = (uint64_t)(uintptr_t)conns;
-        res.crtc_id_ptr = (uint64_t)(uintptr_t)crtcs;
-        res.encoder_id_ptr = (uint64_t)(uintptr_t)encs;
-        res.fb_id_ptr = (uint64_t)(uintptr_t)fbs;
-        if (res.count_connectors > 32) res.count_connectors = 32;
-        if (res.count_crtcs > 16) res.count_crtcs = 16;
-        if (res.count_encoders > 32) res.count_encoders = 32;
-        if (res.count_fbs > 32) res.count_fbs = 32;
-        if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0) {
-            close(fd);
-            continue;
-        }
-
-        for (uint32_t ci = 0; ci < res.count_connectors; ci++) {
-            struct drm_mode_get_connector conn;
-            memset(&conn, 0, sizeof(conn));
-            conn.connector_id = conns[ci];
-            if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) < 0) continue;
-            if (conn.connection != 1 /* DRM_MODE_CONNECTED */ || conn.count_modes == 0) continue;
-
-            struct drm_mode_modeinfo modes[64];
-            uint32_t c_encs[16];
-            uint32_t props[32];
-            uint64_t prop_vals[32];
-            conn.modes_ptr = (uint64_t)(uintptr_t)modes;
-            conn.encoders_ptr = (uint64_t)(uintptr_t)c_encs;
-            conn.props_ptr = (uint64_t)(uintptr_t)props;
-            conn.prop_values_ptr = (uint64_t)(uintptr_t)prop_vals;
-            if (conn.count_modes > 64) conn.count_modes = 64;
-            if (conn.count_encoders > 16) conn.count_encoders = 16;
-            if (conn.count_props > 32) conn.count_props = 32;
-            if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) < 0 || conn.count_modes == 0) continue;
-
-            uint32_t chosen_crtc = crtcs[0];
-            if (conn.encoder_id != 0) {
+/* The connected screens, and the CRTCs that can drive each. */
+static int drm_screens(int fd, DrmScreen *out, int max) {
+    uint32_t conns[32], crtcs[32], encs[64];
+    struct drm_mode_card_res res;
+    memset(&res, 0, sizeof(res));
+    res.connector_id_ptr = (uint64_t)(uintptr_t)conns;
+    res.crtc_id_ptr = (uint64_t)(uintptr_t)crtcs;
+    res.encoder_id_ptr = (uint64_t)(uintptr_t)encs;
+    res.count_connectors = 32;
+    res.count_crtcs = 32;
+    res.count_encoders = 64;
+    if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) < 0 || res.count_connectors > 32 || res.count_crtcs > 32) return 0;
+    int n = 0;
+    for (uint32_t ci = 0; ci < res.count_connectors && n < max; ci++) {
+        struct drm_mode_get_connector conn;
+        memset(&conn, 0, sizeof(conn));
+        conn.connector_id = conns[ci];
+        /* Asking for no modes makes the kernel look at the cable again */
+        if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) < 0) continue;
+        if (conn.connection != 1 /* DRM_MODE_CONNECTED */ || conn.count_modes == 0) continue;
+        uint32_t want = conn.count_modes, c_encs[16];
+        struct drm_mode_modeinfo *modes = calloc(want, sizeof(*modes));
+        if (!modes) continue;
+        memset(&conn, 0, sizeof(conn));
+        conn.connector_id = conns[ci];
+        conn.modes_ptr = (uint64_t)(uintptr_t)modes;
+        conn.count_modes = want;
+        conn.encoders_ptr = (uint64_t)(uintptr_t)c_encs;
+        conn.count_encoders = 16;
+        int ok = ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) == 0 && conn.count_modes > 0 && conn.count_modes <= want && conn.count_encoders <= 16;
+        DrmScreen *o = &out[n];
+        memset(o, 0, sizeof(*o));
+        if (ok) {
+            o->conn_id = conn.connector_id;
+            o->type = conn.connector_type;
+            o->type_id = conn.connector_type_id;
+            o->mode = modes[0];
+            for (uint32_t m = 0; m < conn.count_modes; m++) {
+                if (modes[m].type & 8u /* DRM_MODE_TYPE_PREFERRED */) { o->mode = modes[m]; break; }
+            }
+            uint32_t can = 0, now = 0;
+            for (uint32_t e = 0; e < conn.count_encoders; e++) {
                 struct drm_mode_get_encoder enc;
                 memset(&enc, 0, sizeof(enc));
-                enc.encoder_id = conn.encoder_id;
-                if (ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &enc) == 0 && enc.crtc_id != 0) {
-                    chosen_crtc = enc.crtc_id;
-                }
+                enc.encoder_id = c_encs[e];
+                if (ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &enc) < 0) continue;
+                can |= enc.possible_crtcs;
+                /* The one already driving it needs no reshuffle */
+                if (enc.encoder_id == conn.encoder_id) now = enc.crtc_id;
             }
-
-            DrmOutput *o = &g_drm[slot];
-            memset(o, 0, sizeof(*o));
-            o->fd = fd;
-            o->crtc_id = chosen_crtc;
-            o->conn_id = conn.connector_id;
-            o->mode = modes[0];
-
-            struct drm_mode_crtc cur_crtc;
-            memset(&cur_crtc, 0, sizeof(cur_crtc));
-            cur_crtc.crtc_id = chosen_crtc;
-            if (ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &cur_crtc) == 0) {
-                o->saved_fb_id = cur_crtc.fb_id;
-                o->saved_x = cur_crtc.x;
-                o->saved_y = cur_crtc.y;
-                o->saved_mode = cur_crtc.mode;
-                o->has_saved = 1;
+            for (uint32_t c = 0; c < res.count_crtcs; c++) {
+                if ((can & (1u << c)) && crtcs[c] == now) o->crtcs[o->n_crtcs++] = now;
             }
-
-            if (drm_create_dumb_fb(fd, o->mode.hdisplay, o->mode.vdisplay,
-                                   &o->handle[0], &o->pitch[0], &o->size[0], &o->fb_id[0], &o->map[0]) < 0 ||
-                drm_create_dumb_fb(fd, o->mode.hdisplay, o->mode.vdisplay,
-                                   &o->handle[1], &o->pitch[1], &o->size[1], &o->fb_id[1], &o->map[1]) < 0) {
-                close(fd);
-                return -1;
+            for (uint32_t c = 0; c < res.count_crtcs; c++) {
+                if ((can & (1u << c)) && crtcs[c] != now) o->crtcs[o->n_crtcs++] = crtcs[c];
             }
-
-            /* Try initial modeset (verifies DRM master permission cleanly!) */
-            struct drm_mode_crtc set;
-            memset(&set, 0, sizeof(set));
-            set.crtc_id = o->crtc_id;
-            set.fb_id = o->fb_id[0];
-            set.set_connectors_ptr = (uint64_t)(uintptr_t)&o->conn_id;
-            set.count_connectors = 1;
-            set.mode = o->mode;
-            set.mode_valid = 1;
-            if (ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &set) < 0) {
-                /* Not DRM master (e.g. running under active desktop) — clean up safely */
-                for (int b = 0; b < 2; b++) {
-                    if (o->map[b]) munmap(o->map[b], (size_t)o->size[b]);
-                    if (o->fb_id[b]) ioctl(fd, DRM_IOCTL_MODE_RMFB, &o->fb_id[b]);
-                    if (o->handle[b]) {
-                        struct drm_mode_destroy_dumb dreq = { .handle = o->handle[b] };
-                        ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
-                    }
-                }
-                close(fd);
-                return -1;
-            }
-
-            o->in_use = 1;
-            o->front = 0;
-            if (out_w) *out_w = (int32_t)o->mode.hdisplay;
-            if (out_h) *out_h = (int32_t)o->mode.vdisplay;
-            if (out_refresh_mhz) *out_refresh_mhz = (int32_t)(o->mode.vrefresh ? o->mode.vrefresh * 1000u : 60000u);
-            if (name_buf && name_cap > 0) {
-                int n = snprintf((char *)name_buf, name_cap, "%s-%u",
-                                 drm_conn_type_name(conn.connector_type), conn.connector_type_id);
-                if (name_len) *name_len = (n > 0 && (size_t)n < name_cap) ? (uint64_t)n : 0;
-            }
-            return slot;
         }
-        close(fd);
+        free(modes);
+        if (ok && o->n_crtcs) n++;
     }
-    return -1;
+    return n;
+}
+
+static void drm_free_buffers(DrmOutput *o) {
+    for (int b = 0; b < 2; b++) {
+        if (o->map[b]) munmap(o->map[b], (size_t)o->size[b]);
+        if (o->fb_id[b]) ioctl(o->fd, DRM_IOCTL_MODE_RMFB, &o->fb_id[b]);
+        if (o->handle[b]) {
+            struct drm_mode_destroy_dumb dreq = { .handle = o->handle[b] };
+            ioctl(o->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+        }
+        o->map[b] = NULL;
+        o->fb_id[b] = 0;
+        o->handle[b] = 0;
+    }
+}
+
+static int drm_light(DrmOutput *o) {
+    struct drm_mode_crtc set;
+    memset(&set, 0, sizeof(set));
+    set.crtc_id = o->crtc_id;
+    set.fb_id = o->fb_id[o->front];
+    set.set_connectors_ptr = (uint64_t)(uintptr_t)&o->conn_id;
+    set.count_connectors = 1;
+    set.mode = o->mode;
+    set.mode_valid = 1;
+    return ioctl(o->fd, DRM_IOCTL_MODE_SETCRTC, &set) == 0;
+}
+
+static int drm_crtc_taken(int fd, uint32_t crtc, const DrmOutput *except) {
+    for (int i = 0; i < DRM_MAX; i++) {
+        if (&g_drm[i] != except && g_drm[i].in_use && g_drm[i].fd == fd && g_drm[i].crtc_id == crtc) return 1;
+    }
+    return 0;
+}
+
+/* Lights screen `s` through output `o`, on a CRTC no other screen uses. */
+static int drm_use(DrmOutput *o, int fd, const DrmScreen *s) {
+    memset(o, 0, sizeof(*o));
+    o->fd = fd;
+    o->conn_id = s->conn_id;
+    o->type = s->type;
+    o->type_id = s->type_id;
+    o->mode = s->mode;
+    for (int b = 0; b < 2; b++) {
+        if (drm_create_dumb_fb(fd, o->mode.hdisplay, o->mode.vdisplay, &o->handle[b], &o->pitch[b], &o->size[b], &o->fb_id[b], &o->map[b]) < 0) {
+            drm_free_buffers(o);
+            return 0;
+        }
+    }
+    for (int c = 0; c < s->n_crtcs; c++) {
+        if (drm_crtc_taken(fd, s->crtcs[c], o)) continue;
+        o->crtc_id = s->crtcs[c];
+        struct drm_mode_crtc cur;
+        memset(&cur, 0, sizeof(cur));
+        cur.crtc_id = o->crtc_id;
+        if (ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &cur) == 0) {
+            o->saved_fb_id = cur.fb_id;
+            o->saved_x = cur.x;
+            o->saved_y = cur.y;
+            o->saved_mode = cur.mode;
+            o->has_saved = 1;
+        }
+        if (drm_light(o)) {
+            o->in_use = 1;
+            return 1;
+        }
+    }
+    drm_free_buffers(o);
+    return 0;
+}
+
+static void drm_drop(DrmOutput *o) {
+    osw_sys_drm_off((int32_t)(o - g_drm));
+    drm_free_buffers(o);
+    memset(o, 0, sizeof(*o));
+}
+
+/* Brings the outputs in line with the screens that are connected: drops those that have gone, lights new ones, and sets up
+ * again those whose best mode changed. Outputs keep their number while their screen stays. Returns 1 if anything changed. */
+uint32_t osw_sys_drm_sync(int32_t fd) {
+    DrmScreen found[DRM_MAX];
+    int n = drm_screens(fd, found, DRM_MAX);
+    uint32_t changed = 0;
+    for (int i = 0; i < DRM_MAX; i++) {
+        DrmOutput *o = &g_drm[i];
+        if (!o->in_use || o->fd != fd) continue;
+        const DrmScreen *s = NULL;
+        for (int k = 0; k < n; k++) if (found[k].conn_id == o->conn_id) s = &found[k];
+        if (s && s->mode.hdisplay == o->mode.hdisplay && s->mode.vdisplay == o->mode.vdisplay && s->mode.clock == o->mode.clock) continue;
+        drm_drop(o);
+        changed = 1u;
+    }
+    for (int k = 0; k < n; k++) {
+        DrmOutput *room = NULL;
+        int known = 0;
+        for (int i = 0; i < DRM_MAX; i++) {
+            if (g_drm[i].in_use && g_drm[i].fd == fd && g_drm[i].conn_id == found[k].conn_id) known = 1;
+            if (!g_drm[i].in_use && !room) room = &g_drm[i];
+        }
+        if (!known && room && drm_use(room, fd, &found[k])) changed = 1u;
+    }
+    return changed;
+}
+
+/* Describes output `i`. 0 = not in use. */
+uint32_t osw_sys_drm_info(int32_t i, int32_t *w, int32_t *h, int32_t *refresh_mhz, uint8_t *name, size_t cap, uint64_t *len) {
+    *len = 0;
+    if (i < 0 || i >= DRM_MAX || !g_drm[i].in_use) return 0u;
+    DrmOutput *o = &g_drm[i];
+    *w = (int32_t)o->mode.hdisplay;
+    *h = (int32_t)o->mode.vdisplay;
+    *refresh_mhz = (int32_t)(o->mode.vrefresh ? o->mode.vrefresh * 1000u : 60000u);
+    int n = snprintf((char *)name, cap, "%s-%u", drm_conn_type_name(o->type), o->type_id);
+    *len = (n > 0 && (size_t)n < cap) ? (uint64_t)n : 0;
+    return 1u;
+}
+
+/* Puts our picture back after another console or suspend: the CRTC may have been reprogrammed or switched off. */
+uint32_t osw_sys_drm_restore(int32_t handle) {
+    if (handle < 0 || handle >= DRM_MAX || !g_drm[handle].in_use) return 0u;
+    return drm_light(&g_drm[handle]) ? 1u : 0u;
+}
+
+/* Switches the screen off: nothing drives it any more, so the panel and its backlight go off. osw_sys_drm_restore
+ * switches it back on with the frame it last showed. */
+uint32_t osw_sys_drm_off(int32_t handle) {
+    if (handle < 0 || handle >= DRM_MAX || !g_drm[handle].in_use) return 0u;
+    struct drm_mode_crtc set;
+    memset(&set, 0, sizeof(set));
+    set.crtc_id = g_drm[handle].crtc_id;
+    return ioctl(g_drm[handle].fd, DRM_IOCTL_MODE_SETCRTC, &set) == 0 ? 1u : 0u;
 }
 
 uint32_t osw_sys_drm_present(int32_t handle, const uint32_t *pixels, size_t pixels_len,
                              uint32_t w, uint32_t h) {
-    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use || !pixels) return 0u;
+    if (handle < 0 || handle >= DRM_MAX || !g_drm[handle].in_use || !pixels) return 0u;
     DrmOutput *o = &g_drm[handle];
     if ((uint64_t)w * (uint64_t)h > (uint64_t)pixels_len) return 0u;
     int back = 1 - o->front;
@@ -604,61 +768,94 @@ uint32_t osw_sys_drm_present(int32_t handle, const uint32_t *pixels, size_t pixe
     return 1u;
 }
 
-void osw_sys_drm_close(int32_t handle) {
-    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use) return;
-    DrmOutput *o = &g_drm[handle];
-    if (o->has_saved && o->saved_fb_id != 0) {
-        struct drm_mode_crtc set;
-        memset(&set, 0, sizeof(set));
-        set.crtc_id = o->crtc_id;
-        set.fb_id = o->saved_fb_id;
-        set.x = o->saved_x;
-        set.y = o->saved_y;
-        set.set_connectors_ptr = (uint64_t)(uintptr_t)&o->conn_id;
-        set.count_connectors = 1;
-        set.mode = o->saved_mode;
-        set.mode_valid = 1;
-        ioctl(o->fd, DRM_IOCTL_MODE_SETCRTC, &set);
-    }
-    for (int b = 0; b < 2; b++) {
-        if (o->map[b]) munmap(o->map[b], (size_t)o->size[b]);
-        if (o->fb_id[b]) ioctl(o->fd, DRM_IOCTL_MODE_RMFB, &o->fb_id[b]);
-        if (o->handle[b]) {
-            struct drm_mode_destroy_dumb dreq = { .handle = o->handle[b] };
-            ioctl(o->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+/* Gives every output of the card back as it was found, and closes the card. */
+void osw_sys_drm_close(int32_t fd) {
+    if (fd < 0) return;
+    for (int i = 0; i < DRM_MAX; i++) {
+        DrmOutput *o = &g_drm[i];
+        if (!o->in_use || o->fd != fd) continue;
+        if (o->has_saved && o->saved_fb_id != 0) {
+            struct drm_mode_crtc set;
+            memset(&set, 0, sizeof(set));
+            set.crtc_id = o->crtc_id;
+            set.fb_id = o->saved_fb_id;
+            set.x = o->saved_x;
+            set.y = o->saved_y;
+            set.set_connectors_ptr = (uint64_t)(uintptr_t)&o->conn_id;
+            set.count_connectors = 1;
+            set.mode = o->saved_mode;
+            set.mode_valid = 1;
+            ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &set);
         }
+        drm_free_buffers(o);
+        memset(o, 0, sizeof(*o));
     }
-    close(o->fd);
-    memset(o, 0, sizeof(*o));
+    close(fd);
 }
 
 /* ============================================================================
  * Direct Linux evdev Input (/dev/input/event*) — Zero libinput!
  * ============================================================================ */
 
-uint64_t osw_sys_evdev_open_all(int32_t *fds_out, size_t max_fds) {
-    uint64_t count = 0;
-    for (int i = 0; i < 32 && count < max_fds; i++) {
-        char path[32];
-        snprintf(path, sizeof(path), "/dev/input/event%d", i);
-        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) continue;
-        unsigned long evbits[2] = {0, 0};
-        if (ioctl(fd, EVIOCGBIT(0, sizeof(evbits)), evbits) < 0) {
-            close(fd);
-            continue;
-        }
-        int useful = ((evbits[0] & (1UL << EV_KEY)) != 0) ||
-                     ((evbits[0] & (1UL << EV_REL)) != 0) ||
-                     ((evbits[0] & (1UL << EV_ABS)) != 0) ||
-                     ((evbits[0] & (1UL << EV_SW)) != 0);
-        if (!useful) {
-            close(fd);
-            continue;
-        }
-        fds_out[count++] = fd;
+/* Range and resolution (units per millimetre, 0 = unknown) of one axis. */
+uint32_t osw_sys_evdev_axis(int32_t fd, uint32_t axis, int32_t *min, int32_t *max, int32_t *per_mm) {
+    struct input_absinfo a;
+    memset(&a, 0, sizeof(a));
+    if (axis > 63u || ioctl(fd, EVIOCGABS(axis), &a) < 0) return 0u;
+    *min = a.minimum;
+    *max = a.maximum;
+    *per_mm = a.resolution;
+    return 1u;
+}
+
+/* A multitouch value (ABS_MT_*) of one slot, or the slot events currently refer to when code is ABS_MT_SLOT. */
+int32_t osw_sys_evdev_slot(int32_t fd, uint32_t code, uint32_t slot) {
+    if (code == ABS_MT_SLOT) {
+        struct input_absinfo a;
+        memset(&a, 0, sizeof(a));
+        return ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &a) < 0 ? 0 : a.value;
     }
-    return count;
+    int32_t v[17] = {(int32_t)code};
+    if (slot > 15u || ioctl(fd, EVIOCGMTSLOTS(sizeof(v)), v) < 0) return 0;
+    return v[1 + slot];
+}
+
+/* A socket that becomes readable when udev has finished with a device that came or went. */
+int32_t osw_sys_udev_monitor(void) {
+    struct sockaddr_nl addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.nl_family = AF_NETLINK;
+    addr.nl_groups = 2; /* events as sent on by udev, once permissions and seat are set */
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT);
+    if (fd >= 0 && bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Empties the udev socket. 1 = input devices changed, 2 = displays did, 3 = both. */
+uint32_t osw_sys_drain(int32_t fd) {
+    char buf[8192];
+    uint32_t what = 0;
+    ssize_t n;
+    while (fd >= 0 && ((n = recv(fd, buf, sizeof(buf) - 1, MSG_DONTWAIT)) > 0 || (n < 0 && errno == ENOBUFS))) {
+        if (n < 0) return 3u; /* more came than fits: look at everything */
+        buf[n] = 0;
+        for (ssize_t i = 0; i < n; i += (ssize_t)strlen(buf + i) + 1) {
+            if (strcmp(buf + i, "SUBSYSTEM=input") == 0) what |= 1u;
+            if (strcmp(buf + i, "SUBSYSTEM=drm") == 0) what |= 2u;
+        }
+    }
+    return what;
+}
+
+/* 1 = `fd` is an input device with keys, motion or switches. */
+/* 1 = sends something we handle, 2 = never will, 0 = can't tell (a device taken while another console is shown). */
+uint32_t osw_sys_evdev_usable(int32_t fd) {
+    unsigned long ev[2] = {0, 0};
+    if (fd < 0 || ioctl(fd, EVIOCGBIT(0, sizeof(ev)), ev) < 0) return 0u;
+    return (ev[0] & ((1UL << EV_KEY) | (1UL << EV_REL) | (1UL << EV_ABS) | (1UL << EV_SW))) ? 1u : 2u;
 }
 
 int32_t osw_sys_evdev_read(int32_t fd, uint16_t *type_out, uint16_t *code_out, int32_t *val_out) {
@@ -706,7 +903,7 @@ int32_t osw_sys_exec_mcp(void) {
 uint32_t osw_sys_drm_set_gamma(int32_t handle, const uint16_t *r, size_t r_len,
                                const uint16_t *g, size_t g_len,
                                const uint16_t *b, size_t b_len) {
-    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use) return 0u;
+    if (handle < 0 || handle >= DRM_MAX || !g_drm[handle].in_use) return 0u;
     if (!r || !g || !b || r_len == 0 || r_len != g_len || r_len != b_len) return 0u;
     struct drm_mode_crtc_lut lut;
     memset(&lut, 0, sizeof(lut));
@@ -719,7 +916,7 @@ uint32_t osw_sys_drm_set_gamma(int32_t handle, const uint16_t *r, size_t r_len,
 }
 
 uint32_t osw_sys_drm_move_cursor(int32_t handle, int32_t x, int32_t y) {
-    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use) return 0u;
+    if (handle < 0 || handle >= DRM_MAX || !g_drm[handle].in_use) return 0u;
     struct drm_mode_cursor cur;
     memset(&cur, 0, sizeof(cur));
     cur.flags = DRM_MODE_CURSOR_MOVE;
@@ -731,7 +928,7 @@ uint32_t osw_sys_drm_move_cursor(int32_t handle, int32_t x, int32_t y) {
 
 uint32_t osw_sys_drm_scanout_dmabuf(int32_t handle, int32_t dmabuf_fd,
                                     uint32_t w, uint32_t h, uint32_t stride, uint32_t fourcc) {
-    if (handle < 0 || handle >= 4 || !g_drm[handle].in_use || dmabuf_fd < 0) return 0u;
+    if (handle < 0 || handle >= DRM_MAX || !g_drm[handle].in_use || dmabuf_fd < 0) return 0u;
     DrmOutput *o = &g_drm[handle];
     struct drm_prime_handle prime;
     memset(&prime, 0, sizeof(prime));
@@ -915,19 +1112,4 @@ int32_t osw_sys_xwayland_spawn(const uint8_t *wl_disp, size_t wl_len, int32_t di
         _exit(127);
     }
     return (int32_t)pid;
-}
-
-uint32_t osw_sys_vt_switch(int32_t handle, int32_t vt_num) {
-    if (vt_num < 1 || vt_num > 12) return 0u;
-    if (handle >= 0 && handle < 4 && g_drm[handle].in_use) {
-        ioctl(g_drm[handle].fd, DRM_IOCTL_DROP_MASTER, 0);
-    }
-    char cmd[64];
-    snprintf(cmd, sizeof(cmd), "chvt %d", vt_num);
-    pid_t pid = fork();
-    if (pid == 0) {
-        execlp("chvt", "chvt", cmd + 5, (char *)NULL);
-        _exit(127);
-    }
-    return pid > 0 ? 1u : 0u;
 }

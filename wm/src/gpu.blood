@@ -1,0 +1,586 @@
+/// GPU renderer (OpenGL ES 3): the same primitives as `osmund_wm_core.render`, drawn by one shader-driven quad each.
+///
+/// - Pixels are stored B, G, R, A in an RGBA8 target, so a readback is already the CPU renderer's ARGB `[u32]`.
+///   Row 0 is the top row throughout.
+/// - Client dmabufs are imported with their modifier and sampled in place, never copied.
+/// - The CPU renderer stays the fallback: `Gpu.open` returns `false` when there is no usable GPU.
+/// - `csrc/gles.c` only loads EGL/GLES and forwards calls.
+namespace osmund_wm.gpu
+
+
+priv const TEX_2D: u32 = 0x0DE1u32
+priv const TEX_EXTERNAL: u32 = 0x8D65u32
+priv const SPRITE_KEYS: u64 = 0x8000_0000_0000_0000u64
+priv const MAX_LEVELS: u64 = 8u64
+
+priv const MODE_TEXTURE: i32 = 0i32
+priv const MODE_SOLID: i32 = 1i32
+priv const MODE_BORDER: i32 = 2i32
+priv const MODE_SHADOW: i32 = 3i32
+priv const MODE_BRIDGE: i32 = 4i32
+priv const MODE_SHELL: i32 = 5i32
+priv const MODE_DOWN: i32 = 6i32
+priv const MODE_UP: i32 = 7i32
+priv const MODE_BLUR: i32 = 8i32
+
+// uF: 0 dst rect | 1 target w, h, opacity, radius | 2 texture crop | 3 colour a | 4 colour b | 5 shape rect
+//     6 mode parameters | 7 texel scale x, y, tap offset, coordinate scale
+// uI: 0 mode, buffer transform, opaque, swap red/blue
+priv const VERTEX: str = """
+#version 300 es
+uniform vec4 uF[8];
+uniform ivec4 uI[1];
+out highp vec2 vUv;
+out highp vec2 vPx;
+void main() {
+    vec2 c = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+    vPx = uF[0].xy + c * uF[0].zw;
+    gl_Position = vec4(vPx / uF[1].xy * 2.0 - 1.0, 0.0, 1.0);
+    vec2 t = uF[2].xy + c * uF[2].zw;
+    int x = uI[0].y;
+    if (x == 0) vUv = t;
+    else if (x == 1) vUv = vec2(t.y, 1.0 - t.x);
+    else if (x == 2) vUv = vec2(1.0 - t.x, 1.0 - t.y);
+    else if (x == 3) vUv = vec2(1.0 - t.y, t.x);
+    else if (x == 4) vUv = vec2(1.0 - t.x, t.y);
+    else if (x == 5) vUv = vec2(t.y, t.x);
+    else if (x == 6) vUv = vec2(t.x, 1.0 - t.y);
+    else vUv = vec2(1.0 - t.y, 1.0 - t.x);
+}
+"""
+
+priv const FRAGMENT_HEAD: str = """
+#version 300 es
+precision highp float;
+precision highp int;
+uniform sampler2D uTex;
+"""
+
+priv const FRAGMENT_HEAD_EXTERNAL: str = """
+#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+precision highp int;
+uniform highp samplerExternalOES uTex;
+"""
+
+priv const FRAGMENT_BODY: str = """
+uniform vec4 uF[8];
+uniform ivec4 uI[1];
+in highp vec2 vUv;
+in highp vec2 vPx;
+out vec4 oCol;
+
+float sdf(vec2 p, vec4 box, float r) {
+    vec2 h = box.zw * 0.5;
+    vec2 q = abs(p - box.xy - h) - h + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+float coverage(vec4 box, float r) {
+    return r <= 0.0 ? 1.0 : clamp(0.5 - sdf(vPx, box, min(r, min(box.z, box.w) * 0.5)), 0.0, 1.0);
+}
+vec4 tap(vec2 o) { return texture(uTex, (gl_FragCoord.xy * uF[7].w + o) * uF[7].xy); }
+
+void main() {
+    int mode = uI[0].x;
+    vec4 box = uF[5];
+    if (mode == 0) {
+        vec4 c = texture(uTex, vUv);
+        if (uI[0].w == 1) c = c.bgra;
+        if (uI[0].z == 1) c.a = 1.0;
+        oCol = c * uF[1].z;
+    } else if (mode == 1) {
+        oCol = uF[3];
+    } else if (mode == 2) {
+        // Same integer corner test as the CPU renderer
+        ivec2 l = ivec2(floor(vPx)) - ivec2(box.xy);
+        ivec2 s = ivec2(box.zw);
+        int b = int(uF[6].x), r = clamp(int(uF[1].w), 0, min(s.x, s.y) / 4);
+        if (l.x >= b && l.y >= b && l.x < s.x - b && l.y < s.y - b) discard;
+        int dx = l.x < r ? r - 1 - l.x : (l.x >= s.x - r ? l.x - (s.x - r) : 0);
+        int dy = l.y < r ? r - 1 - l.y : (l.y >= s.y - r ? l.y - (s.y - r) : 0);
+        if (r > 0 && dx > 0 && dy > 0 && dx * dx + dy * dy > r * r) discard;
+        oCol = mix(uF[3], uF[4], clamp(float(l.x + l.y) / float(s.x + s.y), 0.0, 1.0));
+    } else if (mode == 3) {
+        vec2 p = floor(vPx), lo = box.xy, hi = box.xy + box.zw;
+        float oy = uF[6].y;
+        if (p.x >= lo.x && p.x < hi.x && p.y >= lo.y && p.y < hi.y) discard;
+        float dx = p.x < lo.x ? lo.x - p.x : (p.x >= hi.x ? p.x - hi.x + 1.0 : 0.0);
+        float dy = p.y < lo.y + oy ? lo.y + oy - p.y : (p.y >= hi.y + oy ? p.y - hi.y - oy + 1.0 : 0.0);
+        float t = 1.0 - length(vec2(dx, dy)) / uF[6].x;
+        if (t <= 0.0) discard;
+        oCol = uF[3] * (t * t);
+    } else if (mode == 4) {
+        // Liquid bridge: x runs across the gap, y along the windows' edges, both -1..1
+        vec2 n = (vPx - box.xy) / box.zw * 2.0 - 1.0;
+        if (uF[6].y < 0.5) n = n.yx;
+        float neck = uF[6].x;
+        if (abs(n.y) > neck + (1.0 - neck) * n.x * n.x) discard;
+        oCol = uF[3];
+    } else if (mode == 5) {
+        float d = sdf(vPx, box, uF[1].w);
+        oCol = mix(uF[4], uF[3], clamp(d + 1.5, 0.0, 1.0)) * clamp(0.5 - d, 0.0, 1.0);
+    } else if (mode == 6) {
+        float a = uF[7].z, b = a * 2.0;
+        vec4 s = tap(vec2(0.0)) + tap(vec2(-a, -a)) + tap(vec2(a, -a)) + tap(vec2(-a, a)) + tap(vec2(a, a));
+        vec4 e = tap(vec2(0.0, -b)) + tap(vec2(-b, 0.0)) + tap(vec2(b, 0.0)) + tap(vec2(0.0, b));
+        vec4 k = tap(vec2(-b, -b)) + tap(vec2(b, -b)) + tap(vec2(-b, b)) + tap(vec2(b, b));
+        oCol = vec4((s * 4.0 + e * 2.0 + k).rgb / 32.0, 1.0);
+    } else if (mode == 7) {
+        float a = uF[7].z;
+        vec4 e = tap(vec2(0.0, -a)) + tap(vec2(-a, 0.0)) + tap(vec2(a, 0.0)) + tap(vec2(0.0, a));
+        vec4 k = tap(vec2(-a, -a)) + tap(vec2(a, -a)) + tap(vec2(-a, a)) + tap(vec2(a, a));
+        oCol = vec4((tap(vec2(0.0)) * 4.0 + e * 2.0 + k).rgb / 16.0, 1.0);
+    } else {
+        vec4 c = vec4(tap(vec2(0.0)).rgb, 1.0);
+        c = uF[3] + c * (1.0 - uF[3].a);
+        oCol = c * (uF[1].z * coverage(box, uF[1].w));
+    }
+}
+"""
+
+/// A client buffer or uploaded surface kept on the GPU.
+@derive(Copy)
+priv struct CachedTexture {
+    key: u64            // (client << 32) | surface for uploads, buffer uid for dmabufs
+    dmabuf: bool
+    tex: u32            // 0 = the GPU refused this dmabuf
+    external: bool
+    w: i32
+    h: i32
+    serial: u64
+    used: u64
+}
+
+@derive(Copy)
+priv struct BlurLevel {
+    tex: u32
+    fbo: u32
+    w: i32
+    h: i32
+}
+
+/// A texture ready to draw. `swap` = it samples as RGBA rather than the target's BGRA.
+@derive(Copy)
+pub struct Texture {
+    pub tex: u32
+    pub external: bool
+    pub swap: bool
+}
+
+/// How a surface maps onto the output. `out` is its full size; `clip` limits what is drawn.
+pub struct TextureQuad {
+    pub out: osmund_wm_core.layout.Rect
+    pub clip: osmund_wm_core.layout.Rect
+    pub transform: osmund_wm_core.render.SurfaceTransform
+    pub buf_w: i32
+    pub buf_h: i32
+    pub opaque: bool
+    pub opacity: u8
+}
+
+pub struct Gpu {
+    pub active: bool
+    pub frame: u64
+    /// The target holds a newer frame than the CPU framebuffer.
+    pub unread: bool
+    /// How many monitors take turns: a texture unused for two rounds is dropped.
+    pub passes: u64
+    parked: Vec<BlurLevel>
+    w: i32
+    h: i32
+    target_tex: u32
+    target_fbo: u32
+    program: u32
+    program_ext: u32
+    loc: [i32; 4]
+    cache: Vec<CachedTexture>
+    levels: Vec<BlurLevel>
+    f: [f32; 32]
+    i: [i32; 4]
+}
+
+pub fn Gpu.none() -> Gpu {
+    Gpu {
+        active: false, frame: 0u64, unread: false, passes: 1u64, parked: Vec.new(), w: 0i32, h: 0i32
+        target_tex: 0u32, target_fbo: 0u32, program: 0u32, program_ext: 0u32
+        loc: [-1i32; 4], cache: Vec.new(), levels: Vec.new(), f: [0.0f32; 32], i: [0i32; 4]
+    }
+}
+
+/// Starts the renderer on the GPU whose render node is `rdev` (0 = any), or on Mesa's software one for tests.
+pub fn Gpu.open(mut g: Gpu, rdev: u64, software: bool) -> bool needs { osmund_wm.os_unix.PosixScm } {
+    if g.active { return true }
+    if osmund_wm.os_unix.PosixScm.gl_open(rdev, if software { 1u32 } else { 0u32 }) == 0u32 { return false }
+    g.program = osmund_wm.os_unix.PosixScm.gl_program(VERTEX, "${FRAGMENT_HEAD}${FRAGMENT_BODY}")
+    // Optional: only modifiers marked external-only need it
+    g.program_ext = osmund_wm.os_unix.PosixScm.gl_program(VERTEX, "${FRAGMENT_HEAD_EXTERNAL}${FRAGMENT_BODY}")
+    if g.program == 0u32 {
+        osmund_wm.os_unix.PosixScm.gl_close()
+        return false
+    }
+    g.loc = [
+        osmund_wm.os_unix.PosixScm.gl_uniform(g.program, "uF"), osmund_wm.os_unix.PosixScm.gl_uniform(g.program, "uI"),
+        if g.program_ext != 0u32 { osmund_wm.os_unix.PosixScm.gl_uniform(g.program_ext, "uF") } else { -1i32 },
+        if g.program_ext != 0u32 { osmund_wm.os_unix.PosixScm.gl_uniform(g.program_ext, "uI") } else { -1i32 },
+    ]
+    g.active = true
+    true
+}
+
+pub fn Gpu.renderer_name(g: Gpu) -> str needs { osmund_wm.os_unix.PosixScm } {
+    if !g.active { return "cpu" }
+    let buf: [u8; 128] = [0u8; 128]
+    let n = osmund_wm.os_unix.PosixScm.gl_renderer(mut buf)
+    std.text.from_utf8(buf[0u64..n].to_vec()) ?? "gpu"
+}
+
+/// `(modifier, external_only)` pairs the GPU can sample for a DRM format.
+pub fn Gpu.modifiers(g: Gpu, fourcc: u32) -> Vec<(u64, bool)> needs { osmund_wm.os_unix.PosixScm } {
+    let out: Vec<(u64, bool)> = Vec.new()
+    if !g.active { return out }
+    let mods: [u64; 64] = [0u64; 64]
+    let ext: [u32; 64] = [0u32; 64]
+    let n = osmund_wm.os_unix.PosixScm.gl_modifiers(fourcc, mut mods, mut ext)
+    for i in 0..std.num.min(n, 64u64) {
+        if ext[i] == 0u32 || g.program_ext != 0u32 { out.push((mods[i], ext[i] != 0u32)) }
+    }
+    out
+}
+
+priv fn Gpu.drop_levels(mut g: Gpu) needs { osmund_wm.os_unix.PosixScm } {
+    for i in 0..g.levels.len() {
+        osmund_wm.os_unix.PosixScm.gl_delete_framebuffer(g.levels[i].fbo)
+        osmund_wm.os_unix.PosixScm.gl_delete_texture(g.levels[i].tex)
+    }
+    g.levels.clear()
+}
+
+/// Begins a frame of `w` x `h` pixels cleared to `bg`. On failure the renderer turns itself off.
+pub fn Gpu.begin(mut g: Gpu, w: i32, h: i32, bg: u32) -> bool needs { osmund_wm.os_unix.PosixScm } {
+    if !g.active { return false }
+    if g.w != w || g.h != h || g.target_fbo == 0u32 {
+        // Monitors of different sizes take turns: keep one target for each
+        if g.target_fbo != 0u32 { g.parked.push(BlurLevel { tex: g.target_tex, fbo: g.target_fbo, w: g.w, h: g.h }) }
+        g.drop_levels()
+        g.target_fbo = 0u32
+        for i in 0..g.parked.len() {
+            if g.parked[i].w == w && g.parked[i].h == h {
+                g.target_tex = g.parked[i].tex
+                g.target_fbo = g.parked[i].fbo
+                let _ = try { let _ = g.parked.remove(i)?; true } catch { _ => false }
+                break
+            }
+        }
+        while g.parked.len() >= std.num.max(g.passes, 1u64) {
+            let old = g.parked.pop() ?? BlurLevel { tex: 0u32, fbo: 0u32, w: 0i32, h: 0i32 }
+            osmund_wm.os_unix.PosixScm.gl_delete_framebuffer(old.fbo)
+            osmund_wm.os_unix.PosixScm.gl_delete_texture(old.tex)
+        }
+        if g.target_fbo == 0u32 {
+            g.target_tex = osmund_wm.os_unix.PosixScm.gl_texture(w, h)
+            g.target_fbo = osmund_wm.os_unix.PosixScm.gl_framebuffer(g.target_tex)
+        }
+        g.w = w
+        g.h = h
+        if g.target_fbo == 0u32 {
+            g.active = false
+            return false
+        }
+    }
+    g.frame += 1u64
+    osmund_wm.os_unix.PosixScm.gl_target(g.target_fbo, w, h)
+    osmund_wm.os_unix.PosixScm.gl_blend(0u32)
+    g.fill(osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: w, h: h }, bg | 0xFF00_0000u32)
+    osmund_wm.os_unix.PosixScm.gl_blend(1u32)
+    g.unread = true
+    true
+}
+
+/// Ends the frame. Waits for the GPU, so the caller may hand replaced client buffers back, and drops textures whose
+/// surface or buffer has not been drawn for a while.
+pub fn Gpu.end(mut g: Gpu, blurred: bool) needs { osmund_wm.os_unix.PosixScm } {
+    osmund_wm.os_unix.PosixScm.gl_finish()
+    if !blurred { g.drop_levels() }
+    let i = 0u64
+    while i < g.cache.len() {
+        if g.cache[i].used + 2u64 * g.passes < g.frame {
+            if g.cache[i].tex != 0u32 { osmund_wm.os_unix.PosixScm.gl_delete_texture(g.cache[i].tex) }
+            let _ = try { let _ = g.cache.remove(i)?; true } catch { _ => false }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Copies the finished frame into the CPU framebuffer, if it is not there already.
+pub fn Gpu.read_into(mut g: Gpu, mut fb: [u32]) -> bool needs { osmund_wm.os_unix.PosixScm } {
+    if !g.active || !g.unread { return true }
+    osmund_wm.os_unix.PosixScm.gl_target(g.target_fbo, g.w, g.h)
+    g.unread = osmund_wm.os_unix.PosixScm.gl_read(g.w, g.h, mut fb) == 0u32
+    !g.unread
+}
+
+// ---- Drawing ----
+
+@inline
+priv fn Gpu.put(mut g: Gpu, slot: u64, a: f32, b: f32, c: f32, d: f32) {
+    let o = slot * 4u64
+    g.f[o] = a
+    g.f[o + 1u64] = b
+    g.f[o + 2u64] = c
+    g.f[o + 3u64] = d
+}
+
+@inline
+priv fn Gpu.put_rect(mut g: Gpu, slot: u64, r: osmund_wm_core.layout.Rect) {
+    g.put(slot, r.x.to_f32(), r.y.to_f32(), r.w.to_f32(), r.h.to_f32())
+}
+
+/// Stores a straight-alpha ARGB colour premultiplied, in the target's channel order.
+@inline
+priv fn Gpu.put_colour(mut g: Gpu, slot: u64, argb: u32) {
+    let a = ((argb >> 24u32) & 0xFFu32).to_f32() / 255.0f32
+    let k = a / 255.0f32
+    g.put(slot, (argb & 0xFFu32).to_f32() * k, ((argb >> 8u32) & 0xFFu32).to_f32() * k, ((argb >> 16u32) & 0xFFu32).to_f32() * k, a)
+}
+
+priv fn Gpu.draw(mut g: Gpu, mode: i32, dst: osmund_wm_core.layout.Rect, opacity: f32, radius: i32, t: Texture) needs { osmund_wm.os_unix.PosixScm } {
+    if dst.w <= 0i32 || dst.h <= 0i32 { return }
+    g.put_rect(0u64, dst)
+    g.put(1u64, g.w.to_f32(), g.h.to_f32(), opacity, radius.to_f32())
+    g.i[0u64] = mode
+    let ext = t.external && g.program_ext != 0u32
+    osmund_wm.os_unix.PosixScm.gl_quad(
+        if ext { g.program_ext } else { g.program },
+        if ext { g.loc[2u64] } else { g.loc[0u64] }, g.f,
+        if ext { g.loc[3u64] } else { g.loc[1u64] }, g.i,
+        if ext { TEX_EXTERNAL } else { TEX_2D }, t.tex,
+    )
+}
+
+priv const NO_TEXTURE: Texture = Texture { tex: 0u32, external: false, swap: false }
+
+/// Fills a rectangle with a colour that is already premultiplied (`wp_single_pixel_buffer`).
+pub fn Gpu.fill_premultiplied(mut g: Gpu, r: osmund_wm_core.layout.Rect, argb: u32, opacity: u8) needs { osmund_wm.os_unix.PosixScm } {
+    let k = opacity.to_f32() / 65025.0f32
+    g.put(
+        3u64, (argb & 0xFFu32).to_f32() * k, ((argb >> 8u32) & 0xFFu32).to_f32() * k,
+        ((argb >> 16u32) & 0xFFu32).to_f32() * k, ((argb >> 24u32) & 0xFFu32).to_f32() * k,
+    )
+    g.draw(MODE_SOLID, r, 1.0f32, 0i32, NO_TEXTURE)
+}
+
+/// Draws a small image painted by the CPU (cursor, tab bar); pixels left at 0 stay transparent.
+pub fn Gpu.sprite(mut g: Gpu, id: u64, serial: u64, x: i32, y: i32, w: i32, h: i32, pixels: [u32]) needs { osmund_wm.os_unix.PosixScm } {
+    let bytes = std.bytes.Bytes.with_capacity(pixels.len() * 4u64)
+    for i in 0..pixels.len() { bytes.push_u32_le(pixels[i]) }
+    let t = g.shm_texture(SPRITE_KEYS | id, serial, w, h, w.to_u32() * 4u32, bytes.view_of())
+    let r = osmund_wm_core.layout.Rect { x: x, y: y, w: w, h: h }
+    g.surface(t, TextureQuad {
+        out: r, clip: r, transform: osmund_wm_core.render.SurfaceTransform.identity()
+        buf_w: w, buf_h: h, opaque: false, opacity: 255u8
+    })
+}
+
+/// Fills a rectangle with a straight-alpha colour.
+pub fn Gpu.fill(mut g: Gpu, r: osmund_wm_core.layout.Rect, argb: u32) needs { osmund_wm.os_unix.PosixScm } {
+    g.put_colour(3u64, argb)
+    g.draw(MODE_SOLID, r, 1.0f32, 0i32, NO_TEXTURE)
+}
+
+pub fn Gpu.border(mut g: Gpu, frame: osmund_wm_core.layout.Rect, width: i32, rounding: i32, active: bool, pal: osmund_wm_core.theme.Palette) needs { osmund_wm.os_unix.PosixScm } {
+    if width <= 0i32 { return }
+    g.put_colour(3u64, if active { pal.active_border_a } else { pal.inactive_border })
+    g.put_colour(4u64, if active { pal.active_border_b } else { pal.inactive_border })
+    g.put_rect(5u64, frame)
+    g.put(6u64, width.to_f32(), 0.0f32, 0.0f32, 0.0f32)
+    g.draw(MODE_BORDER, frame, 1.0f32, rounding, NO_TEXTURE)
+}
+
+pub fn Gpu.shadow(mut g: Gpu, panel: osmund_wm_core.layout.Rect, spread: i32, offset_y: i32, alpha: u8, rgb: u32) needs { osmund_wm.os_unix.PosixScm } {
+    if spread <= 0i32 || alpha == 0u8 { return }
+    g.put_colour(3u64, (alpha.to_u32() << 24u32) | (rgb & 0xFF_FFFFu32))
+    g.put_rect(5u64, panel)
+    g.put(6u64, spread.to_f32(), offset_y.to_f32(), 0.0f32, 0.0f32)
+    let area = osmund_wm_core.layout.Rect { x: panel.x - spread, y: panel.y - spread + offset_y, w: panel.w + spread * 2i32, h: panel.h + spread * 2i32 }
+    g.draw(MODE_SHADOW, area, 1.0f32, 0i32, NO_TEXTURE)
+}
+
+/// See `osmund_wm_core.render.draw_morph_bridge`.
+pub fn Gpu.morph_bridge(mut g: Gpu, r: osmund_wm_core.layout.Rect, horizontal_gap: bool, tension_milli: i32, rgb: u32) needs { osmund_wm.os_unix.PosixScm } {
+    let t = std.num.clamp(tension_milli, 0i32, 1000i32)
+    g.put_colour(3u64, ((90i32 + t * 130i32 / 1000i32).to_u32() << 24u32) | (rgb & 0xFF_FFFFu32))
+    g.put_rect(5u64, r)
+    g.put(6u64, (150i32 + t * 750i32 / 1000i32).to_f32() / 1000.0f32, if horizontal_gap { 1.0f32 } else { 0.0f32 }, 0.0f32, 0.0f32)
+    g.draw(MODE_BRIDGE, r, 1.0f32, 0i32, NO_TEXTURE)
+}
+
+/// See `osmund_wm_core.render.draw_morph_shell`.
+pub fn Gpu.morph_shell(mut g: Gpu, r: osmund_wm_core.layout.Rect, radius: i32, rgb: u32) needs { osmund_wm.os_unix.PosixScm } {
+    g.put_colour(3u64, 0x9600_0000u32 | (rgb & 0xFF_FFFFu32))
+    g.put_colour(4u64, 0x2C00_0000u32 | (rgb & 0xFF_FFFFu32))
+    g.put_rect(5u64, r)
+    g.draw(MODE_SHELL, r, 1.0f32, std.num.clamp(radius, 0i32, std.num.min(r.w, r.h) / 2i32), NO_TEXTURE)
+}
+
+priv fn intersect(a: osmund_wm_core.layout.Rect, b: osmund_wm_core.layout.Rect) -> osmund_wm_core.layout.Rect {
+    let x0 = std.num.max(a.x, b.x)
+    let y0 = std.num.max(a.y, b.y)
+    osmund_wm_core.layout.Rect { x: x0, y: y0, w: std.num.min(a.x + a.w, b.x + b.w) - x0, h: std.num.min(a.y + a.h, b.y + b.h) - y0 }
+}
+
+pub fn Gpu.surface(mut g: Gpu, t: Texture, q: TextureQuad) needs { osmund_wm.os_unix.PosixScm } {
+    if t.tex == 0u32 || q.opacity == 0u8 { return }
+    let c = intersect(intersect(q.out, q.clip), osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: g.w, h: g.h })
+    if c.w <= 0i32 || c.h <= 0i32 { return }
+    let tf = q.transform
+    if tf.has_vp_src && tf.vp_src_w > 0i32 && tf.vp_src_h > 0i32 {
+        // wp_viewport.set_source is in surface coordinates, after the buffer's scale and transform
+        let turned = (tf.buffer_transform & 1u32) != 0u32
+        let k = std.num.max(tf.buffer_scale, 1i32).to_f32() / 256.0f32
+        let tw = (if turned { q.buf_h } else { q.buf_w }).to_f32()
+        let th = (if turned { q.buf_w } else { q.buf_h }).to_f32()
+        g.put(2u64, tf.vp_src_x.to_f32() * k / tw, tf.vp_src_y.to_f32() * k / th, tf.vp_src_w.to_f32() * k / tw, tf.vp_src_h.to_f32() * k / th)
+    } else {
+        g.put(2u64, 0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    }
+    g.i[1u64] = (tf.buffer_transform & 7u32).to_i32()
+    g.i[2u64] = if q.opaque { 1i32 } else { 0i32 }
+    g.i[3u64] = if t.swap { 1i32 } else { 0i32 }
+    osmund_wm.os_unix.PosixScm.gl_scissor(c.x, c.y, c.w, c.h)
+    g.draw(MODE_TEXTURE, q.out, q.opacity.to_f32() / 255.0f32, 0i32, t)
+    osmund_wm.os_unix.PosixScm.gl_scissor(0i32, 0i32, g.w, g.h)
+}
+
+/// Dual-Kawase blur of what is already drawn behind `spec.bounds` (same kernel as `osmund_wm_core.backdrop_blur`).
+pub fn Gpu.backdrop_blur(mut g: Gpu, spec: osmund_wm_core.backdrop_blur.BackdropBlurSpec) needs { osmund_wm.os_unix.PosixScm } {
+    if !osmund_wm_core.backdrop_blur.supports_radius(spec.radius) || spec.opacity == 0u8 { return }
+    let k = osmund_wm_core.backdrop_blur.BackdropBlurKernel.new(spec.radius)
+    let reach = k.reach()
+    let area = intersect(
+        osmund_wm_core.layout.Rect { x: spec.bounds.x - reach, y: spec.bounds.y - reach, w: spec.bounds.w + reach * 2i32, h: spec.bounds.h + reach * 2i32 },
+        osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: g.w, h: g.h },
+    )
+    if area.w <= 0i32 || area.h <= 0i32 { return }
+    let n = std.num.min(k.levels.to_u64(), MAX_LEVELS)
+    // One extra half-size level holds the tent pass of a single-level blur
+    while g.levels.len() < std.num.max(n, 2u64) {
+        let li = g.levels.len()
+        let half = li == 0u64 || (n == 1u64 && li == 1u64)
+        let (pw, ph) = if half { (g.w, g.h) } else { (g.levels[li - 1u64].w, g.levels[li - 1u64].h) }
+        let lw = std.num.max((pw + 1i32) / 2i32, 1i32)
+        let lh = std.num.max((ph + 1i32) / 2i32, 1i32)
+        let tex = osmund_wm.os_unix.PosixScm.gl_texture(lw, lh)
+        g.levels.push(BlurLevel { tex: tex, fbo: osmund_wm.os_unix.PosixScm.gl_framebuffer(tex), w: lw, h: lh })
+    }
+    if n == 1u64 && g.levels[1u64].w != g.levels[0u64].w {
+        // A deeper blur ran earlier: its quarter-size level cannot hold the half-size tent pass
+        g.drop_levels()
+        g.backdrop_blur(spec)
+        return
+    }
+
+    osmund_wm.os_unix.PosixScm.gl_blend(0u32)
+    let tap = k.tap_offset.to_f32()
+    let src = BlurLevel { tex: g.target_tex, fbo: g.target_fbo, w: g.w, h: g.h }
+    for li in 0..n {
+        g.blur_pass(MODE_DOWN, src, g.levels[li], area, li.to_i32() + 1i32, tap, 2.0f32)
+        src = g.levels[li]
+    }
+    if n == 1u64 {
+        g.blur_pass(MODE_UP, src, g.levels[1u64], area, 1i32, tap, 1.0f32)
+        src = g.levels[1u64]
+    } else {
+        let li = n - 1u64
+        while li > 0u64 {
+            g.blur_pass(MODE_UP, src, g.levels[li - 1u64], area, li.to_i32(), tap, 0.5f32)
+            src = g.levels[li - 1u64]
+            li -= 1u64
+        }
+    }
+    osmund_wm.os_unix.PosixScm.gl_target(g.target_fbo, g.w, g.h)
+    osmund_wm.os_unix.PosixScm.gl_blend(1u32)
+    g.put_colour(3u64, spec.tint_argb)
+    g.put_rect(5u64, spec.bounds)
+    g.put(7u64, 1.0f32 / src.w.to_f32(), 1.0f32 / src.h.to_f32(), 0.0f32, 0.5f32)
+    g.draw(MODE_BLUR, spec.bounds, (spec.opacity.to_f64() * k.strength / 255.0).to_f32(), spec.rounding, Texture { tex: src.tex, external: false, swap: false })
+}
+
+priv fn Gpu.blur_pass(mut g: Gpu, mode: i32, src: BlurLevel, dst: BlurLevel, area: osmund_wm_core.layout.Rect, shift: i32, tap: f32, scale: f32) needs { osmund_wm.os_unix.PosixScm } {
+    osmund_wm.os_unix.PosixScm.gl_target(dst.fbo, dst.w, dst.h)
+    let x0 = std.num.max((area.x >> shift) - 2i32, 0i32)
+    let y0 = std.num.max((area.y >> shift) - 2i32, 0i32)
+    osmund_wm.os_unix.PosixScm.gl_scissor(x0, y0, ((area.x + area.w) >> shift) + 3i32 - x0, ((area.y + area.h) >> shift) + 3i32 - y0)
+    g.put(7u64, 1.0f32 / src.w.to_f32(), 1.0f32 / src.h.to_f32(), tap, scale)
+    let (fw, fh) = (g.w, g.h)
+    g.w = dst.w
+    g.h = dst.h
+    g.draw(mode, osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: dst.w, h: dst.h }, 1.0f32, 0i32, Texture { tex: src.tex, external: false, swap: false })
+    g.w = fw
+    g.h = fh
+}
+
+// ---- Textures ----
+
+priv fn Gpu.find_cached(g: Gpu, key: u64, dmabuf: bool) -> Option<u64> {
+    for i in 0..g.cache.len() {
+        if g.cache[i].key == key && g.cache[i].dmabuf == dmabuf { return .Some(i) }
+    }
+    .None
+}
+
+/// Texture for a `wl_shm` surface, uploaded again only when `serial` (its commit count) changed.
+pub fn Gpu.shm_texture(mut g: Gpu, key: u64, serial: u64, w: i32, h: i32, stride: u32, pixels: [u8]) -> Texture needs { osmund_wm.os_unix.PosixScm } {
+    if w <= 0i32 || h <= 0i32 { return NO_TEXTURE }
+    let found = g.find_cached(key, false)
+    if found is .Some(i) {
+        if g.cache[i].w == w && g.cache[i].h == h {
+            g.cache[i].used = g.frame
+            if g.cache[i].serial != serial && osmund_wm.os_unix.PosixScm.gl_upload(g.cache[i].tex, 0i32, w, h, stride, pixels) != 0u32 {
+                g.cache[i].serial = serial
+            }
+            return Texture { tex: g.cache[i].tex, external: false, swap: false }
+        }
+        osmund_wm.os_unix.PosixScm.gl_delete_texture(g.cache[i].tex)
+        let _ = try { let _ = g.cache.remove(i)?; true } catch { _ => false }
+    }
+    let tex = osmund_wm.os_unix.PosixScm.gl_texture(w, h)
+    if osmund_wm.os_unix.PosixScm.gl_upload(tex, 0i32, w, h, stride, pixels) == 0u32 {
+        osmund_wm.os_unix.PosixScm.gl_delete_texture(tex)
+        return NO_TEXTURE
+    }
+    g.cache.push(CachedTexture { key: key, dmabuf: false, tex: tex, external: false, w: w, h: h, serial: serial, used: g.frame })
+    Texture { tex: tex, external: false, swap: false }
+}
+
+/// Texture sampling a client dmabuf in place. `uid` identifies the buffer for as long as it lives.
+pub fn Gpu.dmabuf_texture(mut g: Gpu, uid: u64, buf: osmund_wm_core.dmabuf.DmabufBuffer, plane0_fd: i32, more_fds: [i32]) -> Texture needs { osmund_wm.os_unix.PosixScm } {
+    if g.find_cached(uid, true) is .Some(i) {
+        g.cache[i].used = g.frame
+        return Texture { tex: g.cache[i].tex, external: g.cache[i].external, swap: true }
+    }
+    let n = std.num.min(buf.planes.len(), 4u64)
+    if n == 0u64 || plane0_fd < 0i32 { return NO_TEXTURE }
+    let fds: [i32; 4] = [plane0_fd; 4]
+    let offs: [u32; 4] = [0u32; 4]
+    let strides: [u32; 4] = [0u32; 4]
+    for p in 0..n {
+        if p > 0u64 && p - 1u64 < more_fds.len() { fds[p] = more_fds[p - 1u64] }
+        offs[p] = buf.planes[p].offset
+        strides[p] = buf.planes[p].stride
+    }
+    let modifier = buf.planes[0u64].modifier
+    let external = false
+    let mods = g.modifiers(buf.format)
+    for i in 0..mods.len() {
+        let (m, e) = mods[i]
+        if m == modifier { external = e }
+    }
+    let tex = osmund_wm.os_unix.PosixScm.gl_import(
+        fds[0u64..n], offs[0u64..n], strides[0u64..n], modifier, buf.width, buf.height, buf.format,
+        if external { TEX_EXTERNAL } else { TEX_2D },
+    )
+    g.cache.push(CachedTexture { key: uid, dmabuf: true, tex: tex, external: external, w: buf.width, h: buf.height, serial: 0u64, used: g.frame })
+    Texture { tex: tex, external: external, swap: true }
+}

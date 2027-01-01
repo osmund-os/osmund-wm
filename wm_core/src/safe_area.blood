@@ -103,29 +103,32 @@ pub fn paint_dead_zone_masks(
     fb_h: i32,
     sa: MonitorSafeArea,
 ) {
-    if !sa.mask_black || !sa.is_active() || fb_w <= 0i32 || fb_h <= 0i32 { return }
-    let black = 0xFF00_0000u32
-    let ins = sa.insets
-    if ins.top > 0i32 {
-        osmund_wm_core.render.fill_rect(mut fb, fb_w, fb_h, 0i32, 0i32, fb_w, ins.top, black)
+    let rects = dead_zone_mask_rects(fb_w, fb_h, sa)
+    for i in 0..rects.len() {
+        osmund_wm_core.render.fill_rect(mut fb, fb_w, fb_h, rects[i].x, rects[i].y, rects[i].w, rects[i].h, 0xFF00_0000u32)
     }
+}
+
+/// The areas `paint_dead_zone_masks` blacks out. Empty (no allocation) when masking is off.
+pub fn dead_zone_mask_rects(fb_w: i32, fb_h: i32, sa: MonitorSafeArea) -> Vec<osmund_wm_core.layout.Rect> {
+    let out: Vec<osmund_wm_core.layout.Rect> = Vec.new()
+    if !sa.mask_black || !sa.is_active() || fb_w <= 0i32 || fb_h <= 0i32 { return out }
+    let ins = sa.insets
+    if ins.top > 0i32 { out.push(osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: fb_w, h: ins.top }) }
     if ins.bottom > 0i32 {
         let by = std.num.max(fb_h - ins.bottom, 0i32)
-        osmund_wm_core.render.fill_rect(mut fb, fb_w, fb_h, 0i32, by, fb_w, fb_h - by, black)
+        out.push(osmund_wm_core.layout.Rect { x: 0i32, y: by, w: fb_w, h: fb_h - by })
     }
-    if ins.left > 0i32 {
-        osmund_wm_core.render.fill_rect(mut fb, fb_w, fb_h, 0i32, 0i32, ins.left, fb_h, black)
-    }
+    if ins.left > 0i32 { out.push(osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: ins.left, h: fb_h }) }
     if ins.right > 0i32 {
         let rx = std.num.max(fb_w - ins.right, 0i32)
-        osmund_wm_core.render.fill_rect(mut fb, fb_w, fb_h, rx, 0i32, fb_w - rx, fb_h, black)
+        out.push(osmund_wm_core.layout.Rect { x: rx, y: 0i32, w: fb_w - rx, h: fb_h })
     }
     for i in 0..sa.dead_zones.len() {
         let dz = sa.dead_zones[i]
-        if dz.w > 0i32 && dz.h > 0i32 {
-            osmund_wm_core.render.fill_rect(mut fb, fb_w, fb_h, dz.x, dz.y, dz.w, dz.h, black)
-        }
+        if dz.w > 0i32 && dz.h > 0i32 { out.push(osmund_wm_core.layout.Rect { x: dz.x, y: dz.y, w: dz.w, h: dz.h }) }
     }
+    out
 }
 
 /// Complete multi-monitor safe-area configuration loaded from `~/.config/osmund/display-safe-areas.json`.

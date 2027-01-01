@@ -1,6 +1,6 @@
 Package {
     name: "osmund_wm"
-    version: "1.2.0"
+    version: "2.1.0-alpha.1"
     entry: "osmund_wm.main"
     deps: [
         Dep { name: "osmund_wm_core", source: .Path { path: "../wm_core" }, caps: [.Fs] }
@@ -8,7 +8,7 @@ Package {
     ffi: Ffi {
         symbols: ["osw_sys_*"]
         linux: Link {
-            c_sources: ["csrc/scm_rights.c"]
+            c_sources: ["csrc/scm_rights.c", "csrc/gles.c"]
             c_flags: ["-O3", "-D_GNU_SOURCE", "-Wall", "-Wextra"]
             libs: []
         }
