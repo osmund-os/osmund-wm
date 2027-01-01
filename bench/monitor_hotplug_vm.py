@@ -51,13 +51,17 @@ def main() -> int:
         active = set(re.findall(r"^crtc\[\d+\]: (\S+)\n(?:\t.*\n)*?\tactive=1", state, re.M))
         return [c for c, crtc in re.findall(r"^connector\[\d+\]: (\S+)\n\tcrtc=(\S+)", state, re.M) if crtc in active]
 
-    def monitor() -> tuple:
-        m = json.loads(hyprctl(vm, "j/monitors"))[0]
-        return m["name"], float(m["scale"])
+    def monitors() -> dict:
+        """Each monitor: scale, workspace, place, and whether it has the focus."""
+        return {m["name"]: (float(m["scale"]), m["activeWorkspace"]["id"], m["x"], m["focused"]) for m in json.loads(hyprctl(vm, "j/monitors"))}
 
-    def window() -> list[int]:
+    def window() -> tuple:
+        """Which monitor the window is on, its place on it, and its size."""
         w = json.loads(hyprctl(vm, "j/clients"))
-        return [*w[0]["at"], *w[0]["size"]] if w else []
+        if not w:
+            return ()
+        m = next(m for m in json.loads(hyprctl(vm, "j/monitors")) if m["id"] == w[0]["monitor"])
+        return m["name"], w[0]["at"][0] - m["x"], w[0]["at"][1] - m["y"], *w[0]["size"]
 
     def types(word: str) -> bool:
         vm.type(word + "\n")
@@ -76,20 +80,36 @@ def main() -> int:
             check("starts", False, (out, read("wm.err")))
             return 1
         client(vm, "/share/typed")
-        check("starts on the connected screen", lit() == ["Virtual-1"] and monitor() == ("Virtual-1", 1.0), (lit(), monitor()))
+        both = ["Virtual-1", "Virtual-2"]
+        check("starts on the connected screen", lit() == ["Virtual-1"] and list(monitors()) == ["Virtual-1"], (lit(), monitors()))
         full = window()
         check("and can be typed on", types("one"), read("typed"))
 
         plug(2, True)
-        time.sleep(1)
-        check("another screen being plugged in changes nothing yet", lit() == ["Virtual-1"], lit())
-        plug(1, False)
-        check("pulling out the one in use moves to the other", eventually(lambda: lit() == ["Virtual-2"]), (lit(), read("wm.err")))
-        check("with that screen's own scale", monitor() == ("Virtual-2", 2.0), monitor())
+        check("a second screen lights up beside it", eventually(lambda: lit() == both), (lit(), read("wm.err")))
+        m = monitors()
+        check("with its own scale and workspace, without taking the focus", m == {"Virtual-1": (1.0, 1, 0, True), "Virtual-2": (2.0, 2, 1024, False)}, m)
+        check("and the window stays where it was", window() == full and types("two"), (full, window()))
+        hyprctl(vm, "dispatch movewindow mon:Virtual-2")
         half = window()
-        check("the window fits it", bool(half) and half[2] < full[2] * 0.6 and half[0] + half[2] <= 512 and half[1] + half[3] <= 384, (full, half))
-        check("and typing carries on", types("two"), read("typed"))
+        check("the window can be moved to it", half[0] == "Virtual-2" and half[3] < full[3] * 0.6 and types("there"), (full, half))
 
+        plug(1, False)
+        check("pulling out the first leaves the second", eventually(lambda: lit() == ["Virtual-2"] and list(monitors()) == ["Virtual-2"]), (lit(), monitors()))
+        check("untouched", window() == half and types("still"), (half, window()))
+        plug(1, True)
+        check("it lights up again when it returns", eventually(lambda: lit() == both), lit())
+        m = monitors()
+        check("in its old place", m.get("Virtual-1", (0, 0, -1))[2] == 0 and m["Virtual-2"][2] == 1024, m)
+
+        plug(2, False)
+        check("pulling out the one with the window moves it to the other", eventually(lambda: lit() == ["Virtual-1"] and window()[:1] == ("Virtual-1",)), (lit(), window()))
+        check("where it fits and can be typed on", window() == full and types("moved"), (full, window()))
+        plug(2, True)
+        check("and it goes back when that screen returns", eventually(lambda: lit() == both and window() == half), (lit(), half, window()))
+        check("with typing", types("home"), (read("typed"), monitors()))
+
+        plug(1, False)
         plug(2, False)
         check("with no screen left it says so", eventually(lambda: "waiting for one" in read("wm.err")), read("wm.err"))
         cpu = "set -- $(cat /proc/$(pidof osmund-wm)/stat); echo $((${14} + ${15}))"
@@ -98,31 +118,37 @@ def main() -> int:
         t = int(vm.run(cpu))
         time.sleep(1)
         check("and sits idle", int(vm.run(cpu)) - t <= 2)
-        plug(2, True)
-        check("plugging one in brings the picture back", eventually(lambda: lit() == ["Virtual-2"]), lit())
         plug(1, True)
-        check("the first screen is used again when it returns", eventually(lambda: lit() == ["Virtual-1"] and monitor() == ("Virtual-1", 1.0)), (lit(), monitor()))
-        check("with the window as it was", eventually(lambda: window() == full), (full, window()))
+        check("a screen brings the picture back", eventually(lambda: lit() == ["Virtual-1"] and list(monitors()) == ["Virtual-1"]), (lit(), monitors()))
+        check("with the window on it", window() == full and types("seen"), (full, window()))
 
         active = lambda: vm.run("cat /sys/class/tty/tty0/active")  # noqa: E731
         vm.keys("ctrl", "alt", "f2")
         eventually(lambda: active() == "tty2")
-        plug(1, False)
+        plug(2, True)
         time.sleep(0.5)
         vm.keys("ctrl", "alt", "f1")
         eventually(lambda: active() == "tty1")
-        check("a change while on another console is noticed on return", eventually(lambda: lit() == ["Virtual-2"]), (lit(), read("wm.err")))
+        check("a change while on another console is noticed on return", eventually(lambda: lit() == both), (lit(), read("wm.err")))
         check("and typing works", types("back"), read("typed"))
 
+        hyprctl(vm, "dispatch dpms off Virtual-2")
+        check("one screen can be switched off alone", eventually(lambda: lit() == ["Virtual-1"]) and types("alone"), lit())
         hyprctl(vm, "dispatch dpms off")
-        eventually(lambda: lit() == [])
+        check("and all of them", eventually(lambda: lit() == []), lit())
+        plug(1, False)
         plug(1, True)
-        check("a screen that is switched off stays dark when a cable moves", not eventually(lambda: lit() != [], 2) and monitor()[0] == "Virtual-1", (lit(), monitor()))
+        check("they stay dark when a cable moves", not eventually(lambda: lit() != [], 2), lit())
         hyprctl(vm, "dispatch dpms on")
-        check("and lights up when switched on", eventually(lambda: lit() == ["Virtual-1"]), lit())
+        check("and all light up when switched on", eventually(lambda: lit() == both), lit())
         for i in range(8):  # a loose cable
-            plug(1, i % 2 == 1)
-        check("a loose cable ends on the right screen", eventually(lambda: lit() == ["Virtual-1"]) and types("end"), (lit(), read("typed"), read("wm.err")[-300:]))
+            plug(2, i % 2 == 1)
+        check("a loose cable ends with both lit", eventually(lambda: lit() == both) and types("end"), (lit(), read("typed"), read("wm.err")[-300:]))
+
+        # What each screen really shows, read back from the kernel
+        hyprctl(vm, "dispatch focusmonitor Virtual-1")
+        fbs = re.findall(r"^plane\[\d+\]: \S+\n\tcrtc=(crtc-\d)\n\tfb=(\d+)", vm.run("cat $(ls -d /sys/kernel/debug/dri/*/state | head -1)"), re.M)
+        check("each screen has a picture of its own", len(fbs) == 2 and len({f for _, f in fbs}) == 2, fbs)
     finally:
         vm.close()
     print("FAILED: " + ", ".join(failures) if failures else "monitor hotplug: all checks passed")

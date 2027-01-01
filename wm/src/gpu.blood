@@ -186,6 +186,7 @@ pub struct Gpu {
     pub unread: bool
     /// How many monitors take turns: a texture unused for two rounds is dropped.
     pub passes: u64
+    parked: Vec<BlurLevel>
     w: i32
     h: i32
     target_tex: u32
@@ -201,7 +202,7 @@ pub struct Gpu {
 
 pub fn Gpu.none() -> Gpu {
     Gpu {
-        active: false, frame: 0u64, unread: false, passes: 1u64, w: 0i32, h: 0i32
+        active: false, frame: 0u64, unread: false, passes: 1u64, parked: Vec.new(), w: 0i32, h: 0i32
         target_tex: 0u32, target_fbo: 0u32, program: 0u32, program_ext: 0u32
         loc: [-1i32; 4], cache: Vec.new(), levels: Vec.new(), f: [0.0f32; 32], i: [0i32; 4]
     }
@@ -259,13 +260,27 @@ priv fn Gpu.drop_levels(mut g: Gpu) needs { osmund_wm.os_unix.PosixScm } {
 pub fn Gpu.begin(mut g: Gpu, w: i32, h: i32, bg: u32) -> bool needs { osmund_wm.os_unix.PosixScm } {
     if !g.active { return false }
     if g.w != w || g.h != h || g.target_fbo == 0u32 {
-        if g.target_fbo != 0u32 {
-            osmund_wm.os_unix.PosixScm.gl_delete_framebuffer(g.target_fbo)
-            osmund_wm.os_unix.PosixScm.gl_delete_texture(g.target_tex)
-        }
+        // Monitors of different sizes take turns: keep one target for each
+        if g.target_fbo != 0u32 { g.parked.push(BlurLevel { tex: g.target_tex, fbo: g.target_fbo, w: g.w, h: g.h }) }
         g.drop_levels()
-        g.target_tex = osmund_wm.os_unix.PosixScm.gl_texture(w, h)
-        g.target_fbo = osmund_wm.os_unix.PosixScm.gl_framebuffer(g.target_tex)
+        g.target_fbo = 0u32
+        for i in 0..g.parked.len() {
+            if g.parked[i].w == w && g.parked[i].h == h {
+                g.target_tex = g.parked[i].tex
+                g.target_fbo = g.parked[i].fbo
+                let _ = try { let _ = g.parked.remove(i)?; true } catch { _ => false }
+                break
+            }
+        }
+        while g.parked.len() >= std.num.max(g.passes, 1u64) {
+            let old = g.parked.pop() ?? BlurLevel { tex: 0u32, fbo: 0u32, w: 0i32, h: 0i32 }
+            osmund_wm.os_unix.PosixScm.gl_delete_framebuffer(old.fbo)
+            osmund_wm.os_unix.PosixScm.gl_delete_texture(old.tex)
+        }
+        if g.target_fbo == 0u32 {
+            g.target_tex = osmund_wm.os_unix.PosixScm.gl_texture(w, h)
+            g.target_fbo = osmund_wm.os_unix.PosixScm.gl_framebuffer(g.target_tex)
+        }
         g.w = w
         g.h = h
         if g.target_fbo == 0u32 {

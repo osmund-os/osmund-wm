@@ -40,6 +40,7 @@ pub struct MonitorConfig {
     pub scale_120: u32
     pub transform: i32
     pub disabled: bool
+    pub auto_pos: bool          // no place given: beside the others
 }
 
 pub struct BezierCurve {
@@ -405,6 +406,7 @@ priv fn parse_monitor_line(val: str) -> MonitorConfig {
         scale_120: 120u32
         transform: 0i32
         disabled: false
+        auto_pos: true
     }
     if parts.len() >= 1u64 {
         let n = parts[0u64].trim()
@@ -438,6 +440,7 @@ priv fn parse_monitor_line(val: str) -> MonitorConfig {
         let pos = parts[2u64].trim()
         let x_idx = pos.find("x") ?? pos.len()
         if x_idx < pos.len() && !pos.starts_with("auto") {
+            m.auto_pos = false
             m.x = (std.num.parse_i64(pos[0u64..x_idx]) ?? 0i64).to_i32()
             m.y = (std.num.parse_i64(pos[x_idx + 1u64..pos.len()]) ?? 0i64).to_i32()
         }

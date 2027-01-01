@@ -510,7 +510,6 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 },
                 move hypr_cfg,
             )
-            comp.drm_handle = disp.drm_handle
             comp.default_scale_120 = cli.scale_120
             srv.set_touch_capability(disp.has_touchscreen())
             // auto: the GPU for a real or nested screen; a headless session stays small and needs no driver
@@ -537,6 +536,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
             }
             if cli.virtual_outputs > 1u32 { comp.add_virtual_outputs(cli.virtual_outputs) }
             comp.publish_screens(mut srv)
+            if disp.kind == .DrmKms { comp.match_outputs(mut srv, mut ipc, disp.outputs) }
             if comp.config_path == "auto" {
                 comp.safe_areas = osmund_wm_core.safe_area.load_safe_areas(comp.home_dir)
                 comp.set_morphglass_config(osmund_wm_core.morphglass.load_morphglass_config(comp.home_dir))
@@ -578,8 +578,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 let retry_rem = comp.retry.remaining_backoff_ns(now_ns)
                 let timeout_opt = osmund_wm_core.pipeline.PresentGate.poll_timeout_ns(
                     osmund_wm_core.pipeline.PollDemand {
-                        has_damage: comp.damage_dirty && !disp.paused && !disp.no_screen && comp.dpms_on
-                        anim_active: anim_active && !disp.paused && !disp.no_screen && comp.dpms_on
+                        has_damage: comp.damage_dirty && !disp.blind() && comp.dpms_on
+                        anim_active: anim_active && !disp.blind() && comp.dpms_on
                         retry_remaining_ns: retry_rem
                         vfr_enabled: comp.config.vfr
                     },
@@ -724,25 +724,32 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                     comp.vt_request = 0u32
                 }
 
-                if disp.rescan_screens() {
-                    comp.set_screen(mut srv, mut ipc, disp.monitor_name, disp.width, disp.height, disp.refresh_mhz)
-                }
-                if comp.dpms_on == disp.screen_off {
-                    if !disp.set_screen(comp.dpms_on) {
-                        std.sys.Stdio.eprintln("osmund-wm: the display would not switch ${if comp.dpms_on { "on" } else { "off" }}")
-                        comp.set_dpms(mut srv, mut ipc, !comp.dpms_on)
+                if disp.rescan_screens() { comp.match_outputs(mut srv, mut ipc, disp.outputs) }
+                for mi in 0..comp.monitors.len() {
+                    if comp.monitors[mi].drm_handle < 0i32 { continue }
+                    if !disp.switch_output(comp.monitors[mi].drm_handle, comp.monitors[mi].dpms) {
+                        let was = comp.monitors[mi].dpms
+                        std.sys.Stdio.eprintln("osmund-wm: ${comp.monitors[mi].name} would not switch ${if was { "on" } else { "off" }}")
+                        comp.set_dpms(mut srv, mut ipc, !was, .Some(mi))
                     }
                 }
-                if comp.damage_dirty && !disp.paused && !disp.no_screen && comp.dpms_on {
+                if comp.damage_dirty && !disp.blind() && comp.dpms_on {
                     srv.hold_releases = comp.direct_scanout_active
                     comp.composite_and_present(mut srv)
                     // The new buffer is composited or queued for flip, so the ones it replaced are free
                     srv.release_after_flip()
-                    if !comp.direct_scanout_active && disp.kind != .Headless && comp.fb.len() == (comp.width.to_u64() * comp.height.to_u64()) {
+                    if disp.kind != .Headless {
                         comp.sync_fb()
                         let pnow = std.perf.now_ns()
-                        if comp.retry.can_attempt(pnow) {
-                            let outcome = disp.present(comp.fb, comp.width, comp.height)
+                        let can = comp.retry.can_attempt(pnow)
+                        for mi in 0..comp.monitors.len() {
+                            if !comp.monitors[mi].drawn || !can { continue }
+                            comp.monitors[mi].drawn = false
+                            let current = mi == comp.focused_monitor
+                            if current && comp.direct_scanout_active { continue }
+                            let (w, h) = (comp.monitors[mi].width, comp.monitors[mi].height)
+                            let handle = comp.monitors[mi].drm_handle
+                            let outcome = if current { disp.present(handle, comp.fb, w, h) } else { disp.present(handle, comp.monitors[mi].fb, w, h) }
                             comp.retry.record(outcome, pnow)
                         }
                     }
