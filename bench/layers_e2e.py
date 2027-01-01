@@ -129,6 +129,22 @@ def main() -> int:
             check("and can't reserve any", r["page"] == (60, 74, W - 60, H - 126) and r["corner"] == (W - 40, H - 92, 40, 40), (r["page"], r["corner"]))
             check("one with no edges is centred in it", r["osd"] == (60 + (W - 60 - 100) // 2, 74 + (H - 126 - 60) // 2, 100, 60), r["osd"])
 
+            # Hyprland's `addreserved` (measured on 0.53.3): panels stay out of it too, unless they ask for the whole screen
+            def ipc(cmd: str) -> None:
+                s = socket.socket(socket.AF_UNIX)
+                s.connect(ipc_path)
+                s.sendall(cmd.encode())
+                s.recv(99)
+
+            was = rects()
+            ipc("keyword monitor ,addreserved,100,0,150,0")
+            r = rects()
+            check("added reserved space pushes bars in", r["bar"] == (150, 100, W - 150, 44) and r["tabs"] == (150, 144, W - 150, 30), (r["bar"], r["tabs"]))
+            check("and panels between them", r["page"] == (210, 174, W - 210, H - 226), r["page"])
+            check("but not one that takes the whole screen", r["home"] == (0, 0, W, H), r["home"])
+            ipc("keyword monitor ,addreserved,0,0,0,0")
+            check("and all go back", rects() == was, rects())
+
             c.clear()
             c.req(tabs_ls, 7)
             c.req(tabs, 0)

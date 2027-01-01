@@ -295,6 +295,9 @@ pub struct MonitorSpec {
     pub x: i32
     pub y: i32
     pub auto_pos: bool
+    /// A size, or a scale, was really given: `preferred` and `auto` leave what the monitor has.
+    pub has_size: bool
+    pub has_scale: bool
     pub scale_120: u32
     pub transform: u32
     pub bitdepth: u32
@@ -312,6 +315,8 @@ pub fn parse_monitor_rule(rule: str) -> MonitorSpec {
         x: 0i32
         y: 0i32
         auto_pos: true
+        has_size: false
+        has_scale: false
         scale_120: 120u32
         transform: 0u32
         bitdepth: 8u32
@@ -344,6 +349,7 @@ pub fn parse_monitor_rule(rule: str) -> MonitorSpec {
                 if w >= 320i64 && h >= 240i64 {
                     spec.width = w.to_i32()
                     spec.height = h.to_i32()
+                    spec.has_size = true
                 }
             }
         }
@@ -367,6 +373,7 @@ pub fn parse_monitor_rule(rule: str) -> MonitorSpec {
             let sf = std.num.parse_f64(sc) ?? 1.0
             if sf >= 0.5 && sf <= 4.0 {
                 spec.scale_120 = (sf * 120.0 + 0.5).to_u32()
+                spec.has_scale = true
             }
         }
     }
@@ -434,5 +441,8 @@ test "Milestone 13 core: DMABUF, SyncTimeline, Direct Scanout/VRR/Tearing, Gamma
     let ms = parse_monitor_rule("DP-1, 3840x2160@144, 1920x0, 1.5, transform, 1, bitdepth, 10, vrr, 2")
     assert ms.name == "DP-1" && ms.width == 3840i32 && ms.height == 2160i32 && ms.refresh_mhz == 144000u32
     assert !ms.auto_pos && ms.x == 1920i32 && ms.y == 0i32 && ms.scale_120 == 180u32
+    assert ms.has_size && ms.has_scale
+    let pref = parse_monitor_rule("eDP-1, preferred, auto, auto")
+    assert !pref.has_size && !pref.has_scale && pref.auto_pos
     assert ms.transform == 1u32 && ms.bitdepth == 10u32 && ms.vrr == 2u32
 }

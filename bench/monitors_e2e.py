@@ -217,6 +217,27 @@ def main() -> int:
             ipc("keyword monitor RIGHT-1,1600x1200@60,1000x0,2")
             do("focusmonitor RIGHT-1")
 
+            # Commands that leave things out must leave them alone
+            def size(name: str) -> tuple:
+                m = next(m for m in json.loads(ipc("j/monitors")) if m["name"] == name)
+                return m["width"], m["height"], m["scale"]
+
+            ipc("keyword monitor RIGHT-1,preferred,auto,1.25")
+            check("`preferred` keeps the size", size("RIGHT-1") == (1600, 1200, 1.25), size("RIGHT-1"))
+            ipc("keyword monitor RIGHT-1,preferred,1000x0,auto")
+            check("and `auto` keeps the scale", size("RIGHT-1") == (1600, 1200, 1.25), size("RIGHT-1"))
+            ipc("keyword monitor RIGHT-1,1600x1200@60,1000x0,2")
+            do(f"workspace {where()['b'][0]}")
+            if focus() != "RIGHT-1":
+                do("movewindow mon:RIGHT-1")
+            title = json.loads(ipc("j/activewindow"))["title"]
+            place = lambda: next([w["at"][0] - 1000, w["at"][1], *w["size"]] for w in json.loads(ipc("j/clients")) if w["title"] == title)  # noqa: E731
+            x, y, w, h = place()
+            ipc("keyword monitor RIGHT-1,addreserved,10,20,30,40")
+            check("`addreserved` keeps space free and changes nothing else", size("RIGHT-1") == (1600, 1200, 2.0) and place() == [x + 30, y + 10, w - 70, h - 30], (size("RIGHT-1"), [x, y, w, h], place()))
+            ipc("keyword monitor RIGHT-1,addreserved,0,0,0,0")
+            check("and can be taken back", place() == [x, y, w, h], place())
+
             # A bar on each: reserved space stays with its own monitor
             bars = Panels(path)
             bars.setup()

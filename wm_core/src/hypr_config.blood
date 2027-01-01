@@ -231,6 +231,7 @@ pub struct HyprConfig {
     pub envs: Vec<EnvVar>
     pub monitors: Vec<MonitorConfig>
     pub workspace_rules: Vec<WorkspaceRule>
+    pub added_reserved: Vec<AddedReserved>
     pub binds: Vec<KeyBind>
     pub window_rules: Vec<WindowRule>
     pub layer_rules: Vec<LayerRule>
@@ -323,6 +324,7 @@ pub fn HyprConfig.default_osmund(kind: osmund_wm_core.theme.ThemeKind) -> HyprCo
         envs: Vec.with_capacity(16u64)
         monitors: Vec.with_capacity(4u64)
         workspace_rules: Vec.with_capacity(8u64)
+        added_reserved: Vec.new()
         binds: Vec.with_capacity(64u64)
         window_rules: Vec.with_capacity(24u64)
         layer_rules: Vec.with_capacity(8u64)
@@ -391,6 +393,24 @@ priv fn expand_tilde(path: str, home: str) -> str {
         return "${home}${tail}"
     }
     path.clone()
+}
+
+/// `monitor = NAME, addreserved, TOP, BOTTOM, LEFT, RIGHT`: space that panels and windows keep out of, except panels that ask for the
+/// whole screen (zone -1).
+pub struct AddedReserved {
+    pub name: str
+    pub top: i32
+    pub bottom: i32
+    pub left: i32
+    pub right: i32
+}
+
+pub fn parse_added_reserved(val: str) -> Option<AddedReserved> {
+    let p = val.split(",")
+    if p.len() < 6u64 || p[1u64].trim() != "addreserved" { return .None }
+    let n: [i32; 4] = [0i32; 4]
+    for i in 0..4u64 { n[i] = std.num.clamp(std.num.parse_i64(p[i + 2u64].trim()) ?? 0i64, 0i64, 10000i64).to_i32() }
+    .Some(AddedReserved { name: p[0u64].trim(), top: n[0u64], bottom: n[1u64], left: n[2u64], right: n[3u64] })
 }
 
 priv fn parse_monitor_line(val: str) -> MonitorConfig {
@@ -639,7 +659,16 @@ pub fn parse_config_text(mut cfg: HyprConfig, text: str, home: str, mut pending_
             continue
         }
         if key == "monitor" {
-            cfg.monitors.push(parse_monitor_line(val))
+            if parse_added_reserved(val) is .Some(r) {
+                // Replaces what was added to that monitor before
+                let i = 0u64
+                while i < cfg.added_reserved.len() {
+                    if cfg.added_reserved[i].name == r.name { let _ = try { let _ = cfg.added_reserved.remove(i)?; true } catch { _ => false } } else { i += 1u64 }
+                }
+                cfg.added_reserved.push(r)
+            } else {
+                cfg.monitors.push(parse_monitor_line(val))
+            }
             continue
         }
         if key == "workspace" && sec.is_empty() {
