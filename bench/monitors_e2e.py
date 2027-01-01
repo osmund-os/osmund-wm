@@ -317,6 +317,18 @@ def main() -> int:
                 pics[name].locksize = (lw, lh)
             got = {n: colour(n)[-6:] for n in (first, "RIGHT-1")}
             check("then each shows its own lock screen, at its size", got == {first: "505080", "RIGHT-1": "805050"} and (pics[first].locksize, pics["RIGHT-1"].locksize) == ((1000, 800), (800, 600)), got)
+            over = Panels(path)
+            over.setup()
+            over.panel_at("over-everything", 3, 0, 0, 15, -1, keyboard=1)
+            win = over.toplevel()
+            over.show(win, over.shm_buffer(8, 8, 1, lambda x, y: 0xFFFFFFFF), 8, 8, dst=(2000, 2000))
+            over.roundtrip()
+            do("fullscreen 0")
+            do("focuswindow title:a")
+            got = {n: colour(n)[-6:] for n in (first, "RIGHT-1")}
+            check("nothing opened while locked shows above it, not even an overlay", got == {first: "505080", "RIGHT-1": "805050"}, got)
+            over.s.close()
+            time.sleep(0.1)
             lock.s.close()
             time.sleep(0.2)
             got = {n: colour(n)[-6:] for n in (first, "RIGHT-1")}

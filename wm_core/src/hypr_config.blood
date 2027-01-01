@@ -41,6 +41,7 @@ pub struct MonitorConfig {
     pub transform: i32
     pub disabled: bool
     pub auto_pos: bool          // no place given: beside the others
+    pub auto_scale: bool        // no scale given: the one from the command line
 }
 
 pub struct BezierCurve {
@@ -427,6 +428,7 @@ priv fn parse_monitor_line(val: str) -> MonitorConfig {
         transform: 0i32
         disabled: false
         auto_pos: true
+        auto_scale: true
     }
     if parts.len() >= 1u64 {
         let n = parts[0u64].trim()
@@ -471,6 +473,7 @@ priv fn parse_monitor_line(val: str) -> MonitorConfig {
             let f = std.num.parse_f64(sc) ?? 1.0
             let s120 = (f * 120.0 + 0.5).to_i64()
             m.scale_120 = std.num.clamp(s120, 60i64, 480i64).to_u32()
+            m.auto_scale = false
         }
     }
     // Optional trailing key,val pairs like `, transform, 1`
