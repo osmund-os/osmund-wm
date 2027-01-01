@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Several monitors, each with its own workspace: focus, moving workspaces and windows between them, and removing one.
 
-Usage: monitors_e2e.py [path/to/osmund-wm]
+Usage: monitors_e2e.py [path/to/osmund-wm] [cpu|gpu|software]
 """
 import json
 import os
@@ -81,6 +81,8 @@ class Screens(Panels):
 
 WM = sys.argv[1] if len(sys.argv) > 1 else str(Path(__file__).resolve().parent.parent / "build" / "osmund-wm")
 
+RENDERER = sys.argv[2] if len(sys.argv) > 2 else "cpu"
+
 
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="osw_mo_") as rt:
@@ -89,7 +91,7 @@ def main() -> int:
         env.update(XDG_RUNTIME_DIR=rt, HOME=rt)
         conf = Path(f"{rt}/hypr.conf")
         conf.write_text("workspace = 7, monitor:RIGHT-1\nanimations {\n enabled = false\n}\n")
-        wm = subprocess.Popen([WM, "--backend", "headless", "--width", "1000", "--height", "800", "--config", str(conf)], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        wm = subprocess.Popen([WM, "--backend", "headless", "--width", "1000", "--height", "800", "--config", str(conf), "--renderer", RENDERER], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         try:
             ready = wm.stdout.readline()
             path, ipc_path = f"{rt}/" + re.search(r"socket=(\S*)", ready).group(1), re.search(r"ipc=(\S*)", ready).group(1)
@@ -225,6 +227,85 @@ def main() -> int:
             check("a bar reserves space on its own monitor only", r == {first: [0, 0, 0, 0], "RIGHT-1": [0, 40, 0, 0]}, r)
             lay = json.loads(ipc("j/layers"))
             check("and is listed there, at that monitor's width", [p["w"] for lv in lay["RIGHT-1"]["levels"].values() for p in lv] == [800] and not [p for lv in lay[first]["levels"].values() for p in lv], lay)
+
+            # Every monitor has its own picture, focused or not
+            def colour(name: str, at: float = 0.5) -> str:
+                subprocess.run(["grim", "-t", "ppm", "-o", name, f"{rt}/o"], env={**env, "WAYLAND_DISPLAY": Path(path).name}, timeout=20, check=True)
+                raw = Path(f"{rt}/o").read_bytes()
+                m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+\d+\s", raw)
+                w, h = int(m[1]), int(m[2])
+                return f"{w}x{h} " + raw[m.end() + (int(h * at) * w + w // 2) * 3 :][:3].hex()
+
+            pics = {}
+            for name, col in ((first, 0xFF2060A0), ("RIGHT-1", 0xFFA06020)):
+                do(f"focusmonitor {name}")
+                do("workspace " + ("8" if name == first else "9"))
+                c = pics[name] = Panels(path)
+                c.setup()
+                c.win = c.toplevel()
+                c.show(c.win, c.shm_buffer(8, 8, 1, lambda x, y: col), 8, 8, dst=(2000, 2000))
+                c.roundtrip()
+            do(f"focusmonitor {first}")
+            got = (colour(first), colour("RIGHT-1"))
+            check("each monitor shows its own window, at its own size", got == ("1000x800 2060a0", "1600x1200 a06020"), got)
+            check("and its own bar", colour("RIGHT-1", 0.02)[-6:] == "405060" and colour(first, 0.05)[-6:] == "2060a0", (colour("RIGHT-1", 0.02), colour(first, 0.05)))
+            c = pics["RIGHT-1"]
+            c.req(c.win, 1, struct.pack("<Iii", c.shm_buffer(8, 8, 1, lambda x, y: 0xFF30A050), 0, 0))
+            c.req(c.win, 2, struct.pack("<iiii", 0, 0, 9999, 9999))
+            cb = c.new()
+            c.req(c.win, 3, struct.pack("<I", cb))
+            c.req(c.win, 6)
+            for _ in range(20):
+                c.roundtrip()
+                if any(o == cb for o, _, _ in c.events):
+                    break
+                time.sleep(0.02)
+            check("one without the focus is redrawn when it changes, and told so", colour("RIGHT-1")[-6:] == "30a050" and any(o == cb for o, _, _ in c.events), colour("RIGHT-1"))
+            do(f"swapactiveworkspaces {first} RIGHT-1")
+            got = (colour(first), colour("RIGHT-1"))
+            check("swapped workspaces are drawn where they are now", got == ("1000x800 30a050", "1600x1200 2060a0"), got)
+            do(f"swapactiveworkspaces {first} RIGHT-1")
+
+            # A lock covers every monitor at once, and each gets its own lock surface
+            lock = Screens(path)
+            lock.setup()
+            seat = lock.bind("ext_session_lock_manager_v1", 1)
+            lk = lock.new()
+            lock.req(seat, 1, struct.pack("<I", lk))
+            lock.roundtrip()
+            got = {n: colour(n)[-6:] for n in (first, "RIGHT-1")}
+            check("locking blacks out every monitor at once", set(got.values()) == {"000000"}, got)
+            for name, col in ((first, 0xFF505080), ("RIGHT-1", 0xFF805050)):
+                out = next(i for i, d in lock.outs.items() if d.get("name") == name)
+                surf, ls = lock.new(), lock.new()
+                lock.req(lock.comp, 0, struct.pack("<I", surf))
+                lock.req(lk, 1, struct.pack("<III", ls, surf, out))
+                lock.roundtrip()
+                serial, lw, lh = next(struct.unpack("<III", b) for o, op, b in lock.events if (o, op) == (ls, 0))
+                lock.req(ls, 1, struct.pack("<I", serial))
+                lock.show(surf, lock.shm_buffer(8, 8, 1, lambda x, y: col), 8, 8, dst=(lw, lh))
+                lock.roundtrip()
+                pics[name].locksize = (lw, lh)
+            got = {n: colour(n)[-6:] for n in (first, "RIGHT-1")}
+            check("then each shows its own lock screen, at its size", got == {first: "505080", "RIGHT-1": "805050"} and (pics[first].locksize, pics["RIGHT-1"].locksize) == ((1000, 800), (800, 600)), got)
+            lock.s.close()
+            time.sleep(0.2)
+            got = {n: colour(n)[-6:] for n in (first, "RIGHT-1")}
+            check("a lock whose program dies stays black everywhere", set(got.values()) == {"000000"}, got)
+            again = Panels(path)
+            again.setup()
+            m2, l2 = again.bind("ext_session_lock_manager_v1", 1), again.new()
+            again.req(m2, 1, struct.pack("<I", l2))
+            again.roundtrip()
+            again.req(l2, 2)
+            again.roundtrip()
+            again.roundtrip()
+            got = {n: colour(n)[-6:] for n in (first, "RIGHT-1")}
+            check("and unlocking brings every monitor back", got == {first: "2060a0", "RIGHT-1": "30a050"}, got)
+            for c in pics.values():
+                c.s.close()
+            time.sleep(0.1)
+            do(f"focusmonitor {first}")
 
             # Panels that ask for a monitor get it, wherever the focus is, and close with it
             out = next(i for i, d in eye.outs.items() if d.get("name") == "RIGHT-1")

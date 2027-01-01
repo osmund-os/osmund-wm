@@ -66,6 +66,10 @@ pub struct Monitor {
     special_visible: bool
     special_active: str
     pub special_ws_name: str
+    /// Its picture, where its tiled windows are, and whether the picture is out of date. In `Compositor` while current.
+    fb: Vec<u32>
+    tiled: Vec<osmund_wm_core.layout.TiledRect>
+    stale: bool
     pub reserved_l: i32
     pub reserved_t: i32
     pub reserved_r: i32
@@ -152,6 +156,8 @@ pub struct PopupMeta {
     pub screen_rect: osmund_wm_core.layout.Rect
     pub grabbed: bool
     pub mapped: bool
+    /// `screen_rect` is relative to this monitor.
+    pub monitor_id: u32
 }
 
 @derive(Copy)
@@ -201,6 +207,10 @@ pub struct Compositor {
     pub bg_dirty: bool
     pub damage_dirty: bool
     pub dirty_list: Vec<DirtyDamage>
+    /// Drawing a monitor that hasn't the focus: no pointer, no dragged icon, nothing shown as active.
+    unfocused_pass: bool
+    /// The lock screen's surface for each monitor: (surface, monitor id). `session_lock` has the current monitor's.
+    lock_surfaces: Vec<(u32, u32)>
     pub running: bool
     pub render_fb: bool
     pub fb: Vec<u32>
@@ -312,6 +322,9 @@ pub fn Compositor.new(
         special_visible: false
         special_active: "scratchpad"
         special_ws_name: ""
+        fb: Vec.new()
+        tiled: Vec.new()
+        stale: true
         reserved_l: 0i32
         reserved_t: 0i32
         reserved_r: 0i32
@@ -360,6 +373,8 @@ pub fn Compositor.new(
         bg_dirty: true
         damage_dirty: false
         dirty_list: Vec.with_capacity(32u64)
+        unfocused_pass: false
+        lock_surfaces: Vec.new()
         running: true
         render_fb: init.render_fb
         fb: Vec.new()
@@ -433,6 +448,9 @@ pub fn Compositor.add_virtual_outputs(mut c: Compositor, total_count: u32) {
             special_visible: false
             special_active: "scratchpad"
             special_ws_name: ""
+            fb: Vec.new()
+            tiled: Vec.new()
+            stale: true
             reserved_l: 0i32
             reserved_t: 0i32
             reserved_r: 0i32
@@ -459,6 +477,10 @@ priv fn Compositor.sync_session_lock_flags(
     mut srv: osmund_wm.wl_server.WlServer,
 ) needs { osmund_wm.os_unix.PosixScm } {
     let locked = c.session_lock.is_locked()
+    if c.session_lock.state != .LockedActive || locked != c.session_locked { c.lock_surfaces.clear() }
+    for i in 0..c.monitors.len() { c.monitors[i].stale = true }
+    c.bg_dirty = true
+    c.damage_dirty = true
     let changed = c.session_locked != locked
     c.session_locked = locked
     srv.session_locked = locked
@@ -1012,7 +1034,7 @@ priv fn Compositor.toggle_morph_minimize(
             let next = 0u32
             for i in 0..c.windows.len() {
                 let w = c.windows[i]
-                if !w.minimized && !w.no_focus && (w.workspace == cur_ws || w.pinned) { next = w.win_id }
+                if !w.minimized && !w.no_focus && (w.workspace == cur_ws || (w.pinned && c.here(w.monitor_id))) { next = w.win_id }
             }
             c.focused_win = next
             c.ws_focused[c.ws_idx()] = next
@@ -1216,21 +1238,39 @@ pub fn Compositor.apply_layout_to_clients(
     for i in 0..c.layers.len() {
         srv.configure_layer(c.layers[i].win_id, c.layers[i].rect.w.to_u32(), c.layers[i].rect.h.to_u32())
     }
+    c.configure_windows(mut srv)
+    if c.monitors.len() > 1u64 {
+        let (back, focus) = (c.focused_monitor, c.focused_win)
+        c.focused_win = 0u32
+        for i in 0..c.monitors.len() {
+            if i == back { continue }
+            c.swap_monitor(i)
+            c.recompute_layout()
+            c.configure_windows(mut srv)
+            c.bg_dirty = true
+        }
+        c.swap_monitor(back)
+        c.focused_win = focus
+    }
+    if c.top_grabbed_popup_idx() is .None || c.fullscreen_window() != 0u32 { srv.set_keyboard_focus(c.keyboard_target()) }
+}
+
+/// The fullscreen window on the current monitor, if there is one.
+priv fn Compositor.fullscreen_window(c: Compositor) -> u32 {
+    let ws = c.ws_idx().to_u32()
+    for i in 0..c.windows.len() { if c.windows[i].workspace == ws && c.windows[i].fullscreen { return c.windows[i].win_id } }
+    0u32
+}
+
+/// Tells the windows on the current monitor their sizes.
+priv fn Compositor.configure_windows(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer) needs { osmund_wm.os_unix.PosixScm } {
     let vp = c.viewport()
     let b = c.config.palette.border_size
 
-    let fs_win = 0u32
     let cur_ws = c.ws_idx().to_u32()
-    for i in 0..c.windows.len() {
-        if c.windows[i].workspace == cur_ws && c.windows[i].fullscreen {
-            fs_win = c.windows[i].win_id
-            break
-        }
-    }
-
+    let fs_win = c.fullscreen_window()
     if fs_win != 0u32 {
-        srv.configure_toplevel(fs_win, vp.w, vp.h, true)
-        srv.set_keyboard_focus(c.keyboard_target())
+        srv.configure_toplevel(fs_win, vp.w, vp.h, fs_win == c.focused_win || c.monitors.len() == 1u64)
         return
     }
 
@@ -1240,7 +1280,7 @@ pub fn Compositor.apply_layout_to_clients(
     }
     for i in 0..c.windows.len() {
         let w = c.windows[i]
-        if w.floating && !w.minimized && (w.workspace == cur_ws || w.pinned) {
+        if w.floating && !w.minimized && (w.workspace == cur_ws || (w.pinned && c.here(w.monitor_id))) {
             let cw = std.num.max(w.float_rect.w - b * 2i32, 1i32)
             let ch = std.num.max(w.float_rect.h - b * 2i32, 1i32)
             srv.configure_toplevel(w.win_id, cw, ch, w.win_id == c.focused_win)
@@ -1248,9 +1288,6 @@ pub fn Compositor.apply_layout_to_clients(
     }
     if c.popups.len() > 0u64 {
         c.recompute_popup_rects(mut srv, true)
-    }
-    if c.top_grabbed_popup_idx() is .None {
-        srv.set_keyboard_focus(c.keyboard_target())
     }
 }
 
@@ -1300,6 +1337,7 @@ priv fn Compositor.recompute_popup_rects(
 ) needs { osmund_wm.os_unix.PosixScm } {
     let wa = c.work_area()
     for i in 0..c.popups.len() {
+        if !c.here(c.popups[i].monitor_id) { continue }
         let (px, py) = c.resolve_popup_parent_origin(
             c.popups[i].client_id, c.popups[i].parent_surface_id, c.popups[i].parent_win_id,
         )
@@ -1311,6 +1349,18 @@ priv fn Compositor.recompute_popup_rects(
             srv.configure_popup(c.popups[i].client_id, c.popups[i].xdg_popup_id, c.popups[i].xdg_surface_id, rel)
         }
     }
+}
+
+/// The monitor a popup's parent (another popup, a panel or a window) is on.
+priv fn Compositor.parent_monitor(c: Compositor, client_id: u32, surface_id: u32, win_id: u32) -> u64 {
+    if surface_id != 0u32 {
+        for i in 0..c.popups.len() {
+            if c.popups[i].client_id == client_id && c.popups[i].surface_id == surface_id { return c.monitor_by_id(c.popups[i].monitor_id) }
+        }
+    }
+    for i in 0..c.layers.len() { if c.layers[i].win_id == win_id { return c.monitor_by_id(c.layers[i].monitor_id) } }
+    if c.find_window_meta(win_id) is .Some(wi) { return c.monitor_by_id(c.windows[wi].monitor_id) }
+    c.focused_monitor
 }
 
 priv fn Compositor.top_grabbed_popup_idx(c: Compositor) -> Option<u64> {
@@ -1528,7 +1578,7 @@ priv fn Compositor.hit_test_surface(
     while wi > 0u64 {
         wi -= 1u64
         let w = c.windows[wi]
-        if w.floating && !w.minimized && (w.workspace == cur_ws || w.pinned) {
+        if w.floating && !w.minimized && (w.workspace == cur_ws || (w.pinned && c.here(w.monitor_id))) {
             let ox = w.float_rect.x + b
             let oy = w.float_rect.y + b
             let cw = std.num.max(w.float_rect.w - b * 2i32, 1i32)
@@ -1571,7 +1621,7 @@ priv fn Compositor.hit_test_window(c: Compositor, px: i32, py: i32) -> (u32, i32
     while i > 0u64 {
         i -= 1u64
         let w = c.windows[i]
-        if w.floating && !w.minimized && (w.workspace == cur_ws || w.pinned) && w.float_rect.contains(px, py) {
+        if w.floating && !w.minimized && (w.workspace == cur_ws || (w.pinned && c.here(w.monitor_id))) && w.float_rect.contains(px, py) {
             return (w.win_id, px - (w.float_rect.x + b), py - (w.float_rect.y + b))
         }
     }
@@ -2169,6 +2219,10 @@ priv fn Compositor.focus_window_id(
         if c.windows[mi].minimized && cid != 0u32 { c.toggle_morph_minimize(mut srv, mut ipc, cid) }
     }
     if win_id == 0u32 || win_id == c.focused_win { return }
+    if c.find_window_meta(win_id) is .Some(mi) {
+        let ws = c.windows[mi].workspace
+        if ws >= 1u32 && ws <= 10u32 && !c.windows[mi].pinned && ws != c.ws_idx().to_u32() { c.switch_workspace(mut srv, mut ipc, ws) }
+    }
     c.focused_win = win_id
     c.ws_focused[c.ws_idx()] = win_id
     c.mods.on_focus(win_id)
@@ -2220,11 +2274,16 @@ pub fn Compositor.handle_wl_action(
                 0u32
             }
 
+            let on_mon = c.focused_monitor
+            if target_ws >= 1u32 && target_ws <= 10u32 {
+                if c.workspace_home(target_ws) is .Some(h) { on_mon = h }
+                c.ws_monitor[target_ws.to_u64()] = c.monitors[on_mon].id + 1u32
+            }
             c.windows.push(WindowMeta {
                 win_id: win_id
                 pid: pid
                 workspace: target_ws
-                monitor_id: c.monitors[c.focused_monitor].id
+                monitor_id: c.monitors[on_mon].id
                 title: title.clone()
                 initial_title: title.clone()
                 app_id: app_id.clone()
@@ -2268,7 +2327,7 @@ pub fn Compositor.handle_wl_action(
             }
             let total_w = c.windows.len().to_u32()
             if total_w > c.telemetry.peak_windows { c.telemetry.peak_windows = total_w }
-            srv.notify_win_output_scale(win_id, c.monitors[c.focused_monitor].id, c.monitors[c.focused_monitor].scale_120)
+            srv.notify_win_output_scale(win_id, c.monitors[on_mon].id, c.monitors[on_mon].scale_120)
             c.apply_layout_to_clients(mut srv)
             let wname = c.ws_name(target_ws)
             ipc.broadcast_event("openwindow>>$win_id,$wname,$app_id,$title")
@@ -2420,8 +2479,8 @@ pub fn Compositor.handle_wl_action(
             c.apply_layout_to_clients(mut srv)
             ipc.broadcast_event("openlayer>>$ns")
         }
-        .LayerSurfaceCommit { .. } => {
-            c.bg_dirty = true
+        .LayerSurfaceCommit { win_id } => {
+            for i in 0..c.layers.len() { if c.layers[i].win_id == win_id { c.mark_stale(c.layers[i].monitor_id) } }
             c.damage_dirty = true
         }
         .LayerSurfaceDestroy { win_id } => {
@@ -2437,38 +2496,29 @@ pub fn Compositor.handle_wl_action(
             c.apply_layout_to_clients(mut srv)
             if !ns.is_empty() { ipc.broadcast_event("closelayer>>$ns") }
         }
-        .ScreencopyRequest { client_id, frame_obj_id, buf_id, x, y, w, h } => {
-            // Ensure framebuffer is freshly composited before copying out to `grim`!
+        .ScreencopyRequest { client_id, frame_obj_id, buf_id, x, y, w, h, screen } => {
             let was_render = c.render_fb
             c.render_fb = true
-            c.ensure_fb()
-            if c.bg_dirty || c.telemetry.frames_rendered == 0u64 {
-                c.bg_dirty = true
-                c.composite_and_present(mut srv)
-            }
-            c.sync_fb()
+            let back = c.capture_monitor(mut srv, if screen == 0u32 { c.monitors[c.focused_monitor].id } else { screen - 1u32 })
             srv.complete_screencopy(
                 client_id, frame_obj_id, buf_id,
                 c.fb, c.width.to_u32(), c.height.to_u32(),
                 x, y, w, h, std.perf.now_ns(),
             )
+            c.swap_monitor(back)
             c.render_fb = was_render
             c.telemetry.screencopies += 1u64
         }
         .ImageCopyRequest { client_id, frame_obj_id, buf_id } => {
             let was_render = c.render_fb
             c.render_fb = true
-            c.ensure_fb()
-            if c.bg_dirty || c.telemetry.frames_rendered == 0u64 {
-                c.bg_dirty = true
-                c.composite_and_present(mut srv)
-            }
-            c.sync_fb()
+            let back = c.capture_monitor(mut srv, c.monitors[c.focused_monitor].id)
             srv.complete_image_copy(
                 client_id, frame_obj_id, buf_id,
                 c.fb, c.width.to_u32(), c.height.to_u32(),
                 std.perf.now_ns(),
             )
+            c.swap_monitor(back)
             c.render_fb = was_render
             c.telemetry.screencopies += 1u64
         }
@@ -2479,10 +2529,21 @@ pub fn Compositor.handle_wl_action(
             c.bg_dirty = true
             c.damage_dirty = true
         }
-        .SessionLockSurface { client_id, surface_id } => {
+        .SessionLockSurface { client_id, surface_id, screen } => {
             if c.session_lock.state == .LockedActive && c.session_lock.lock_client_id == client_id {
-                c.session_lock.lock_surface_id = surface_id
-                srv.set_keyboard_focus_surface(client_id, surface_id, 0u32)
+                // 0 = the client named no monitor we know
+                let on = if screen == 0u32 { c.monitors[c.focused_monitor].id } else { screen - 1u32 }
+                let i = 0u64
+                while i < c.lock_surfaces.len() {
+                    if c.lock_surfaces[i].1 == on { let _ = try { let _ = c.lock_surfaces.remove(i)?; true } catch { _ => false } } else { i += 1u64 }
+                }
+                c.lock_surfaces.push((surface_id, on))
+                if c.here(on) {
+                    c.session_lock.lock_surface_id = surface_id
+                    srv.set_keyboard_focus_surface(client_id, surface_id, 0u32)
+                }
+                srv.notify_surface_output_scale(client_id, surface_id, on, c.monitors[c.monitor_by_id(on)].scale_120)
+                c.mark_stale(on)
                 c.bg_dirty = true
                 c.damage_dirty = true
             }
@@ -2630,6 +2691,8 @@ pub fn Compositor.handle_wl_action(
             c.damage_dirty = true
         }
         .PopupCreate { client_id, xdg_popup_id, xdg_surface_id, surface_id, parent_surface_id, parent_win_id, positioner } => {
+            let back = c.focused_monitor
+            c.swap_monitor(c.parent_monitor(client_id, parent_surface_id, parent_win_id))
             let (px, py) = c.resolve_popup_parent_origin(client_id, parent_surface_id, parent_win_id)
             let rel = osmund_wm_core.surface_tree.solve_popup_rect(positioner, px, py, c.work_area())
             let scr = osmund_wm_core.layout.Rect { x: px + rel.x, y: py + rel.y, w: rel.w, h: rel.h }
@@ -2645,6 +2708,7 @@ pub fn Compositor.handle_wl_action(
                 screen_rect: scr
                 grabbed: false
                 mapped: false
+                monitor_id: c.monitors[c.focused_monitor].id
             })
             if parent_surface_id != 0u32 || parent_win_id != 0u32 {
                 srv.configure_popup(client_id, xdg_popup_id, xdg_surface_id, rel)
@@ -2652,18 +2716,24 @@ pub fn Compositor.handle_wl_action(
             }
             c.bg_dirty = true
             c.damage_dirty = true
+            c.swap_monitor(back)
         }
         .PopupParentAttach { client_id, xdg_popup_id, parent_surface_id, parent_win_id } => {
             for i in 0..c.popups.len() {
                 if c.popups[i].client_id == client_id && c.popups[i].xdg_popup_id == xdg_popup_id {
                     c.popups[i].parent_surface_id = parent_surface_id
                     c.popups[i].parent_win_id = parent_win_id
+                    let back = c.focused_monitor
+                    c.swap_monitor(c.parent_monitor(client_id, parent_surface_id, parent_win_id))
+                    c.popups[i].monitor_id = c.monitors[c.focused_monitor].id
                     let (px, py) = c.resolve_popup_parent_origin(client_id, parent_surface_id, parent_win_id)
                     let rel = osmund_wm_core.surface_tree.solve_popup_rect(c.popups[i].positioner, px, py, c.work_area())
                     c.popups[i].rel_rect = rel
                     c.popups[i].screen_rect = osmund_wm_core.layout.Rect { x: px + rel.x, y: py + rel.y, w: rel.w, h: rel.h }
                     srv.configure_popup(client_id, xdg_popup_id, c.popups[i].xdg_surface_id, rel)
                     srv.notify_surface_output_scale(client_id, c.popups[i].surface_id, c.monitors[c.focused_monitor].id, c.monitors[c.focused_monitor].scale_120)
+                    c.bg_dirty = true
+                    c.swap_monitor(back)
                     break
                 }
             }
@@ -3162,7 +3232,62 @@ pub fn Compositor.tick_animations(mut c: Compositor) -> bool {
 }
 
 /// Damage-tracked AVX2 + alpha-blended + rounded-border + layer-ordered compositor.
-pub fn Compositor.composite_and_present(
+/// Draws every monitor that needs it, the current one last.
+pub fn Compositor.composite_and_present(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer) needs { osmund_wm.os_unix.PosixScm } {
+    c.gpu.passes = c.monitors.len()
+    if c.monitors.len() > 1u64 {
+        let (back, focus) = (c.focused_monitor, c.focused_win)
+        let all = std.mem.replace(mut c.dirty_list, Vec.new())
+        let everything = c.session_lock.is_locked() || c.anim.has_active()
+        for i in 0..c.monitors.len() {
+            if i == back { continue }
+            c.dirty_list.clear()
+            for d in 0..all.len() { if c.dirty_monitor(all[d].win_id) == i { c.dirty_list.push(all[d]) } }
+            if !everything && !c.monitors[i].stale && c.dirty_list.is_empty() { continue }
+            c.swap_monitor(i)
+            c.focused_win = 0u32
+            c.unfocused_pass = true
+            c.draw_monitor(mut srv)
+            c.sync_fb()
+            c.unfocused_pass = false
+            c.swap_monitor(back)
+        }
+        c.focused_win = focus
+        c.dirty_list.clear()
+        for d in 0..all.len() { if c.dirty_monitor(all[d].win_id) == back { c.dirty_list.push(all[d]) } }
+    }
+    c.draw_monitor(mut srv)
+}
+
+priv fn Compositor.dirty_monitor(c: Compositor, win_id: u32) -> u64 {
+    if c.find_window_meta(win_id) is .Some(i) { c.monitor_by_id(c.windows[i].monitor_id) } else { c.focused_monitor }
+}
+
+/// Brings the picture of the monitor with this id up to date and runs `use` with it as the current one.
+priv fn Compositor.capture_monitor(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, monitor_id: u32) -> u64 needs { osmund_wm.os_unix.PosixScm } {
+    let back = c.focused_monitor
+    let i = c.monitor_by_id(monitor_id)
+    c.ensure_fb()
+    c.sync_fb()
+    if i != back {
+        c.swap_monitor(i)
+        c.ensure_fb()
+    }
+    if c.bg_dirty || c.telemetry.frames_rendered == 0u64 {
+        c.bg_dirty = true
+        let focus = c.focused_win
+        if i != back { c.focused_win = 0u32; c.unfocused_pass = true }
+        c.draw_monitor(mut srv)
+        c.unfocused_pass = false
+        c.focused_win = focus
+        // Drawing one monitor doesn't bring the others up to date
+        c.damage_dirty = true
+    }
+    c.sync_fb()
+    back
+}
+
+priv fn Compositor.draw_monitor(
     mut c: Compositor,
     mut srv: osmund_wm.wl_server.WlServer,
 ) needs { osmund_wm.os_unix.PosixScm } {
@@ -3187,13 +3312,13 @@ pub fn Compositor.composite_and_present(
                     false, 255u8, true, 0u32,
                 )
             }
-            c.paint_cursor()
+            if !c.unfocused_pass { c.paint_cursor() }
             if c.gpu.active { c.gpu.end(false) }
             c.bg_dirty = false
         }
         c.dirty_list.clear()
         let now_ms_lk = (std.perf.now_ns() / 1_000_000u64).to_u32()
-        srv.fire_frame_callbacks(now_ms_lk)
+        if !c.unfocused_pass { srv.fire_frame_callbacks(now_ms_lk) }
         let dt_lk = std.perf.now_ns() - t0
         c.telemetry.frames_rendered += 1u64
         c.telemetry.full_frames += 1u64
@@ -3246,7 +3371,7 @@ pub fn Compositor.composite_and_present(
         allow_tearing_config: c.config.allow_tearing
     })
     c.monitors[c.focused_monitor].vrr = scan_dec.vrr_active
-    if scan_dec.direct_scanout && c.dpms_on && c.drm_handle >= 0i32 && fs_win != 0u32 {
+    if scan_dec.direct_scanout && !c.unfocused_pass && c.dpms_on && c.drm_handle >= 0i32 && fs_win != 0u32 {
         if srv.surface_dmabuf_info(fs_win) is .Some(dbi) {
             if osmund_wm.os_unix.PosixScm.drm_scanout_dmabuf(
                 c.drm_handle, dbi.dmabuf_fd, dbi.width.to_u32(), dbi.height.to_u32(), dbi.stride, dbi.format,
@@ -3330,7 +3455,7 @@ pub fn Compositor.composite_and_present(
             c.draw_morph_shells(cur_ws)
             for i in 0..c.windows.len() {
                 let w = c.windows[i]
-                if w.floating && !w.minimized && (w.workspace == cur_ws || w.pinned) {
+                if w.floating && !w.minimized && (w.workspace == cur_ws || (w.pinned && c.here(w.monitor_id))) {
                     let is_foc = w.win_id == c.focused_win
                     let vis = c.resolve_win_visuals(w.win_id, is_foc, w.fullscreen)
                     let eff_opa = vis.effective_opacity_q8.to_u8()
@@ -3359,7 +3484,7 @@ pub fn Compositor.composite_and_present(
             // 4a. `xdg_popup` stack in top overlay order above parent windows (incl. nested submenus & subsurfaces)
             for pi in 0..c.popups.len() {
                 let p = c.popups[pi]
-                if p.mapped {
+                if p.mapped && c.here(p.monitor_id) {
                     let pr = c.rect_to_phys(p.screen_rect)
                     c.blit_surface_tree(
                         srv, p.client_id, p.surface_id,
@@ -3385,7 +3510,7 @@ pub fn Compositor.composite_and_present(
             }
 
             // 4c. Active Drag-and-Drop icon surface attached to the pointer cursor
-            if srv.drag.active && srv.drag.icon_surface_id != 0u32 {
+            if srv.drag.active && srv.drag.icon_surface_id != 0u32 && !c.unfocused_pass {
                 let dx = 0i32
                 let dy = 0i32
                 if srv.surface_blit_info_by_obj(srv.drag.source_client_id, srv.drag.icon_surface_id) is .Some(ibi) {
@@ -3403,7 +3528,7 @@ pub fn Compositor.composite_and_present(
             }
 
             // 5. Software Cursor Sprite (for nested Wayland & bare-metal DRM/KMS)
-            c.paint_cursor()
+            if !c.unfocused_pass { c.paint_cursor() }
             if c.gpu.active { c.gpu.end(had_blur) }
             c.bg_dirty = false
         } else if c.dirty_list.len() > 0u64 {
@@ -3429,7 +3554,7 @@ pub fn Compositor.composite_and_present(
 
     c.dirty_list.clear()
     let now_ms = (std.perf.now_ns() / 1_000_000u64).to_u32()
-    srv.fire_frame_callbacks(now_ms)
+    if !c.unfocused_pass { srv.fire_frame_callbacks(now_ms) }
 
     let dt = std.perf.now_ns() - t0
     c.telemetry.frames_rendered += 1u64
@@ -3928,6 +4053,9 @@ priv fn Compositor.handle_single_ipc(
             special_visible: false
             special_active: "scratchpad"
             special_ws_name: ""
+            fb: Vec.new()
+            tiled: Vec.new()
+            stale: true
             reserved_l: 0i32
             reserved_t: 0i32
             reserved_r: 0i32
@@ -3971,6 +4099,7 @@ priv fn Compositor.handle_single_ipc(
                         li += 1u64
                     }
                 }
+                for pi in 0..c.popups.len() { if c.popups[pi].monitor_id == gone { c.popups[pi].monitor_id = stay } }
                 c.publish_screens(mut srv)
                 c.recompute_layers()
                 c.after_workspaces_moved(mut srv)
@@ -4027,7 +4156,7 @@ priv fn Compositor.handle_single_ipc(
         let cur_ws = c.ws_idx().to_u32()
         for i in 0..c.windows.len() {
             let w = c.windows[i]
-            if w.floating && !w.minimized && (w.workspace == cur_ws || w.pinned) {
+            if w.floating && !w.minimized && (w.workspace == cur_ws || (w.pinned && c.here(w.monitor_id))) {
                 let r = w.float_rect
                 if hx >= r.x && hx < r.x + r.w && hy >= r.y && hy < r.y + r.h {
                     return "{\"hit\":true,\"kind\":\"floating\",\"id\":${w.win_id},\"focused\":${w.win_id == c.focused_win},\"x\":${r.x},\"y\":${r.y},\"w\":${r.w},\"h\":${r.h}}"
@@ -4284,26 +4413,60 @@ pub fn Compositor.publish_screens(c: Compositor, mut srv: osmund_wm.wl_server.Wl
     srv.set_screens(move list, c.monitors[c.focused_monitor].id)
 }
 
-/// Makes monitor `idx` the current one. `width`, `active_workspace` and the rest of the working state always describe the
-/// current monitor; each other monitor keeps its own in `monitors`.
-priv fn Compositor.enter_monitor(mut c: Compositor, idx: u64) {
+/// Swaps the working state (`width`, `active_workspace`, `fb` and so on, which always describe the current monitor) for that
+/// of monitor `idx`. What has the focus is left alone.
+priv fn Compositor.swap_monitor(mut c: Compositor, idx: u64) {
     let old = c.focused_monitor
-    if idx >= c.monitors.len() { return }
+    if idx >= c.monitors.len() || idx == old { return }
     if old < c.monitors.len() {
         c.monitors[old].active_ws = c.active_workspace
         c.monitors[old].prev_ws = c.prev_workspace
         c.monitors[old].special_visible = c.special_visible
         c.monitors[old].special_active = c.active_special_name.clone()
-        c.monitors[old].focused = false
+        c.monitors[old].stale = c.bg_dirty
+        c.monitors[old].fb = std.mem.replace(mut c.fb, Vec.new())
+        c.monitors[old].tiled = std.mem.replace(mut c.tiled, Vec.new())
     }
     c.focused_monitor = idx
-    c.monitors[idx].focused = true
     c.active_workspace = c.monitors[idx].active_ws
     c.prev_workspace = c.monitors[idx].prev_ws
     c.special_visible = c.monitors[idx].special_visible
     c.active_special_name = c.monitors[idx].special_active.clone()
     c.width = c.monitors[idx].width
     c.height = c.monitors[idx].height
+    c.bg_dirty = c.monitors[idx].stale
+    c.fb = std.mem.replace(mut c.monitors[idx].fb, Vec.new())
+    c.tiled = std.mem.replace(mut c.monitors[idx].tiled, Vec.new())
+    c.session_lock.lock_surface_id = c.lock_surface_on(c.monitors[idx].id)
+}
+
+priv fn Compositor.lock_surface_on(c: Compositor, monitor_id: u32) -> u32 {
+    for i in 0..c.lock_surfaces.len() { if c.lock_surfaces[i].1 == monitor_id { return c.lock_surfaces[i].0 } }
+    0u32
+}
+
+/// Is this the id of the current monitor?
+@inline
+priv fn Compositor.here(c: Compositor, monitor_id: u32) -> bool { c.monitors[c.focused_monitor].id == monitor_id }
+
+priv fn Compositor.monitor_by_id(c: Compositor, id: u32) -> u64 {
+    for i in 0..c.monitors.len() { if c.monitors[i].id == id { return i } }
+    c.focused_monitor
+}
+
+/// Something on that monitor changed.
+priv fn Compositor.mark_stale(mut c: Compositor, monitor_id: u32) {
+    let i = c.monitor_by_id(monitor_id)
+    if i == c.focused_monitor { c.bg_dirty = true } else { c.monitors[i].stale = true }
+    c.damage_dirty = true
+}
+
+/// Makes monitor `idx` the current one, with the focus.
+priv fn Compositor.enter_monitor(mut c: Compositor, idx: u64) {
+    if idx >= c.monitors.len() { return }
+    if c.focused_monitor < c.monitors.len() { c.monitors[c.focused_monitor].focused = false }
+    c.swap_monitor(idx)
+    c.monitors[idx].focused = true
     c.focused_win = c.ws_focused[c.ws_idx()]
     c.ws_monitor[c.active_workspace.to_u64()] = c.monitors[idx].id + 1u32
     c.layout_dirty = true
@@ -5617,7 +5780,7 @@ pub fn Compositor.semantic_tree_json(c: Compositor) -> str {
                     if c.tiled[ti].win_id == w.win_id { r = c.tiled[ti].frame; break }
                 }
             }
-            let vis = !w.minimized && (w.workspace == cur_ws || w.pinned)
+            let vis = !w.minimized && (w.workspace == cur_ws || (w.pinned && c.here(w.monitor_id)))
             out.push_str("{\"id\":\"win:")
             osmund_wm_core.semantic.push_u64_ascii(mut out, w.win_id.to_u64())
             out.push_str("\",\"role\":\"window\",\"name\":")
@@ -5753,7 +5916,7 @@ pub fn Compositor.build_semantic_tree(c: Compositor) -> osmund_wm_core.semantic.
                 if c.tiled[ti].win_id == w.win_id { r = c.tiled[ti].frame; break }
             }
         }
-        let vis = !w.minimized && (w.workspace == cur_ws || w.pinned)
+        let vis = !w.minimized && (w.workspace == cur_ws || (w.pinned && c.here(w.monitor_id)))
         tree.nodes.push(osmund_wm_core.semantic.SemanticNode {
             id: "win:${w.win_id}", numeric_id: w.win_id, parent_id: "ws:${w.workspace}", role: .Window
             name: if !w.app_id.is_empty() { w.app_id.clone() } else { "window-${w.win_id}" }
@@ -6176,6 +6339,7 @@ test "Compositor handles layer exclusive zones, Master+Dwindle layouts, and name
         client_id: 1u32, xdg_popup_id: 33u32, xdg_surface_id: 32u32, surface_id: 21u32
         parent_surface_id: 20u32, parent_win_id: 1u32, positioner: pop_pos
         rel_rect: solved, screen_rect: solved, grabbed: true, mapped: true
+        monitor_id: 0u32
     })
     assert comp.top_grabbed_popup_idx() == .Some(0u64)
     let (nested_px, nested_py) = comp.resolve_popup_parent_origin(1u32, 21u32, 0u32)

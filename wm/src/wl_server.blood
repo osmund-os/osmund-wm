@@ -188,10 +188,11 @@ pub enum WlAction {
     }
     LayerSurfaceCommit { win_id: u32 }
     LayerSurfaceDestroy { win_id: u32 }
-    ScreencopyRequest { client_id: u32, frame_obj_id: u32, buf_id: u32, x: i32, y: i32, w: i32, h: i32 }
+    ScreencopyRequest { client_id: u32, frame_obj_id: u32, buf_id: u32, x: i32, y: i32, w: i32, h: i32, screen: u32 }
     ImageCopyRequest { client_id: u32, frame_obj_id: u32, buf_id: u32 }
     SessionLockAcquire { client_id: u32, lock_obj_id: u32 }
-    SessionLockSurface { client_id: u32, surface_id: u32 }
+    /// `screen` here and below: the id + 1 of the monitor the client named, 0 = none we know.
+    SessionLockSurface { client_id: u32, surface_id: u32, screen: u32 }
     SessionLockUnlock { client_id: u32 }
     ClientDisconnected { client_id: u32 }
     IdleTimerAdd { client_id: u32, obj_id: u32, timeout_ms: u64, respect_inhibit: bool }
@@ -275,7 +276,7 @@ priv enum ObjKind {
     LayerShell
     LayerSurface { surface_id: u32, win_id: u32, layer: u32 }
     ScreencopyMgr { ver: u32 }
-    ScreencopyFrame { x: i32, y: i32, w: i32, h: i32 }
+    ScreencopyFrame { x: i32, y: i32, w: i32, h: i32, screen: u32 }
     FractionalScaleMgr
     FractionalScale { surface_id: u32 }
     Viewporter
@@ -1507,6 +1508,14 @@ priv fn describe_xdg_output(mut c: WlClient, obj: u32, ver: u32, screen: u32, fi
         osmund_wm.wl_wire.push_str_wl(mut c.out_buf, c.screens[i].desc)
         osmund_wm.wl_wire.finish_msg(mut c.out_buf, hd, 4u16)
     }
+}
+
+/// The monitor behind a `wl_output`, as its id + 1, and its size in pixels. (0, the current one's) if there is none.
+priv fn named_screen(c: WlClient, sc: ServerCounters, obj: u32) -> (u32, i32, i32) {
+    if output_screen(c, obj) is .Some(id) {
+        if find_screen(c.screens, id) is .Some(i) { return (id + 1u32, c.screens[i].width, c.screens[i].height) }
+    }
+    (0u32, sc.width, sc.height)
 }
 
 priv fn output_screen(c: WlClient, obj: u32) -> Option<u32> {
@@ -2788,12 +2797,14 @@ priv fn dispatch_xdg_and_ext(
             if opcode == 0u16 {
                 // capture_output(new_id frame, int overlay_cursor, object output)
                 if r.u32(payload) is .Some(fid) {
-                    c.objects.insert(fid, .ScreencopyFrame { x: 0i32, y: 0i32, w: sc.width, h: sc.height })
+                    let _ = r.i32(payload)
+                    let (screen, pw, ph) = named_screen(c, sc, r.u32(payload) ?? 0u32)
+                    c.objects.insert(fid, .ScreencopyFrame { x: 0i32, y: 0i32, w: pw, h: ph, screen: screen })
                     let hb = osmund_wm.wl_wire.begin_msg(mut c.out_buf, fid, 0u16)
                     c.out_buf.push_u32_le(1u32) // XRGB8888
-                    c.out_buf.push_u32_le(sc.width.to_u32())
-                    c.out_buf.push_u32_le(sc.height.to_u32())
-                    c.out_buf.push_u32_le((sc.width * 4i32).to_u32())
+                    c.out_buf.push_u32_le(pw.to_u32())
+                    c.out_buf.push_u32_le(ph.to_u32())
+                    c.out_buf.push_u32_le((pw * 4i32).to_u32())
                     osmund_wm.wl_wire.finish_msg(mut c.out_buf, hb, 0u16)
                     if ver >= 3u32 {
                         let hd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, fid, 6u16) // buffer_done (v3+)
@@ -2804,12 +2815,12 @@ priv fn dispatch_xdg_and_ext(
                 // capture_output_region(new_id frame, int overlay, object output, int x, int y, int w, int h)
                 let .Some(fid) = r.u32(payload) else { return }
                 let _ = r.i32(payload)
-                let _ = r.u32(payload)
-                let rx = std.num.clamp(r.i32(payload) ?? 0i32, 0i32, sc.width)
-                let ry = std.num.clamp(r.i32(payload) ?? 0i32, 0i32, sc.height)
-                let rw = std.num.clamp(r.i32(payload) ?? sc.width, 1i32, std.num.max(sc.width - rx, 1i32))
-                let rh = std.num.clamp(r.i32(payload) ?? sc.height, 1i32, std.num.max(sc.height - ry, 1i32))
-                c.objects.insert(fid, .ScreencopyFrame { x: rx, y: ry, w: rw, h: rh })
+                let (screen, pw, ph) = named_screen(c, sc, r.u32(payload) ?? 0u32)
+                let rx = std.num.clamp(r.i32(payload) ?? 0i32, 0i32, pw)
+                let ry = std.num.clamp(r.i32(payload) ?? 0i32, 0i32, ph)
+                let rw = std.num.clamp(r.i32(payload) ?? pw, 1i32, std.num.max(pw - rx, 1i32))
+                let rh = std.num.clamp(r.i32(payload) ?? ph, 1i32, std.num.max(ph - ry, 1i32))
+                c.objects.insert(fid, .ScreencopyFrame { x: rx, y: ry, w: rw, h: rh, screen: screen })
                 let hb = osmund_wm.wl_wire.begin_msg(mut c.out_buf, fid, 0u16)
                 c.out_buf.push_u32_le(1u32)
                 c.out_buf.push_u32_le(rw.to_u32())
@@ -2825,7 +2836,7 @@ priv fn dispatch_xdg_and_ext(
                 send_delete_id(mut c, obj_id)
             }
         }
-        .ScreencopyFrame { x, y, w, h } => {
+        .ScreencopyFrame { x, y, w, h, screen } => {
             if opcode == 0u16 || opcode == 2u16 {
                 // copy(object buffer) or copy_with_damage(object buffer)
                 if r.u32(payload) is .Some(buf_id) {
@@ -2833,7 +2844,7 @@ priv fn dispatch_xdg_and_ext(
                         client_id: c.id
                         frame_obj_id: obj_id
                         buf_id: buf_id
-                        x: x, y: y, w: w, h: h
+                        x: x, y: y, w: w, h: h, screen: screen
                     })
                 }
             } else if opcode == 1u16 {
@@ -3051,13 +3062,15 @@ priv fn dispatch_xdg_and_ext(
                 let .Some(lsid) = r.u32(payload) else { return }
                 let surf_id = r.u32(payload) ?? 0u32
                 c.objects.insert(lsid, .SessionLockSurface)
+                let (screen, _, _) = named_screen(c, sc, r.u32(payload) ?? 0u32)
+                let (lw, lh) = if find_screen(c.screens, screen - std.num.min(screen, 1u32)) is .Some(i) { c.screens[i].logical() } else { (sc.logical_w().to_u32(), sc.logical_h().to_u32()) }
                 let hc = osmund_wm.wl_wire.begin_msg(mut c.out_buf, lsid, 0u16)
                 c.out_buf.push_u32_le(sc.bump_serial())
-                c.out_buf.push_u32_le(sc.logical_w().to_u32())
-                c.out_buf.push_u32_le(sc.logical_h().to_u32())
+                c.out_buf.push_u32_le(lw)
+                c.out_buf.push_u32_le(lh)
                 osmund_wm.wl_wire.finish_msg(mut c.out_buf, hc, 0u16)
                 if surf_id != 0u32 {
-                    actions.push(.SessionLockSurface { client_id: c.id, surface_id: surf_id })
+                    actions.push(.SessionLockSurface { client_id: c.id, surface_id: surf_id, screen: screen })
                 }
             }
         }
@@ -6750,7 +6763,7 @@ test "Milestones 13-20 protocols: 64 globals, zwp_linux_dmabuf_v1, syncobj, tear
             let _ = dispatch_one_on_client(mut c, mut sc, empty_mimes, mut actions, mut new_win, 16u32, 1u16, b.view_of())
             assert actions.len() == 3u64
             assert actions[0u64] is .SessionLockAcquire { client_id: 5u32, lock_obj_id: 60u32 }
-            assert actions[1u64] is .SessionLockSurface { client_id: 5u32, surface_id: 20u32 }
+            assert actions[1u64] is .SessionLockSurface { client_id: 5u32, surface_id: 20u32, .. }
             assert actions[2u64] is .IdleTimerAdd { client_id: 5u32, obj_id: 62u32, timeout_ms: 5000u64, respect_inhibit: true }
 
             close_client_extra_fds(mut c)
