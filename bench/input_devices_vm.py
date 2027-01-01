@@ -198,6 +198,29 @@ def main() -> int:
         got = during("screen", finger(0, 500, 1000, 4) + SYN + lift(1))
         downs = [e for e in got if e[0] == "down"]
         check("beside it, a touch is where the finger is", len(downs) == 1 and abs(downs[0][5] / 256 - 309) < 4 and abs(downs[0][6] / 256 - 389) < 4, got)
+        # Swipes there, for a phone whose touch still works under a dead picture
+        (s / "listen.py").write_text(
+            "import glob, socket\ns = socket.socket(socket.AF_UNIX)\n"
+            f"s.connect(glob.glob('/run/user/{UID}/hypr/*/.socket2.sock')[0])\n"
+            "f = open('/share/swipes', 'wb', 0)\nwhile d := s.recv(4096):\n    f.write(d)\n"
+        )
+        vm.run("setsid python3 /share/listen.py >/share/listen.err 2>&1 &")
+        vm.wait((s / "swipes").exists, 30, "the event listener")
+        swiped = lambda: [x for x in (s / "swipes").read_text().split() if x.startswith("safeareaswipe>>")]  # noqa: E731
+
+        def swipe(x0: int, y0: int, x1: int, y1: int, tid: int) -> list:
+            return during("screen", finger(0, x0, y0, tid) + SYN + [20] + finger(0, (x0 + x1) // 2, (y0 + y1) // 2) + SYN + [20] + finger(0, x1, y1) + SYN + lift(1))
+
+        swipe(100, 1800, 100, 900, 20)
+        check("with swipes off, one on the broken part does nothing", swiped() == [], swiped())
+        hyprctl(vm, "dispatch safearea_touch * on")
+        got = swipe(100, 1800, 100, 900, 21) + swipe(50, 1000, 240, 1000, 22)
+        check("switched on, up is home and sideways is back", [x.split(">>")[1].split(",")[0] for x in swiped()] == ["home", "back"], (swiped(), (s / "swipes").read_text()[-300:]))
+        check("and no app hears of it", not [e for e in got if e[0] in ("down", "up", "touch_motion")], got)
+        had = len(swiped())
+        during("screen", finger(0, 100, 1000, 23) + SYN + [20] + lift(1))
+        swipe(500, 1800, 500, 900, 24)
+        check("a tap there, or a swipe beside it, is neither", len(swiped()) == had, swiped())
         hyprctl(vm, "dispatch safearea_clear *")
         hyprctl(vm, "dispatch safearea_deadzone * 540 300 200 200")
         settle()

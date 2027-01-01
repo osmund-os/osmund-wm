@@ -97,6 +97,17 @@ pub struct Monitor {
     pub focused: bool
 }
 
+/// Where a finger started and is now, in logical pixels, and when it started.
+@derive(Copy)
+priv struct Swipe {
+    slot: u32
+    x0: i32
+    y0: i32
+    x: i32
+    y: i32
+    since_ms: u32
+}
+
 priv struct AwayMonitor {
     name: str
     x: i32
@@ -262,6 +273,8 @@ pub struct Compositor {
     touch: [TouchPoint; 10]
     pub vt_request: u32             // console to switch to (0 = none); the main loop asks logind
     pub focused_layer: u32          // on-demand layer surface the user clicked (0 = none)
+    /// A finger that went down on the broken part, when swipes there are wanted.
+    swipe: Option<Swipe>
     wheel_steps: i32                // part of a wheel step, in 120ths
     pub drm_handle: i32
     /// Scale of a screen without a `monitor` rule.
@@ -422,6 +435,7 @@ pub fn Compositor.new(
         retry: osmund_wm_core.pipeline.OutputRetryState.new()
         takeover: osmund_wm_core.semantic.TakeoverGate.new()
         damaged: osmund_wm_core.damage_file.ScreenDamage.none()
+        swipe: .None
         damage_due: false
         panel: Vec.new()
         snap_preview: osmund_wm_core.layout_preset.SnapPreviewState.inactive()
@@ -1770,13 +1784,25 @@ pub fn Compositor.handle_backend_event(
         .TouchDown { slot, x, y } => {
             c.notify_user_activity(mut srv, std.perf.now_ns())
             let (lx, ly) = c.norm_to_logical(x, y)
-            if !c.usable(lx, ly) { return }
+            // A swipe is one finger
+            let alone = c.swipe is .None
+            c.swipe = .None
+            if !c.usable(lx, ly) {
+                for i in 0..10u64 { if c.touch[i].pointer || c.touch[i].client != 0u32 { alone = false } }
+                if alone && c.monitors[c.focused_monitor].touch_works && !c.session_lock.is_locked() {
+                    c.swipe = .Some(Swipe { slot: slot, x0: lx, y0: ly, x: lx, y: ly, since_ms: now_ms })
+                }
+                return
+            }
             c.touch_down(mut srv, mut ipc, slot.to_u64(), lx, ly, now_ms)
         }
         .TouchMotion { slot, x, y } => {
             if slot >= 10u32 { return }
             let t = c.touch[slot.to_u64()]
             let (lx, ly) = c.norm_to_logical(x, y)
+            if c.swipe is .Some(w) {
+                if w.slot == slot { c.swipe = .Some(Swipe { slot: slot, x0: w.x0, y0: w.y0, x: lx, y: ly, since_ms: w.since_ms }) }
+            }
             if t.pointer {
                 c.pointer_to_logical(mut srv, mut ipc, lx, ly, now_ms)
             } else if t.client != 0u32 {
@@ -1786,6 +1812,17 @@ pub fn Compositor.handle_backend_event(
         }
         .TouchUp { slot } => {
             if slot >= 10u32 { return }
+            if c.swipe is .Some(w) {
+                if w.slot == slot {
+                    c.swipe = .None
+                    let way = swipe_way(w, now_ms)
+                    if !way.is_empty() && !c.session_lock.is_locked() {
+                        // What it does is up to the shell, which also knows when it must not
+                        ipc.broadcast_event("safeareaswipe>>$way,${c.monitors[c.focused_monitor].name}")
+                        c.log_event("swipe on the broken part: $way")
+                    }
+                }
+            }
             let t = c.touch[slot.to_u64()]
             c.touch[slot.to_u64()] = NO_TOUCH
             if t.pointer {
@@ -1804,6 +1841,7 @@ pub fn Compositor.handle_backend_event(
             }
         }
         .TouchCancel => {
+            c.swipe = .None
             for i in 0..10u64 {
                 let t = c.touch[i]
                 if t.pointer { c.handle_backend_event(mut srv, mut ipc, .PointerButton { button: 272u32, pressed: false }) }
@@ -2021,6 +2059,29 @@ priv fn Compositor.norm_to_logical(c: Compositor, x: i32, y: i32) -> (i32, i32) 
     let m = c.monitors[c.focused_monitor]
     let (w, h) = (unscale_px(m.panel_w, c.output_scale_120()), unscale_px(m.panel_h, c.output_scale_120()))
     (std.num.min(x * w / 65535i32, w - 1i32) - m.good.x0, std.num.min(y * h / 65535i32, h - 1i32) - m.good.y0)
+}
+
+/// `home` for a swipe up, `back` for one sideways, or nothing: too short, too slow, down, or not clearly either.
+priv fn swipe_way(w: Swipe, now_ms: u32) -> str {
+    let (dx, dy) = (w.x - w.x0, w.y - w.y0)
+    let side = if dx < 0i32 { -dx } else { dx }
+    let high = if dy < 0i32 { -dy } else { dy }
+    if now_ms - w.since_ms > 1000u32 || std.num.max(side, high) < 60i32 { return "" }
+    if side >= high * 2i32 { return "back" }
+    if dy < 0i32 && high >= side * 2i32 { return "home" }
+    ""
+}
+
+/// From 200, 900 at 5 s.
+priv fn test_swipe(x: i32, y: i32, now_ms: u32) -> str { swipe_way(Swipe { slot: 0u32, x0: 200i32, y0: 900i32, x: x, y: y, since_ms: 5000u32 }, now_ms) }
+
+test "swipes on a broken part: up is home, sideways is back, and nothing else counts" {
+    assert test_swipe(210i32, 700i32, 5300u32) == "home"
+    assert test_swipe(60i32, 910i32, 5300u32) == "back" && test_swipe(400i32, 880i32, 5300u32) == "back"
+    assert test_swipe(200i32, 1000i32, 5300u32) == ""
+    assert test_swipe(205i32, 905i32, 5050u32) == "" && test_swipe(240i32, 860i32, 5300u32) == ""
+    assert test_swipe(300i32, 800i32, 5300u32) == ""
+    assert test_swipe(210i32, 700i32, 6200u32) == ""
 }
 
 /// Is there a picture at this place of the current monitor? Spots and lines are too small to take anything away.
@@ -5449,6 +5510,14 @@ pub fn Compositor.run_dispatcher(
         let n: [i32; 4] = [0i32; 4]
         for i in 0..4u64 { n[i] = std.num.clamp(std.num.parse_i64(parts[i + 1u64].trim()) ?? 0i64, 0i64, 32767i64).to_i32() }
         c.damaged.add_zone(parts[0u64].trim(), osmund_wm_core.screen_damage.Area.of(n[0u64], n[1u64], n[2u64], n[3u64]))
+        c.refit_all(mut srv, mut ipc)
+        return "ok"
+    }
+    if disp == "safearea_touch" {
+        let parts = arg.split(" ")
+        if parts.len() < 2u64 { return "err: safearea_touch MONITOR on|off" }
+        let v = parts[1u64].trim()
+        c.damaged.set_touch(parts[0u64].trim(), v == "on" || v == "true" || v == "1")
         c.refit_all(mut srv, mut ipc)
         return "ok"
     }
