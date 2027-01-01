@@ -246,8 +246,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path build | Out-Null
           blood check wm_core wm_win wm_mcp
           blood lint wm_core wm_win wm_mcp
-          # One at a time: together they also pick up wm, which only links on Linux
-          blood test wm_core
+          # By name: naming only the package also runs wm's tests, which cannot be linked on Windows
+          blood test wm_core -k osmund_wm_core.
           blood test wm_win
           blood test wm_mcp
           blood build osmund_wm_win.main --release --opt 3 -o build/osmund-wm-win.exe
