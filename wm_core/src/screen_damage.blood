@@ -1,0 +1,438 @@
+/// A screen that is broken in part: from what the user marked, the part to live in and the pieces that stay inside it.
+///
+/// The rules are shared by every OSmund device and described in `core/docs/SCREEN-DAMAGE.md` of osmund-os/osmund. The test
+/// cases below are generated from its `screen-damage-cases.json`.
+namespace osmund_wm_core.screen_damage
+
+/// Smaller than this each way is a spot; thinner than `LINE` right across the screen is a line.
+priv const SPOT: i32 = 48i32
+priv const LINE: i32 = 40i32
+
+/// A rectangle by its edges, in logical pixels. `x1` and `y1` are just outside it.
+@derive(Copy, Eq, Show)
+pub struct Area {
+    pub x0: i32
+    pub y0: i32
+    pub x1: i32
+    pub y1: i32
+}
+
+pub fn Area.of(x: i32, y: i32, w: i32, h: i32) -> Area { Area { x0: x, y0: y, x1: x + w, y1: y + h } }
+
+pub fn Area.w(a: Area) -> i32 { std.num.max(a.x1 - a.x0, 0i32) }
+pub fn Area.h(a: Area) -> i32 { std.num.max(a.y1 - a.y0, 0i32) }
+priv fn Area.size(a: Area) -> i64 { a.w().to_i64() * a.h().to_i64() }
+priv fn Area.fits(a: Area, l: Limits) -> bool { a.w() >= l.min_w && a.h() >= l.min_h }
+pub fn Area.overlaps(a: Area, b: Area) -> bool { a.x1 > b.x0 && a.x0 < b.x1 && a.y1 > b.y0 && a.y0 < b.y1 }
+priv fn Area.touches(a: Area, b: Area) -> bool { a.x1 >= b.x0 && a.x0 <= b.x1 && a.y1 >= b.y0 && a.y0 <= b.y1 }
+
+priv fn Area.within(a: Area, b: Area) -> Area {
+    Area { x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0), x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1) }
+}
+
+/// The smallest part still worth using. With less, the whole screen is used.
+@derive(Copy)
+pub struct Limits {
+    pub min_w: i32
+    pub min_h: i32
+}
+
+pub const DESKTOP: Limits = Limits { min_w: 320i32, min_h: 240i32 }
+pub const PHONE: Limits = Limits { min_w: 320i32, min_h: 400i32 }
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Spot
+    Line
+    Upright
+    Patch       // any larger shape: the only kind that also blocks input
+}
+
+pub fn Kind.name(k: Kind) -> str {
+    match k { .Spot => "spot", .Line => "line", .Upright => "upright", .Patch => "patch" }
+}
+
+/// One broken rectangle inside the good part. A piece made of several has one of these for each.
+@derive(Copy)
+pub struct Kept {
+    pub kind: Kind
+    pub piece: u32
+    pub rect: Area
+    /// The box round the whole piece.
+    pub round: Area
+}
+
+pub struct GoodPart {
+    pub rect: Area
+    pub kept: Vec<Kept>
+    /// Too little was left, so this is the whole screen.
+    pub clamped: bool
+}
+
+/// What is marked on one screen.
+pub struct Damage {
+    pub enabled: bool
+    /// Margins that are broken: left, top, right, bottom.
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+    pub zones: Vec<Area>
+    /// Only the largest part with nothing broken in it, instead of everything that works.
+    pub beside: bool
+    /// The size of the screen when it was marked; 0 = not known.
+    pub marked_w: i32
+    pub marked_h: i32
+}
+
+pub fn Damage.none() -> Damage {
+    Damage { enabled: true, left: 0i32, top: 0i32, right: 0i32, bottom: 0i32, zones: Vec.new(), beside: false, marked_w: 0i32, marked_h: 0i32 }
+}
+
+/// Zones that touch, and the box round them.
+priv struct Piece {
+    kind: Kind
+    round: Area
+    parts: Vec<Area>
+    cut: bool
+}
+
+/// The part of a `w` by `h` screen to live in, and what is broken inside it.
+pub fn Damage.good_part(d: Damage, w: i32, h: i32, limits: Limits) -> GoodPart {
+    let whole = Area.of(0i32, 0i32, w, h)
+    let nothing = d.zones.is_empty() && d.left <= 0i32 && d.top <= 0i32 && d.right <= 0i32 && d.bottom <= 0i32
+    if !d.enabled || nothing || w <= 0i32 || h <= 0i32 { return GoodPart { rect: whole, kept: Vec.new(), clamped: false } }
+    let known = d.marked_w > 0i32 && d.marked_h > 0i32
+    // Turned since: which way is not known here, so neither is where the broken part went
+    if known && d.marked_w != d.marked_h && w != h && (d.marked_w > d.marked_h) != (w > h) {
+        return GoodPart { rect: whole, kept: Vec.new(), clamped: true }
+    }
+    let mw = if known { d.marked_w } else { w }
+    let mh = if known { d.marked_h } else { h }
+    // Outwards, so that rounding never uncovers what is broken
+    let base = Area {
+        x0: std.num.min(scaled(d.left, mw, w, true), w), y0: std.num.min(scaled(d.top, mh, h, true), h)
+        x1: w - std.num.min(scaled(d.right, mw, w, true), w), y1: h - std.num.min(scaled(d.bottom, mh, h, true), h)
+    }
+    let zones: Vec<Area> = Vec.with_capacity(d.zones.len())
+    for i in 0..d.zones.len() {
+        let z = d.zones[i]
+        let s = Area {
+            x0: scaled(z.x0, mw, w, false), y0: scaled(z.y0, mh, h, false)
+            x1: std.num.min(scaled(z.x1, mw, w, true), w), y1: std.num.min(scaled(z.y1, mh, h, true), h)
+        }
+        if s.x1 > s.x0 && s.y1 > s.y0 { zones.push(s) }
+    }
+    if base.fits(limits) {
+        if go_round(base, zones, w, h, d.beside, limits) is .Some(g) { return g }
+    }
+    GoodPart { rect: whole, kept: Vec.new(), clamped: true }
+}
+
+priv fn scaled(v: i32, from: i32, to: i32, up: bool) -> i32 {
+    if from == to || from <= 0i32 { return v }
+    let more = if up { from.to_i64() - 1i64 } else { 0i64 }
+    std.num.min((v.to_i64() * to.to_i64() + more) / from.to_i64(), 1_000_000i64).to_i32()
+}
+
+priv fn pieces(zones: [Area], w: i32, h: i32) -> Vec<Piece> {
+    let all: Vec<Piece> = Vec.new()
+    for i in 0..zones.len() {
+        let z = zones[i]
+        let p = Piece { kind: .Patch, round: z, parts: [z], cut: false }
+        let k = 0u64
+        while k < all.len() {
+            let joined = for q in 0..all[k].parts.len() { if all[k].parts[q].touches(z) { break true } } else { false }
+            if !joined { k += 1u64; continue }
+            let o = all[k].round
+            p.round = Area {
+                x0: std.num.min(p.round.x0, o.x0), y0: std.num.min(p.round.y0, o.y0), x1: std.num.max(p.round.x1, o.x1), y1: std.num.max(p.round.y1, o.y1)
+            }
+            for q in 0..all[k].parts.len() { p.parts.push(all[k].parts[q]) }
+            let _ = try { let _ = all.remove(k)?; true } catch { _ => false }
+        }
+        all.push(move p)
+    }
+    for i in 0..all.len() {
+        let r = all[i].round
+        all[i].kind = if r.w() * 10i32 >= w * 9i32 && r.h() <= LINE { .Line }
+            else if r.h() * 10i32 >= h * 9i32 && r.w() <= LINE { .Upright }
+            else if r.w() <= SPOT && r.h() <= SPOT { .Spot }
+            else { .Patch }
+    }
+    all
+}
+
+/// The order pieces are looked at in, so that the order they were painted in makes no difference.
+priv fn before(a: Area, b: Area) -> bool {
+    if a.y0 != b.y0 { return a.y0 < b.y0 }
+    if a.x0 != b.x0 { return a.x0 < b.x0 }
+    if a.y1 != b.y1 { return a.y1 < b.y1 }
+    a.x1 < b.x1
+}
+
+priv fn go_round(base: Area, zones: [Area], w: i32, h: i32, beside: bool, limits: Limits) -> Option<GoodPart> {
+    let all = pieces(zones, w, h)
+    let order: Vec<u64> = Vec.new()
+    for i in 0..all.len() {
+        let at = 0u64
+        while at < order.len() && !before(all[i].round, all[order[at]].round) { at += 1u64 }
+        insert_at(mut order, at, i)
+    }
+    let gone: Vec<Area> = Vec.new()
+    let large: Vec<Area> = Vec.new()
+    for k in 0..order.len() {
+        let i = order[k]
+        for q in 0..all[i].parts.len() {
+            if beside && all[i].kind != .Spot { gone.push(all[i].parts[q]) }
+            if all[i].kind == .Patch { large.push(all[i].parts[q]) }
+        }
+    }
+    let .Some(best) = largest_clear(base, gone, limits) else { return .None }
+    // Is anything left at all, apart from specks?
+    if !beside && largest_clear(base, large, limits) is .None { return .None }
+
+    // Working screen given up by living in a part instead of in `best` as it is now
+    let broken = without_overlaps(zones)
+    let from = working(best, broken)
+    let cheap: Vec<(i64, u64)> = Vec.new()
+    for k in 0..order.len() {
+        let i = order[k]
+        if beside && all[i].kind != .Spot { continue }
+        let .Some(part) = largest_clear(best, all[i].parts, limits) else { continue }
+        let loss = std.num.max(from - working(part, broken), 0i64)
+        let at = 0u64
+        while at < cheap.len() && cheap[at].0 <= loss { at += 1u64 }
+        insert_cost(mut cheap, at, (loss, i))
+    }
+    // A piece can become cheap once its neighbour has gone, like a spot just above a dead half: look again then
+    for _ in 0..4u32 {
+        let had = gone.len()
+        for k in 0..cheap.len() {
+            let i = cheap[k].1
+            if all[i].cut { continue }
+            let more: Vec<Area> = Vec.with_capacity(gone.len() + all[i].parts.len())
+            for q in 0..gone.len() { more.push(gone[q]) }
+            for q in 0..all[i].parts.len() { more.push(all[i].parts[q]) }
+            let .Some(part) = largest_clear(base, more, limits) else { continue }
+            if std.num.max(from - working(part, broken), 0i64) * 10i64 >= base.size() { continue }
+            best = part
+            gone = move more
+            all[i].cut = true
+        }
+        if gone.len() == had { break }
+    }
+    let kept: Vec<Kept> = Vec.new()
+    let piece = 0u32
+    for k in 0..order.len() {
+        let i = order[k]
+        if all[i].cut || (beside && all[i].kind != .Spot) { continue }
+        let any = false
+        for q in 0..all[i].parts.len() {
+            if !all[i].parts[q].overlaps(best) { continue }
+            any = true
+            kept.push(Kept { kind: all[i].kind, piece: piece, rect: all[i].parts[q], round: all[i].round })
+        }
+        if any { piece += 1u32 }
+    }
+    .Some(GoodPart { rect: best, kept: move kept, clamped: false })
+}
+
+priv fn insert_at(mut v: Vec<u64>, at: u64, x: u64) {
+    v.push(x)
+    let i = v.len() - 1u64
+    while i > at {
+        v[i] = v[i - 1u64]
+        i -= 1u64
+    }
+    v[at] = x
+}
+
+priv fn insert_cost(mut v: Vec<(i64, u64)>, at: u64, x: (i64, u64)) {
+    v.push(x)
+    let i = v.len() - 1u64
+    while i > at {
+        v[i] = v[i - 1u64]
+        i -= 1u64
+    }
+    v[at] = x
+}
+
+priv fn working(part: Area, broken: [Area]) -> i64 {
+    let n = part.size()
+    for i in 0..broken.len() { n -= broken[i].within(part).size() }
+    n
+}
+
+/// Sorted, without duplicates.
+priv fn sorted_edges(move v: Vec<i32>) -> Vec<i32> {
+    std.slice.sort(mut v)
+    let out: Vec<i32> = Vec.with_capacity(v.len())
+    for i in 0..v.len() { if i == 0u64 || v[i] != v[i - 1u64] { out.push(v[i]) } }
+    out
+}
+
+/// The same ground as rectangles that don't overlap, so that areas can be added up.
+priv fn without_overlaps(zones: [Area]) -> Vec<Area> {
+    let ys: Vec<i32> = Vec.new()
+    let xs: Vec<i32> = Vec.new()
+    for i in 0..zones.len() {
+        ys.push(zones[i].y0)
+        ys.push(zones[i].y1)
+        xs.push(zones[i].x0)
+    }
+    ys = sorted_edges(move ys)
+    xs = sorted_edges(move xs)
+    let out: Vec<Area> = Vec.new()
+    for r in 1..std.num.max(ys.len(), 1u64) {
+        let upto = 0i32
+        // Left edges in order; of those that start together, the widest
+        for k in 0..xs.len() {
+            let end = 0i32
+            for i in 0..zones.len() {
+                if zones[i].x0 == xs[k] && zones[i].y0 <= ys[r - 1u64] && zones[i].y1 >= ys[r] { end = std.num.max(end, zones[i].x1) }
+            }
+            if end <= upto { continue }
+            out.push(Area { x0: std.num.max(xs[k], upto), y0: ys[r - 1u64], x1: end, y1: ys[r] })
+            upto = end
+        }
+    }
+    out
+}
+
+/// The largest rectangle in `base` with none of the zones in it, or none when none is big enough to use.
+priv fn largest_clear(base: Area, zones: [Area], limits: Limits) -> Option<Area> {
+    let xs: Vec<i32> = [base.x0, base.x1]
+    let ys: Vec<i32> = [base.y0, base.y1]
+    for i in 0..zones.len() {
+        let z = zones[i]
+        if z.x0 > base.x0 && z.x0 < base.x1 { xs.push(z.x0) }
+        if z.x1 > base.x0 && z.x1 < base.x1 { xs.push(z.x1) }
+        if z.y0 > base.y0 && z.y0 < base.y1 { ys.push(z.y0) }
+        if z.y1 > base.y0 && z.y1 < base.y1 { ys.push(z.y1) }
+    }
+    xs = sorted_edges(move xs)
+    ys = sorted_edges(move ys)
+    if xs.len() < 2u64 || ys.len() < 2u64 { return .None }
+    let cols = xs.len() - 1u64
+    // For each column: where the clear run that reaches this row began
+    let since: Vec<i32> = Vec.filled(cols, base.y0)
+    let best: Option<Area> = .None
+    let best_size = 0i64
+    let open: Vec<(i32, i32)> = Vec.new()
+    for r in 1..ys.len() {
+        let bottom = ys[r]
+        for i in 0..zones.len() {
+            if zones[i].y0 >= bottom || zones[i].y1 <= ys[r - 1u64] { continue }
+            for c in 0..cols { if zones[i].x0 < xs[c + 1u64] && zones[i].x1 > xs[c] { since[c] = bottom } }
+        }
+        // Every rectangle that ends at this row and can't grow sideways
+        open.clear()
+        for c in 0..cols + 1u64 {
+            let x = xs[c]
+            let now = if c < cols { since[c] } else { bottom }
+            let start = x
+            while open.len() > 0u64 && open[open.len() - 1u64].1 < now {
+                let (left, top) = open[open.len() - 1u64]
+                let _ = open.pop() ?? (0i32, 0i32)
+                start = left
+                let a = Area { x0: left, y0: top, x1: x, y1: bottom }
+                if a.fits(limits) && a.size() > best_size {
+                    best = .Some(a)
+                    best_size = a.size()
+                }
+            }
+            if now < bottom && (open.is_empty() || open[open.len() - 1u64].1 > now) { open.push((start, now)) }
+        }
+    }
+    best
+}
+
+/// `want`: x, y, width, height, and 1 if the whole screen had to be used. `kinds`: of the pieces kept, in order.
+priv fn test_case(name: str, w: i32, h: i32, beside: bool, zones: [[i32; 4]], want: [i32; 5], kinds: str) {
+    let d = Damage.none()
+    d.beside = beside
+    for i in 0..zones.len() { d.zones.push(Area.of(zones[i][0u64], zones[i][1u64], zones[i][2u64], zones[i][3u64])) }
+    let g = d.good_part(w, h, if w == 480i32 { PHONE } else { DESKTOP })
+    let got = ""
+    let last = 999u32
+    for i in 0..g.kept.len() {
+        if g.kept[i].piece == last { continue }
+        last = g.kept[i].piece
+        got = if got.is_empty() { g.kept[i].kind.name() } else { "$got ${g.kept[i].kind.name()}" }
+    }
+    let r = g.rect
+    if r != Area.of(want[0u64], want[1u64], want[2u64], want[3u64]) || got != kinds || g.clamped != (want[4u64] == 1i32) {
+        assert "$name: ${r.x0} ${r.y0} ${r.w()} ${r.h()} [$got] ${g.clamped}" == "$name: ${want[0u64]} ${want[1u64]} ${want[2u64]} ${want[3u64]} [$kinds] ${want[4u64] == 1i32}"
+    }
+}
+
+test "screen damage: the cases every OSmund device shares" {
+    let none: [[i32; 4]; 0] = []
+    test_case("nothing marked", 480i32, 1040i32, false, none, [0i32, 0i32, 480i32, 1040i32, 0i32], "")
+    test_case("bottom half", 480i32, 1040i32, false, [[0i32, 520i32, 480i32, 520i32]], [0i32, 0i32, 480i32, 520i32, 0i32], "")
+    test_case("top half", 480i32, 1040i32, false, [[0i32, 0i32, 480i32, 520i32]], [0i32, 520i32, 480i32, 520i32, 0i32], "")
+    test_case("left strip", 480i32, 1040i32, false, [[0i32, 0i32, 100i32, 1040i32]], [100i32, 0i32, 380i32, 1040i32, 0i32], "")
+    test_case("an L of two", 480i32, 1040i32, false, [[0i32, 800i32, 480i32, 240i32], [400i32, 0i32, 80i32, 800i32]], [0i32, 0i32, 400i32, 800i32, 0i32], "")
+    test_case("the order does not matter", 480i32, 1040i32, false, [[400i32, 0i32, 80i32, 800i32], [0i32, 800i32, 480i32, 240i32]], [0i32, 0i32, 400i32, 800i32, 0i32], "")
+    test_case("steps: too much good screen beside them to cut", 480i32, 1040i32, false, [[0i32, 500i32, 200i32, 540i32], [200i32, 700i32, 280i32, 340i32]], [0i32, 0i32, 480i32, 1040i32, 0i32], "patch")
+    test_case("steps, only the good part", 480i32, 1040i32, true, [[0i32, 500i32, 200i32, 540i32], [200i32, 700i32, 280i32, 340i32]], [0i32, 0i32, 480i32, 500i32, 0i32], "")
+    test_case("a spot in the middle is kept", 480i32, 1040i32, false, [[230i32, 510i32, 20i32, 20i32]], [0i32, 0i32, 480i32, 1040i32, 0i32], "spot")
+    test_case("a spot at the bottom edge is cut off", 480i32, 1040i32, false, [[230i32, 1010i32, 20i32, 30i32]], [0i32, 0i32, 480i32, 1010i32, 0i32], "")
+    test_case("small pieces that touch make a big one", 480i32, 1040i32, false, [[100i32, 500i32, 40i32, 40i32], [140i32, 500i32, 40i32, 40i32], [180i32, 500i32, 40i32, 40i32]], [0i32, 0i32, 480i32, 1040i32, 0i32], "patch")
+    test_case("a thin line is kept", 480i32, 1040i32, false, [[0i32, 210i32, 480i32, 8i32]], [0i32, 0i32, 480i32, 1040i32, 0i32], "line")
+    test_case("a thin line, only beside it", 480i32, 1040i32, true, [[0i32, 210i32, 480i32, 8i32]], [0i32, 218i32, 480i32, 822i32, 0i32], "")
+    test_case("a line near the top is cut off", 480i32, 1040i32, false, [[0i32, 30i32, 480i32, 8i32]], [0i32, 38i32, 480i32, 1002i32, 0i32], "")
+    test_case("an upright line is kept", 480i32, 1040i32, false, [[236i32, 0i32, 6i32, 1040i32]], [0i32, 0i32, 480i32, 1040i32, 0i32], "upright")
+    test_case("a line above a dark bottom half", 480i32, 1040i32, false, [[0i32, 210i32, 480i32, 8i32], [0i32, 520i32, 480i32, 520i32]], [0i32, 0i32, 480i32, 520i32, 0i32], "line")
+    test_case("everything marked", 480i32, 1040i32, false, [[0i32, 0i32, 480i32, 1040i32]], [0i32, 0i32, 480i32, 1040i32, 1i32], "")
+    test_case("desktop: left strip", 1536i32, 960i32, false, [[0i32, 0i32, 150i32, 960i32]], [150i32, 0i32, 1386i32, 960i32, 0i32], "")
+    test_case("desktop: a cracked corner stays", 1920i32, 1080i32, false, [[0i32, 0i32, 400i32, 300i32]], [0i32, 0i32, 1920i32, 1080i32, 0i32], "patch")
+    test_case("desktop: a big blot in the middle", 1920i32, 1080i32, false, [[900i32, 400i32, 300i32, 300i32]], [0i32, 0i32, 1920i32, 1080i32, 0i32], "patch")
+    test_case("desktop: a low wide part is enough", 1920i32, 1080i32, false, [[0i32, 300i32, 1920i32, 780i32]], [0i32, 0i32, 1920i32, 300i32, 0i32], "")
+    test_case("desktop: too low to use", 1920i32, 1080i32, false, [[0i32, 200i32, 1920i32, 880i32]], [0i32, 0i32, 1920i32, 1080i32, 1i32], "")
+    test_case("desktop: an upright line on a wide screen", 3440i32, 1440i32, false, [[1700i32, 0i32, 4i32, 1440i32]], [0i32, 0i32, 3440i32, 1440i32, 0i32], "upright")
+    test_case("desktop: only beside an upright line", 3440i32, 1440i32, true, [[1700i32, 0i32, 4i32, 1440i32]], [1704i32, 0i32, 1736i32, 1440i32, 0i32], "")
+    test_case("a spot just above a dead half goes with it", 480i32, 1040i32, false, [[0i32, 520i32, 480i32, 520i32], [200i32, 490i32, 20i32, 20i32]], [0i32, 0i32, 480i32, 490i32, 0i32], "")
+    test_case("only the good part, but spots stay", 480i32, 1040i32, true, [[0i32, 520i32, 480i32, 520i32], [200i32, 200i32, 20i32, 20i32]], [0i32, 0i32, 480i32, 520i32, 0i32], "spot")
+    test_case("desktop: only the good part of a cracked corner", 1920i32, 1080i32, true, [[0i32, 0i32, 400i32, 300i32]], [400i32, 0i32, 1520i32, 1080i32, 0i32], "")
+    test_case("desktop: only the good part beside a blot", 1920i32, 1080i32, true, [[900i32, 400i32, 300i32, 300i32]], [0i32, 0i32, 900i32, 1080i32, 0i32], "")
+    test_case("desktop: a wide dead strip costs nothing healthy", 1920i32, 1080i32, false, [[0i32, 0i32, 600i32, 1080i32]], [600i32, 0i32, 1320i32, 1080i32, 0i32], "")
+    test_case("desktop: a small crack in the corner is cut", 1920i32, 1080i32, false, [[0i32, 0i32, 60i32, 60i32]], [60i32, 0i32, 1860i32, 1080i32, 0i32], "")
+    test_case("desktop: two patches and a dead pixel", 1920i32, 1080i32, false, [[500i32, 300i32, 200i32, 100i32], [1300i32, 600i32, 100i32, 200i32], [960i32, 540i32, 1i32, 1i32]], [0i32, 0i32, 1920i32, 1080i32, 0i32], "patch spot patch")
+    test_case("desktop: a brush stroke is one patch of its own shape", 1920i32, 1080i32, false, [[500i32, 300i32, 60i32, 40i32], [540i32, 340i32, 60i32, 40i32], [580i32, 380i32, 60i32, 40i32]], [0i32, 0i32, 1920i32, 1080i32, 0i32], "patch")
+}
+
+test "screen damage: marks follow a change of scale, a turned screen is used whole, and margins count as broken" {
+    let d = Damage.none()
+    d.zones.push(Area.of(0i32, 0i32, 150i32, 960i32))
+    d.marked_w = 1536i32
+    d.marked_h = 960i32
+    // 1536 to 1920: 150 becomes 187.5, rounded outwards
+    assert d.good_part(1920i32, 1200i32, DESKTOP).rect == Area.of(188i32, 0i32, 1732i32, 1200i32)
+    let turned = d.good_part(960i32, 1536i32, DESKTOP)
+    assert turned.clamped && turned.rect == Area.of(0i32, 0i32, 960i32, 1536i32)
+    d.enabled = false
+    assert d.good_part(1536i32, 960i32, DESKTOP).rect == Area.of(0i32, 0i32, 1536i32, 960i32)
+    let m = Damage.none()
+    m.left = 100i32
+    m.bottom = 60i32
+    assert m.good_part(1536i32, 960i32, DESKTOP).rect == Area.of(100i32, 0i32, 1436i32, 900i32)
+}
+
+test "screen damage: hundreds of marks are worked out in well under a second" {
+    // A speckled screen: 256 separate spots
+    let d = Damage.none()
+    for i in 0..256i32 { d.zones.push(Area.of(30i32 + i % 16i32 * 115i32, 20i32 + i / 16i32 * 65i32, 12i32, 9i32)) }
+    let t = std.perf.now_ns()
+    let g = d.good_part(1920i32, 1080i32, DESKTOP)
+    let ms = (std.perf.now_ns() - t) / 1_000_000u64
+    assert !g.clamped && g.kept.len() > 200u64
+    assert ms < 1000u64
+}
+
+test "screen damage: a corner is cut off just below a tenth of the screen, and stays just above" {
+    // Giving up 150 columns loses 6.7% that works; 250 columns lose 10.01%
+    test_case("below", 1920i32, 1080i32, false, [[0i32, 0i32, 150i32, 150i32]], [150i32, 0i32, 1770i32, 1080i32, 0i32], "")
+    test_case("above", 1920i32, 1080i32, false, [[0i32, 0i32, 250i32, 250i32]], [0i32, 0i32, 1920i32, 1080i32, 0i32], "patch")
+}
