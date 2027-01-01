@@ -82,6 +82,7 @@ jobs:
           python3 bench/monitors_e2e.py build/osmund-wm software
           python3 bench/pointer_monitors_e2e.py
           python3 bench/fullscreen_e2e.py
+          python3 bench/ctl_e2e.py
           python3 bench/screen_damage_e2e.py
           python3 bench/screen_damage_e2e.py build/osmund-wm software
           python3 bench/text_input_e2e.py
@@ -168,6 +169,7 @@ jobs:
           python3 bench/monitors_e2e.py build/osmund-wm
           python3 bench/pointer_monitors_e2e.py build/osmund-wm
           python3 bench/fullscreen_e2e.py build/osmund-wm
+          python3 bench/ctl_e2e.py build/osmund-wm
           python3 bench/screen_damage_e2e.py build/osmund-wm
           python3 bench/input_e2e.py build/osmund-wm
           python3 bench/text_input_e2e.py build/osmund-wm
@@ -216,6 +218,9 @@ jobs:
       - name: Install Bloodlang v0.0.26 for Windows (SHA-256 verified)
         shell: pwsh
         run: |
+          # PowerShell carries on after a failed program unless told not to
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $dir = "$env:LOCALAPPDATA\blood-0.0.26"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           Set-Location $dir
@@ -235,12 +240,18 @@ jobs:
       - name: Check, lint, test, and build native Windows Win32 WM + MCP
         shell: pwsh
         run: |
+          # PowerShell carries on after a failed program unless told not to
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           blood --version
           clang --version
           New-Item -ItemType Directory -Force -Path build | Out-Null
           blood check wm_core wm_win wm_mcp
           blood lint wm_core wm_win wm_mcp
-          blood test wm_core wm_win wm_mcp
+          # By name: naming only the package also runs wm's tests, which cannot be linked on Windows
+          blood test wm_core -k osmund_wm_core.
+          blood test wm_win
+          blood test wm_mcp
           blood build osmund_wm_win.main --release --opt 3 -o build/osmund-wm-win.exe
           blood build osmund_wm_win.main --release --opt z -o build/osmund-wm-win-optz.exe
           blood build osmund_wm_mcp.main --release --opt 3 -o build/osmund-wm-mcp.exe
@@ -249,6 +260,9 @@ jobs:
       - name: Benchmark Windows (Idle CPU, RAM, Startup, Layout, AVX2) & Win32/MCP E2E
         shell: pwsh
         run: |
+          # PowerShell carries on after a failed program unless told not to
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           python bench/run_windows_benchmark.py
           python -c "import json; d = json.load(open('build/windows-benchmark-results.json')); assert d['idle_cpu']['idle_cpu_pct'] < 2.0, d['idle_cpu']; assert d['live_dry_run_and_mcp']['batch_all_ok']; assert d['live_dry_run_and_mcp']['monitors_count'] >= 1; m = d['live_dry_run_and_mcp']['mcp']; assert m['rc'] == 0 and m['default_off_ok'] and m['tool_count'] == 37 and m['resource_count'] == 11 and m['monitors_ok'] and m['batch_ok'] and m['ai_diagnostics_ok'], m; print('ALL WINDOWS CI E2E & PERF GATES PASSED')"
 

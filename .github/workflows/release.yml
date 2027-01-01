@@ -55,6 +55,9 @@ jobs:
       - name: Install Bloodlang v0.0.26
         shell: pwsh
         run: |
+          # PowerShell carries on after a failed program unless told not to
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $dir = "$env:LOCALAPPDATA\blood-0.0.26"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           Set-Location $dir
@@ -70,6 +73,9 @@ jobs:
       - name: Build Windows Release Zip
         shell: pwsh
         run: |
+          # PowerShell carries on after a failed program unless told not to
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force -Path build, dist | Out-Null
           blood build osmund_wm_win.main --release --opt 3 -o build/osmund-wm-win.exe
           blood build osmund_wm_win.main --release --opt z -o build/osmund-wm-win-optz.exe
