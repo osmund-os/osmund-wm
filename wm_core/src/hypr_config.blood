@@ -547,10 +547,15 @@ pub fn parse_config_text(mut cfg: HyprConfig, text: str, home: str, mut pending_
     let in_layerrule = false
     let cur_layerrule = LayerRule.empty()
 
+    // Written for Hyprland by the damaged-screen tool. We cut the screen ourselves, and would count it twice.
+    let for_hyprland = false
     let lines = text.lines()
     for i in 0..lines.len() {
         let (body, comment) = split_comment(lines[i])
-        if body.is_empty() { continue }
+        if body.is_empty() {
+            if lines[i].contains("BEGIN OSMUND SAFE-AREA") { for_hyprland = true } else if lines[i].contains("END OSMUND SAFE-AREA") { for_hyprland = false }
+            continue
+        }
 
         if body.ends_with("{") {
             let name = body[0u64..body.len() - 1u64].trim()
@@ -660,6 +665,7 @@ pub fn parse_config_text(mut cfg: HyprConfig, text: str, home: str, mut pending_
         }
         if key == "monitor" {
             if parse_added_reserved(val) is .Some(r) {
+                if for_hyprland { continue }
                 // Replaces what was added to that monitor before
                 let i = 0u64
                 while i < cfg.added_reserved.len() {
