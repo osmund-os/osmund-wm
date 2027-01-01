@@ -255,11 +255,25 @@ uint64_t osw_win_app_windows(uint64_t *out, size_t len) {
     return ctx.count;
 }
 
-/* 0: gone, 1: open, 2: open and minimised */
+/* 0: gone, 1: hidden, 2: visible, 3: minimised */
 uint32_t osw_win_window_state(uint64_t hwnd_raw) {
     HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
     if (!IsWindow(hwnd)) return 0u;
-    return IsIconic(hwnd) ? 2u : 1u;
+    if (!IsWindowVisible(hwnd)) return 1u;
+    return IsIconic(hwnd) ? 3u : 2u;
+}
+
+/* Explorer tells Windows to keep minimised windows out of sight. Without it each becomes a small title bar in a corner
+ * of the desktop. Their icons in the dock bring them back. Only for this session: nothing is written to the user's
+ * settings. */
+void osw_win_hide_minimized(void) {
+    MINIMIZEDMETRICS mm;
+    memset(&mm, 0, sizeof(mm));
+    mm.cbSize = sizeof(mm);
+    if (!SystemParametersInfoW(SPI_GETMINIMIZEDMETRICS, sizeof(mm), &mm, 0)) return;
+    mm.iArrange |= ARW_HIDE;
+    SystemParametersInfoW(SPI_SETMINIMIZEDMETRICS, sizeof(mm), &mm, 0);
+    ArrangeIconicWindows(GetDesktopWindow()); /* those that lie about already */
 }
 
 uint32_t osw_win_window_pid(uint64_t hwnd_raw) {
@@ -513,7 +527,7 @@ void osw_win_ipc_close(int64_t sock) {
  * dropped: the pipe is not a way to the other commands. Only the signed-in user can write to it (the default
  * protection), and no other computer. */
 
-#define SHELL_PIPE L"\\\\.\\pipe\\obuntu-win-wm"
+static wchar_t g_shell_pipe[96] = L"\\\\.\\pipe\\";
 static uint16_t g_ipc_port = 0;
 
 static void pass_on(HANDLE pipe) {
@@ -555,11 +569,20 @@ static DWORD WINAPI shell_pipe_thread(LPVOID pipe_raw) {
     }
 }
 
-/* 1 when it listens. 0 when another window manager already has the pipe. */
-uint32_t osw_win_serve_shell(uint16_t ipc_port) {
+/* 1 when it listens. 0 when another window manager already has the pipe, or the name is no plain one: letters, digits,
+ * '-', '_' and '.' only, so it can't be a pipe of another computer. */
+uint32_t osw_win_serve_shell(uint16_t ipc_port, const uint8_t *name, size_t len) {
+    const size_t at = wcslen(g_shell_pipe);
+    if (!name || len == 0u || at + len >= sizeof(g_shell_pipe) / sizeof(g_shell_pipe[0])) return 0u;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t ch = name[i];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.')) return 0u;
+    }
+    for (size_t i = 0; i < len; i++) g_shell_pipe[at + i] = (wchar_t)name[i];
+    g_shell_pipe[at + len] = L'\0';
     g_ipc_port = ipc_port;
     for (int i = 0; i < 2; i++) {
-        HANDLE pipe = CreateNamedPipeW(SHELL_PIPE, PIPE_ACCESS_DUPLEX | (i == 0 ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
+        HANDLE pipe = CreateNamedPipeW(g_shell_pipe, PIPE_ACCESS_DUPLEX | (i == 0 ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
                                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                                        2, 16384, 8192, 0, NULL);
         if (pipe == INVALID_HANDLE_VALUE) return i > 0 ? 1u : 0u;

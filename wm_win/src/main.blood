@@ -31,10 +31,11 @@ pub extern service Win32Platform {
     ) = "osw_win_get_window_meta"
     fn app_windows(mut hwnds: [u64]) -> u64 = "osw_win_app_windows"
     fn window_state(hwnd: u64) -> u32 = "osw_win_window_state"
+    fn hide_minimized() = "osw_win_hide_minimized"
     fn window_pid(hwnd: u64) -> u32 = "osw_win_window_pid"
     fn window_program(hwnd: u64, mut buf: [u8]) -> u64 = "osw_win_window_program"
     fn minimize_window(hwnd: u64) = "osw_win_minimize_window"
-    fn serve_shell(ipc_port: u16) -> u32 = "osw_win_serve_shell"
+    fn serve_shell(ipc_port: u16, pipe: [u8]) -> u32 = "osw_win_serve_shell"
     fn get_foreground() -> u64 = "osw_win_get_foreground"
     fn focus_window(hwnd: u64) = "osw_win_focus_window"
     fn close_window(hwnd: u64) = "osw_win_close_window"
@@ -62,6 +63,12 @@ pub extern service Win32Platform {
 }
 
 priv const WS_COUNT: u64 = 16u64
+
+// What `window_state` says
+priv const WIN_GONE: u32 = 0u32
+priv const WIN_HIDDEN: u32 = 1u32
+priv const WIN_VISIBLE: u32 = 2u32
+priv const WIN_MINIMIZED: u32 = 3u32
 
 priv struct WinMonitor {
     id: u32
@@ -264,7 +271,8 @@ priv fn WinCompositor.sync_live_windows(mut c: WinCompositor) needs { Win32Platf
     let cbuf: [u8; 128] = [0u8; 128]
     let work = c.primary_work_area()
     let wi = c.ws_idx()
-    let changed = false
+    let changed = c.forget_closed_windows()
+    if c.follow_minimized() { changed = true }
 
     // Add newly discovered visible Win32 windows
     for i in 0..count {
@@ -344,6 +352,79 @@ priv fn WinCompositor.sync_live_windows(mut c: WinCompositor) needs { Win32Platf
     if changed { c.recompute_and_apply() }
 }
 
+/// Drops windows that were closed, or that their app hid (to the tray, say), so they stop holding a tile.
+/// Windows this WM hid itself, on another workspace, stay.
+priv fn WinCompositor.forget_closed_windows(mut c: WinCompositor) -> bool needs { Win32Platform } {
+    if c.dry_run { return false }
+    let any = false
+    let i = c.windows.len()
+    while i > 0u64 {
+        i -= 1u64
+        let w = c.windows[i]
+        let st = Win32Platform.window_state(w.hwnd)
+        if st == WIN_GONE || (st == WIN_HIDDEN && !w.hidden_by_wm) {
+            c.forget_window(i)
+            any = true
+        }
+    }
+    any
+}
+
+priv fn WinCompositor.forget_window(mut c: WinCompositor, mi: u64) needs { Win32Platform } {
+    let wid = c.windows[mi].win_id
+    let gid = c.windows[mi].group_id
+    c.leave_tiles(wid)
+    for ws in 0..WS_COUNT {
+        if c.ws_focused[ws] == wid { c.ws_focused[ws] = 0u32 }
+    }
+    if c.focused_win == wid { c.focused_win = 0u32 }
+    if gid != 0u32 {
+        for gi in 0..c.groups.len() {
+            if c.groups[gi].id != gid { continue }
+            let _ = c.groups[gi].remove_member(wid)
+            if c.groups[gi].members.is_empty() {
+                let _ = try { let _ = c.groups.remove(gi)?; true } catch { _ => false }
+            }
+            break
+        }
+    }
+    let _ = try { let _ = c.windows.remove(mi)?; true } catch { _ => false }
+}
+
+priv fn WinCompositor.leave_tiles(mut c: WinCompositor, wid: u32) {
+    for ws in 0..WS_COUNT {
+        let _ = c.ws_trees[ws].remove_window(wid)
+        let _ = c.ws_masters[ws].remove_window(wid)
+    }
+}
+
+/// A minimised window gives its tile to the others, and gets one when it comes back.
+priv fn WinCompositor.follow_minimized(mut c: WinCompositor) -> bool needs { Win32Platform } {
+    if c.dry_run { return false }
+    let any = false
+    for i in 0..c.windows.len() {
+        if c.windows[i].hidden_by_wm { continue }
+        if c.now_minimized(i, Win32Platform.window_state(c.windows[i].hwnd) == WIN_MINIMIZED) { any = true }
+    }
+    any
+}
+
+priv fn WinCompositor.now_minimized(mut c: WinCompositor, mi: u64, away: bool) -> bool {
+    if c.windows[mi].minimized == away { return false }
+    c.windows[mi].minimized = away
+    let wid = c.windows[mi].win_id
+    let ws = c.windows[mi].workspace.to_u64()
+    if away {
+        c.leave_tiles(wid)
+        if c.focused_win == wid { c.focused_win = 0u32 }
+        if c.ws_focused[ws] == wid { c.ws_focused[ws] = 0u32 }
+    } else if !c.windows[mi].floating {
+        let _ = c.ws_trees[ws].insert_window(wid, c.ws_focused[ws], c.primary_work_area())
+        c.ws_masters[ws].insert_window(wid)
+    }
+    true
+}
+
 priv fn WinCompositor.recompute_and_apply(mut c: WinCompositor) needs { Win32Platform } {
     let t0 = std.perf.now_ns()
     let work = c.primary_work_area()
@@ -369,7 +450,9 @@ priv fn WinCompositor.recompute_and_apply(mut c: WinCompositor) needs { Win32Pla
     for i in 0..c.windows.len() {
         let on_ws = !c.windows[i].minimized && (c.windows[i].workspace == cur_ws || c.windows[i].pinned)
         if !on_ws {
-            if !c.windows[i].hidden_by_wm {
+            // Windows keeps what somebody minimised out of sight itself
+            let away = c.windows[i].minimized && Win32Platform.window_state(c.windows[i].hwnd) == WIN_MINIMIZED
+            if !c.windows[i].hidden_by_wm && !away {
                 Win32Platform.show_window(c.windows[i].hwnd, 0u32)
                 c.windows[i].hidden_by_wm = true
             }
@@ -483,10 +566,10 @@ priv fn WinCompositor.open_windows(c: WinCompositor) -> Vec<ShellWin> needs { Wi
     let hwnds: [u64; 128] = [0u64; 128]
     let count = Win32Platform.app_windows(mut hwnds)
     let out: Vec<ShellWin> = Vec.new()
-    for i in 0..count { out.push(look_at(hwnds[i], Win32Platform.window_state(hwnds[i]) == 2u32)) }
+    for i in 0..count { out.push(look_at(hwnds[i], Win32Platform.window_state(hwnds[i]) == WIN_MINIMIZED)) }
     for i in 0..c.windows.len() {
         let w = c.windows[i]
-        if !w.hidden_by_wm || Win32Platform.window_state(w.hwnd) == 0u32 { continue }
+        if !w.hidden_by_wm || Win32Platform.window_state(w.hwnd) == WIN_GONE { continue }
         let known = false
         for k in 0..count { if hwnds[k] == w.hwnd { known = true } }
         if !known { out.push(look_at(w.hwnd, w.minimized)) }
@@ -573,7 +656,7 @@ priv fn WinCompositor.answer_shell(mut c: WinCompositor, line: str) -> str needs
             c.focused_win = id
             c.ws_focused[ws.to_u64()] = id
             c.mods.on_focus(id)
-            c.windows[mi].minimized = false
+            let _ = c.now_minimized(mi, false)
             c.recompute_and_apply()
         }
         if !c.dry_run { Win32Platform.focus_window(hwnd) }
@@ -1472,6 +1555,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let theme = osmund_wm_core.theme.ThemeKind.AdmiraltyDark
     let cfg_path = ""
     let port: u16 = 0u16
+    let shell_pipe = "osmund-wm"       // where the shell asks for windows; the supervisor says so if it is another
     let dry_run = false
     let oneshot = false
     let enable_mcp = false
@@ -1488,6 +1572,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         } else if a == "--config" && i + 1u64 < args.len() {
             i += 1u64
             cfg_path = args[i].clone()
+        } else if a == "--shell-pipe" && i + 1u64 < args.len() {
+            i += 1u64
+            shell_pipe = args[i].clone()
         } else if a == "--port" && i + 1u64 < args.len() {
             i += 1u64
             port = (std.num.parse_u64(args[i]) ?? 0u64).to_u16()
@@ -1539,8 +1626,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         let bound_port: u16 = 0u16
         let listen_sock = Win32Platform.ipc_listen(port, mut bound_port)
         // A second window manager, or a trial run, must not answer for the one in charge
+        if !dry_run { Win32Platform.hide_minimized() }
         if !dry_run && listen_sock >= 0i64 {
-            if Win32Platform.serve_shell(bound_port) == 0u32 {
+            let pipe_raw: [u8] = shell_pipe
+            if Win32Platform.serve_shell(bound_port, pipe_raw) == 0u32 {
                 std.sys.Stdio.eprintln("osmund-wm: another window manager answers the shell already")
             }
         }
@@ -2045,6 +2134,13 @@ test "The dock hears of every open app: its program, minimised or not, and where
             assert comp.handle_ipc("{\"cmd\":\"focus_window\",\"hwnd\":99}").contains("\"ok\"")
             assert comp.active_ws == 3u32 && comp.focused_win == 2u32
             assert comp.handle_ipc("{\"cmd\":\"focus_workspace\",\"workspace\":2}").contains("\"ok\"") && comp.active_ws == 2u32
+            // A minimised window gives up its tile and its focus, and gets a tile again
+            comp.windows[0u64].floating = false
+            let _ = comp.ws_trees[1u64].insert_window(1u32, 0u32, comp.primary_work_area())
+            comp.focused_win = 1u32
+            assert comp.now_minimized(0u64, true) && comp.ws_trees[1u64].window_count == 0u32 && comp.focused_win == 0u32
+            assert !comp.now_minimized(0u64, true)
+            assert comp.now_minimized(0u64, false) && comp.ws_trees[1u64].window_count == 1u32
             assert comp.handle_ipc("{\"cmd\":\"exec\",\"arg\":\"calc\"}").contains("\"error\"")
             }
         }
