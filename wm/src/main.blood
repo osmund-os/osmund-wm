@@ -538,10 +538,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
             comp.publish_screens(mut srv)
             if disp.kind == .DrmKms { comp.match_outputs(mut srv, mut ipc, disp.outputs) }
             if comp.config_path == "auto" {
-                comp.safe_areas = osmund_wm_core.safe_area.load_safe_areas(comp.home_dir)
+                if !comp.damaged.load(comp.home_dir) { std.sys.Stdio.eprintln("osmund-wm: display-safe-areas.json can't be read, so the whole screen is used") }
                 comp.set_morphglass_config(osmund_wm_core.morphglass.load_morphglass_config(comp.home_dir))
-                if comp.safe_areas.monitors.len() > 0u64 { comp.recompute_layers() }
             }
+            comp.refit_all(mut srv, mut ipc)
             if osmund_wm.compositor.should_run_exec_once(cli.run_exec_once, disp.kind) {
                 comp.run_exec_once_list()
             } else if cli.run_exec_once {
@@ -575,6 +575,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 let anim_active = comp.tick_animations()
                 let now_ns = std.perf.now_ns()
                 comp.tick_idle(mut srv, now_ns)
+                comp.tick_damage(mut srv, mut ipc, now_ns)
                 let retry_rem = comp.retry.remaining_backoff_ns(now_ns)
                 let timeout_opt = osmund_wm_core.pipeline.PresentGate.poll_timeout_ns(
                     osmund_wm_core.pipeline.PollDemand {
@@ -600,6 +601,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                         }
                     }
                     if min_rem_ns > 0u64 { timeout_opt = .Some(min_rem_ns) }
+                }
+                if comp.damaged.runs_out_in(now_ns) is .Some(left) {
+                    if timeout_opt is .Some(t) { if left < t { timeout_opt = .Some(left) } } else { timeout_opt = .Some(left) }
                 }
                 let ready_n = try { std.sys.Poll.wait(mut poller, mut events, timeout_opt)? } catch { _ => 0u64 }
 
@@ -725,6 +729,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 }
 
                 if disp.rescan_screens() { comp.match_outputs(mut srv, mut ipc, disp.outputs) }
+                comp.settle_pointer(mut srv, mut ipc)
                 for mi in 0..comp.monitors.len() {
                     if comp.monitors[mi].drm_handle < 0i32 { continue }
                     if !disp.switch_output(comp.monitors[mi].drm_handle, comp.monitors[mi].dpms) {
@@ -749,7 +754,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                             if current && comp.direct_scanout_active { continue }
                             let (w, h) = (comp.monitors[mi].width, comp.monitors[mi].height)
                             let handle = comp.monitors[mi].drm_handle
-                            let outcome = if current { disp.present(handle, comp.fb, w, h) } else { disp.present(handle, comp.monitors[mi].fb, w, h) }
+                            let damaged = comp.needs_panel(mi)
+                            if damaged { comp.draw_panel(mi) }
+                            let outcome = if damaged { disp.present(handle, comp.panel, comp.monitors[mi].panel_w, comp.monitors[mi].panel_h) } else if current { disp.present(handle, comp.fb, w, h) } else { disp.present(handle, comp.monitors[mi].fb, w, h) }
                             comp.retry.record(outcome, pnow)
                         }
                     }

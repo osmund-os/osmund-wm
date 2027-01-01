@@ -74,6 +74,20 @@ pub struct Monitor {
     pub drawn: bool
     /// The real screen it is on, -1 for a virtual one.
     pub drm_handle: i32
+    /// The whole panel, in pixels. `width` and `height` are its good part, which is all of it unless the screen is damaged.
+    pub panel_w: i32
+    pub panel_h: i32
+    /// The good part, in logical pixels of the panel, and where it starts in pixels.
+    good: osmund_wm_core.screen_damage.Area
+    cut_x: i32
+    cut_y: i32
+    /// Broken pieces inside the good part, in logical pixels from its top left.
+    kept: Vec<osmund_wm_core.screen_damage.Kept>
+    /// The screen is damaged and already cut, so that panels must not keep clear of anything themselves.
+    marked: bool
+    clamped: bool
+    mask: bool
+    touch_works: bool
     pub reserved_l: i32
     pub reserved_t: i32
     pub reserved_r: i32
@@ -233,7 +247,11 @@ pub struct Compositor {
     pub pipelines: osmund_wm_core.pipeline.SharedPipelineCache
     pub retry: osmund_wm_core.pipeline.OutputRetryState
     pub takeover: osmund_wm_core.semantic.TakeoverGate
-    pub safe_areas: osmund_wm_core.safe_area.SafeAreaConfig
+    pub damaged: osmund_wm_core.damage_file.ScreenDamage
+    /// The damaged screens have to be looked at again at the next chance.
+    damage_due: bool
+    /// A whole panel's picture, for a damaged screen: black, the good part, and black pieces on top.
+    pub panel: Vec<u32>
     pub snap_preview: osmund_wm_core.layout_preset.SnapPreviewState
     pub morphglass: osmund_wm_core.morphglass.MorphGlassEngine
     pub morph_drag: osmund_wm_core.morphglass.MorphDrag
@@ -341,6 +359,8 @@ pub fn Compositor.new(
         stale: true
         drawn: false
         drm_handle: -1i32
+        panel_w: 0i32, panel_h: 0i32, good: osmund_wm_core.screen_damage.Area.of(0i32, 0i32, 0i32, 0i32), cut_x: 0i32, cut_y: 0i32
+        kept: Vec.new(), marked: false, clamped: false, mask: true, touch_works: false
         reserved_l: 0i32
         reserved_t: 0i32
         reserved_r: 0i32
@@ -401,7 +421,9 @@ pub fn Compositor.new(
         pipelines: osmund_wm_core.pipeline.SharedPipelineCache.new()
         retry: osmund_wm_core.pipeline.OutputRetryState.new()
         takeover: osmund_wm_core.semantic.TakeoverGate.new()
-        safe_areas: osmund_wm_core.safe_area.SafeAreaConfig.empty()
+        damaged: osmund_wm_core.damage_file.ScreenDamage.none()
+        damage_due: false
+        panel: Vec.new()
         snap_preview: osmund_wm_core.layout_preset.SnapPreviewState.inactive()
         morphglass: osmund_wm_core.morphglass.MorphGlassEngine.default_engine()
         morph_drag: osmund_wm_core.morphglass.MorphDrag.free()
@@ -470,6 +492,8 @@ pub fn Compositor.add_virtual_outputs(mut c: Compositor, total_count: u32) {
             stale: true
             drawn: false
             drm_handle: -1i32
+            panel_w: 0i32, panel_h: 0i32, good: osmund_wm_core.screen_damage.Area.of(0i32, 0i32, 0i32, 0i32), cut_x: 0i32, cut_y: 0i32
+            kept: Vec.new(), marked: false, clamped: false, mask: true, touch_works: false
             reserved_l: 0i32
             reserved_t: 0i32
             reserved_r: 0i32
@@ -503,6 +527,10 @@ priv fn Compositor.sync_session_lock_flags(
     let changed = c.session_locked != locked
     c.session_locked = locked
     srv.session_locked = locked
+    if locked && changed {
+        c.damaged.end_whole()
+        c.damage_due = true
+    }
     c.takeover.set_session_locked(locked)
     if changed { srv.broadcast_lock_notification(locked) }
 }
@@ -574,26 +602,15 @@ pub fn Compositor.set_screen(
     let old = c.monitors[idx].name.clone()
     let (lw, lh) = (c.logical_width(), c.logical_height())
     let scale = scale_for(c.config.monitors, name, c.default_scale_120)
-    c.width = width
-    c.height = height
     c.monitors[idx].name = name.clone()
-    c.monitors[idx].width = width
-    c.monitors[idx].height = height
+    c.monitors[idx].panel_w = width
+    c.monitors[idx].panel_h = height
     c.monitors[idx].refresh_mhz = refresh_mhz
     c.monitors[idx].scale_120 = scale
+    let _ = c.fit(idx)
     c.publish_screens(mut srv)
     let (nw, nh) = (c.logical_width(), c.logical_height())
-    // Floating windows keep their place relative to the screen, and stay reachable on a smaller one
-    for i in 0..c.windows.len() {
-        if c.windows[i].monitor_id != c.monitors[idx].id { continue }
-        let r = c.windows[i].float_rect
-        if r.w <= 0i32 || r.h <= 0i32 { continue }
-        let w = std.num.min(r.w, nw)
-        let h = std.num.min(r.h, nh)
-        let x = moved_along(r.x, r.w, lw, w, nw)
-        let y = moved_along(r.y, r.h, lh, h, nh)
-        c.windows[i].float_rect = osmund_wm_core.layout.Rect { x: x, y: y, w: w, h: h }
-    }
+    c.keep_reachable(idx, lw, lh, nw, nh)
     c.input.cursor_x = std.num.clamp(c.input.cursor_x, 0i32, nw - 1i32)
     c.input.cursor_y = std.num.clamp(c.input.cursor_y, 0i32, nh - 1i32)
     c.recompute_layers()
@@ -856,12 +873,7 @@ pub fn Compositor.rect_to_phys(c: Compositor, r: osmund_wm_core.layout.Rect) -> 
 
 pub fn Compositor.work_area(c: Compositor) -> osmund_wm_core.layout.Rect {
     let m = c.monitors[c.focused_monitor]
-    let ins = c.safe_areas.insets_for(m.name)
-    let sr = osmund_wm_core.safe_area.safe_rect_for(
-        unscale_px(m.width, m.scale_120),
-        unscale_px(m.height, m.scale_120),
-        ins,
-    )
+    let sr = osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: unscale_px(m.width, m.scale_120), h: unscale_px(m.height, m.scale_120) }
     let eff_t = std.num.max(m.reserved_t, c.config.layout_bar_top)
     let eff_b = std.num.max(m.reserved_b, c.config.layout_bar_bottom)
     let eff_l = std.num.max(m.reserved_l, c.config.layout_bar_left)
@@ -1131,8 +1143,7 @@ priv fn Compositor.place_layers_on(mut c: Compositor, m: u64) {
     let mon = c.monitors[m]
     let (pw, ph) = if m == c.focused_monitor { (c.width, c.height) } else { (mon.width, mon.height) }
     let screen = osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: unscale_px(pw, mon.scale_120), h: unscale_px(ph, mon.scale_120) }
-    let safe = osmund_wm_core.safe_area.safe_rect_for(screen.w, screen.h, c.safe_areas.insets_for(mon.name))
-    let free = safe
+    let free = screen
     // `addreserved`: panels stay out of it too, as on Hyprland. What is left of it counts as reserved below.
     for i in 0..c.config.added_reserved.len() {
         let a = c.config.added_reserved[i]
@@ -1170,10 +1181,10 @@ priv fn Compositor.place_layers_on(mut c: Compositor, m: u64) {
             }
         }
     }
-    c.monitors[m].reserved_l = free.x - safe.x
-    c.monitors[m].reserved_t = free.y - safe.y
-    c.monitors[m].reserved_r = safe.x + safe.w - free.x - free.w
-    c.monitors[m].reserved_b = safe.y + safe.h - free.y - free.h
+    c.monitors[m].reserved_l = free.x - screen.x
+    c.monitors[m].reserved_t = free.y - screen.y
+    c.monitors[m].reserved_r = screen.x + screen.w - free.x - free.w
+    c.monitors[m].reserved_b = screen.y + screen.h - free.y - free.h
 }
 
 /// The edge a panel reserves space at (1 top, 2 bottom, 4 left, 8 right), or 0. Only panels on one edge, or spanning it,
@@ -1726,7 +1737,8 @@ pub fn Compositor.handle_backend_event(
             c.handle_key(mut srv, mut ipc, keycode, pressed, now_ms)
         }
         .PointerMotionAbs { x, y } => {
-            c.pointer_to_logical(mut srv, mut ipc, unscale_pos(x, c.output_scale_120()), unscale_pos(y, c.output_scale_120()), now_ms)
+            let g = c.monitors[c.focused_monitor].good
+            c.pointer_to_logical(mut srv, mut ipc, unscale_pos(x, c.output_scale_120()) - g.x0, unscale_pos(y, c.output_scale_120()) - g.y0, now_ms)
         }
         .PointerMotionNorm { x, y } => {
             let (lx, ly) = c.norm_to_logical(x, y)
@@ -1758,6 +1770,7 @@ pub fn Compositor.handle_backend_event(
         .TouchDown { slot, x, y } => {
             c.notify_user_activity(mut srv, std.perf.now_ns())
             let (lx, ly) = c.norm_to_logical(x, y)
+            if !c.usable(lx, ly) { return }
             c.touch_down(mut srv, mut ipc, slot.to_u64(), lx, ly, now_ms)
         }
         .TouchMotion { slot, x, y } => {
@@ -1808,11 +1821,7 @@ pub fn Compositor.handle_backend_event(
                 srv.send_relative_pointer_motion(srv.focused_client_id, now_ns / 1000u64, dx, dy)
             }
             let (tx, ty) = c.cross_monitors(mut srv, mut ipc, c.input.cursor_x + dx, c.input.cursor_y + dy)
-            let mname = c.monitors[c.focused_monitor].name
-            let (sx, sy) = osmund_wm_core.safe_area.clamp_cursor_to_safe(
-                tx, ty, c.logical_width(), c.logical_height(),
-                c.safe_areas.insets_for(mname), c.safe_areas.clamp_cursor_for(mname),
-            )
+            let (sx, sy) = (std.num.clamp(tx, 0i32, c.logical_width() - 1i32), std.num.clamp(ty, 0i32, c.logical_height() - 1i32))
             let nx = c.ptr_constraint.constrain_x(sx)
             let ny = c.ptr_constraint.constrain_y(sy)
             c.handle_pointer_move(mut srv, mut ipc, nx, ny, now_ms)
@@ -2007,10 +2016,77 @@ priv fn Compositor.focus_pressed(
     }
 }
 
+/// A place on the panel, 0 to 65535 each way, in logical pixels of the good part. Outside it when the panel is damaged there.
 priv fn Compositor.norm_to_logical(c: Compositor, x: i32, y: i32) -> (i32, i32) {
-    let w = c.logical_width()
-    let h = c.logical_height()
-    (std.num.min(x * w / 65535i32, w - 1i32), std.num.min(y * h / 65535i32, h - 1i32))
+    let m = c.monitors[c.focused_monitor]
+    let (w, h) = (unscale_px(m.panel_w, c.output_scale_120()), unscale_px(m.panel_h, c.output_scale_120()))
+    (std.num.min(x * w / 65535i32, w - 1i32) - m.good.x0, std.num.min(y * h / 65535i32, h - 1i32) - m.good.y0)
+}
+
+/// Is there a picture at this place of the current monitor? Spots and lines are too small to take anything away.
+priv fn Compositor.usable(c: Compositor, x: i32, y: i32) -> bool {
+    if x < 0i32 || y < 0i32 || x >= c.logical_width() || y >= c.logical_height() { return false }
+    c.patch_at(x, y) is .None
+}
+
+priv fn Compositor.patch_at(c: Compositor, x: i32, y: i32) -> Option<osmund_wm_core.screen_damage.Area> {
+    let m = c.monitors[c.focused_monitor]
+    for i in 0..m.kept.len() {
+        let r = m.kept[i].rect
+        if m.kept[i].kind == .Patch && x >= r.x0 && y >= r.y0 && x < r.x1 && y < r.y1 { return .Some(r) }
+    }
+    .None
+}
+
+/// From `x`, `y` straight on to the first place that isn't broken. `.None` if there is only broken screen that way.
+priv fn Compositor.walk_out(c: Compositor, x: i32, y: i32, dx: i32, dy: i32) -> Option<(i32, i32)> {
+    let (px, py) = (x, y)
+    // Each step leaves one rectangle for good
+    for _ in 0..c.monitors[c.focused_monitor].kept.len() + 1u64 {
+        let .Some(r) = c.patch_at(px, py) else { return if c.usable(px, py) { .Some((px, py)) } else { .None } }
+        if dx > 0i32 { px = r.x1 } else if dx < 0i32 { px = r.x0 - 1i32 } else if dy > 0i32 { py = r.y1 } else { py = r.y0 - 1i32 }
+    }
+    .None
+}
+
+/// Where the pointer ends up when it is moved to `x`, `y`: never inside a broken patch. It jumps across in the direction
+/// it is going, and stops at the edge if nothing usable is beyond. While something is held it may cross.
+priv fn Compositor.past_patches(c: Compositor, x: i32, y: i32) -> (i32, i32) {
+    if c.monitors[c.focused_monitor].kept.is_empty() || c.ptr_constraint.kind != .None || c.input.drag_active || !c.buttons_down.is_empty() { return (x, y) }
+    if c.patch_at(x, y) is .None { return (x, y) }
+    let (dx, dy) = (x - c.input.cursor_x, y - c.input.cursor_y)
+    let side = (if dx < 0i32 { -dx } else { dx }) >= (if dy < 0i32 { -dy } else { dy })
+    if c.usable(c.input.cursor_x, c.input.cursor_y) && (dx != 0i32 || dy != 0i32) {
+        let (sx, sy) = if side { (dx, 0i32) } else { (0i32, dy) }
+        if c.walk_out(x, y, sx, sy) is .Some(p) { return p }
+        if c.walk_out(x, y, -sx, -sy) is .Some(p) { return p }
+        return (c.input.cursor_x, c.input.cursor_y)
+    }
+    // It was put here, or the patch appeared under it
+    let best = (x, y)
+    let far = std.i32.MAX
+    let ways: [(i32, i32); 4] = [(1i32, 0i32), (-1i32, 0i32), (0i32, 1i32), (0i32, -1i32)]
+    for i in 0..4u64 {
+        let .Some((px, py)) = c.walk_out(x, y, ways[i].0, ways[i].1) else { continue }
+        let d = (px - x) * ways[i].0 + (py - y) * ways[i].1
+        if d < far { far = d; best = (px, py) }
+    }
+    if far != std.i32.MAX { return best }
+    // Closed in on all four sides: any place beside a broken rectangle
+    let m = c.monitors[c.focused_monitor]
+    for i in 0..m.kept.len() {
+        let r = m.kept[i].rect
+        let near: [(i32, i32); 4] = [(r.x0 - 1i32, r.y0), (r.x1, r.y0), (r.x0, r.y0 - 1i32), (r.x0, r.y1)]
+        for k in 0..4u64 { if c.usable(near[k].0, near[k].1) { return near[k] } }
+    }
+    (x, y)
+}
+
+/// Moves the pointer off a broken patch it was let go on, was put on, or that appeared under it.
+pub fn Compositor.settle_pointer(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, mut ipc: osmund_wm.hypr_ipc.IpcServer) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    let (x, y) = (c.input.cursor_x, c.input.cursor_y)
+    if c.monitors[c.focused_monitor].kept.is_empty() || c.past_patches(x, y) == (x, y) { return }
+    c.handle_pointer_move(mut srv, mut ipc, x, y, (std.perf.now_ns() / 1_000_000u64).to_u32())
 }
 
 pub fn Compositor.input_settings(c: Compositor) -> osmund_wm_core.input_devices.InputSettings {
@@ -2101,6 +2177,12 @@ priv fn Compositor.handle_key(
             c.vt_request = vt_num.to_u32()
             return
         }
+    }
+
+    // Super+Ctrl+Alt+G, which someone who can't see the screen can press: the broken part on or off, locked or not
+    if pressed && keycode == 34u32 && c.input.mods == (ctrl_alt | osmund_wm_core.hypr_config.MOD_SUPER) {
+        c.toggle_damage(mut srv, mut ipc, "")
+        return
     }
 
     let is_locked = c.session_lock.is_locked()
@@ -2216,10 +2298,7 @@ priv fn Compositor.pointer_to_logical(
 ) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     c.notify_user_activity(mut srv, std.perf.now_ns())
     let (tx, ty) = c.cross_monitors(mut srv, mut ipc, lx, ly)
-    let mname = c.monitors[c.focused_monitor].name
-    let (sx, sy) = osmund_wm_core.safe_area.clamp_cursor_to_safe(
-        tx, ty, c.logical_width(), c.logical_height(), c.safe_areas.insets_for(mname), c.safe_areas.clamp_cursor_for(mname),
-    )
+    let (sx, sy) = (std.num.clamp(tx, 0i32, c.logical_width() - 1i32), std.num.clamp(ty, 0i32, c.logical_height() - 1i32))
     c.handle_pointer_move(mut srv, mut ipc, c.ptr_constraint.constrain_x(sx), c.ptr_constraint.constrain_y(sy), now_ms)
 }
 
@@ -2231,15 +2310,14 @@ priv fn Compositor.handle_pointer_move(
     ny: i32,
     now_ms: u32,
 ) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
-    let cx = c.ptr_constraint.constrain_x(nx)
-    let cy = c.ptr_constraint.constrain_y(ny)
+    let (cx, cy) = c.past_patches(c.ptr_constraint.constrain_x(nx), c.ptr_constraint.constrain_y(ny))
     c.input.cursor_x = cx
     c.input.cursor_y = cy
     if c.drm_handle >= 0i32 {
         let _ = osmund_wm.os_unix.PosixScm.drm_move_cursor(
             c.drm_handle,
-            scale_px(cx, c.output_scale_120()),
-            scale_px(cy, c.output_scale_120()),
+            c.monitors[c.focused_monitor].cut_x + scale_px(cx, c.output_scale_120()),
+            c.monitors[c.focused_monitor].cut_y + scale_px(cy, c.output_scale_120()),
         )
     }
     if c.draw_cursor_enabled { c.bg_dirty = true; c.damage_dirty = true }
@@ -3462,12 +3540,7 @@ priv fn Compositor.draw_monitor(
     for li in 0..c.layers.len() {
         if c.layers[li].layer >= 2u32 && c.layers[li].monitor_id == c.monitors[c.focused_monitor].id { has_overlays = true; break }
     }
-    let mon_nm_sc = c.monitors[c.focused_monitor].name
-    let has_dead_zones = if c.safe_areas.find_idx(mon_nm_sc) is .Some(sai) {
-        c.safe_areas.monitors[sai].dead_zones.len() > 0u64 || c.safe_areas.monitors[sai].mask_black
-    } else {
-        false
-    }
+    let has_dead_zones = c.needs_panel(c.focused_monitor)
     let (has_dma, tear_hint, ctype) = if fs_win != 0u32 {
         srv.surface_scanout_hints(fs_win)
     } else {
@@ -3614,17 +3687,6 @@ priv fn Compositor.draw_monitor(
             // Lazy blur pyramid eviction: 0 bytes retained when no blurred layer is visible!
             c.blur_pool.release_if_unused(had_blur)
             c.damage.clear()
-
-            // 4b. Optional Pure-Black Broken Screen Dead-Zone Masking (0 work when unconfigured!)
-            let mon_nm = c.monitors[c.focused_monitor].name
-            if c.safe_areas.find_idx(mon_nm) is .Some(sai) {
-                if c.gpu.active {
-                    let masks = osmund_wm_core.safe_area.dead_zone_mask_rects(c.width, c.height, c.safe_areas.monitors[sai])
-                    for mi in 0..masks.len() { c.gpu.fill(masks[mi], 0xFF00_0000u32) }
-                } else {
-                    osmund_wm_core.safe_area.paint_dead_zone_masks(mut c.fb, c.width, c.height, c.safe_areas.monitors[sai])
-                }
-            }
 
             // 4c. Active Drag-and-Drop icon surface attached to the pointer cursor
             if srv.drag.active && srv.drag.icon_surface_id != 0u32 && !c.unfocused_pass {
@@ -3876,13 +3938,14 @@ priv fn Compositor.handle_single_ipc(
             let foc = if m.focused { "true" } else { "false" }
             let dpms = if m.dpms { "true" } else { "false" }
             let vrr = if m.vrr { "true" } else { "false" }
+            let cut_s = if m.marked { "\"goodPart\":{\"x\":${m.good.x0},\"y\":${m.good.y0},\"width\":${m.good.w()},\"height\":${m.good.h()}},\"panel\":{\"width\":${unscale_px(m.panel_w, m.scale_120)},\"height\":${unscale_px(m.panel_h, m.scale_120)}}," } else { "" }
             let cur_ws = if i == c.focused_monitor { c.active_workspace } else { m.active_ws }
             let wname = c.ws_name(cur_ws)
             let rl = std.num.max(m.reserved_l, c.config.layout_bar_left)
             let rt = std.num.max(m.reserved_t, c.config.layout_bar_top)
             let rr = std.num.max(m.reserved_r, c.config.layout_bar_right)
             let rb = std.num.max(m.reserved_b, c.config.layout_bar_bottom)
-            out.push_str("{\"id\":${m.id},\"name\":\"${m.name}\",\"description\":\"${m.desc}\",\"make\":\"OSmund\",\"model\":\"Virtual\",\"serial\":\"\",\"width\":${m.width},\"height\":${m.height},\"physicalWidth\":530,\"physicalHeight\":300,\"refreshRate\":$hz,\"x\":${m.x},\"y\":${m.y},\"activeWorkspace\":{\"id\":$cur_ws,\"name\":\"$wname\"},\"specialWorkspace\":{\"id\":0,\"name\":\"${m.special_ws_name}\"},\"reserved\":[$rl,$rt,$rr,$rb],\"scale\":$sc,\"transform\":${m.transform},\"focused\":$foc,\"dpmsStatus\":$dpms,\"vrr\":$vrr,\"solitary\":\"0\",\"solitaryBlockedBy\":null,\"activelyTearing\":false,\"tearingBlockedBy\":null,\"directScanoutTo\":\"0\",\"directScanoutBlockedBy\":null,\"disabled\":false,\"currentFormat\":\"XRGB8888\",\"mirrorOf\":\"none\",\"availableModes\":[\"${m.width}x${m.height}@${hz_int}.00Hz\"],\"colorManagementPreset\":\"srgb\",\"sdrBrightness\":1.0,\"sdrSaturation\":1.0,\"sdrMinLuminance\":0.2,\"sdrMaxLuminance\":250}")
+            out.push_str("{\"id\":${m.id},\"name\":\"${m.name}\",\"description\":\"${m.desc}\",\"make\":\"OSmund\",\"model\":\"Virtual\",\"serial\":\"\",\"width\":${m.width},\"height\":${m.height},\"physicalWidth\":530,\"physicalHeight\":300,\"refreshRate\":$hz,\"x\":${m.x},\"y\":${m.y},$cut_s\"activeWorkspace\":{\"id\":$cur_ws,\"name\":\"$wname\"},\"specialWorkspace\":{\"id\":0,\"name\":\"${m.special_ws_name}\"},\"reserved\":[$rl,$rt,$rr,$rb],\"scale\":$sc,\"transform\":${m.transform},\"focused\":$foc,\"dpmsStatus\":$dpms,\"vrr\":$vrr,\"solitary\":\"0\",\"solitaryBlockedBy\":null,\"activelyTearing\":false,\"tearingBlockedBy\":null,\"directScanoutTo\":\"0\",\"directScanoutBlockedBy\":null,\"disabled\":false,\"currentFormat\":\"XRGB8888\",\"mirrorOf\":\"none\",\"availableModes\":[\"${m.width}x${m.height}@${hz_int}.00Hz\"],\"colorManagementPreset\":\"srgb\",\"sdrBrightness\":1.0,\"sdrSaturation\":1.0,\"sdrMinLuminance\":0.2,\"sdrMaxLuminance\":250}")
         }
         out.push_str("]")
         return out.to_str() ?? "[]"
@@ -4284,13 +4347,12 @@ priv fn Compositor.handle_single_ipc(
     }
 
     if cmd == "safeareas" {
-        return c.safe_areas.to_json()
+        return c.damage_json()
     }
 
     if cmd == "reload_safe_areas" {
-        c.safe_areas = osmund_wm_core.safe_area.load_safe_areas(c.home_dir)
-        c.recompute_layers()
-        c.apply_layout_to_clients(mut srv)
+        if !c.damaged.load(c.home_dir) { return "err: display-safe-areas.json can't be read; nothing changed" }
+        c.refit_all(mut srv, mut ipc)
         ipc.broadcast_event("safeareasreloaded>>")
         return "ok"
     }
@@ -4369,7 +4431,8 @@ priv fn Compositor.handle_single_ipc(
                 mut fresh,
             )
         }
-        c.safe_areas = osmund_wm_core.safe_area.load_safe_areas(c.home_dir)
+        let _ = c.damaged.load(c.home_dir)
+        c.damage_due = true
         c.set_morphglass_config(osmund_wm_core.morphglass.load_morphglass_config(c.home_dir))
         c.config = move fresh
         c.xkb = osmund_wm_core.input_stack.XkbState.from_spec(
@@ -4410,15 +4473,15 @@ priv fn Compositor.handle_single_ipc(
                     if ms.name.is_empty() || c.monitors[mi].name == ms.name {
                         // A real screen keeps the mode it was set up with
                         if ms.has_size && c.monitors[mi].drm_handle < 0i32 {
-                            c.monitors[mi].width = ms.width
-                            c.monitors[mi].height = ms.height
+                            c.monitors[mi].panel_w = ms.width
+                            c.monitors[mi].panel_h = ms.height
                             c.monitors[mi].refresh_mhz = ms.refresh_mhz.to_i32()
                         }
                         if !ms.auto_pos { c.monitors[mi].x = ms.x; c.monitors[mi].y = ms.y }
                         if ms.has_scale { c.monitors[mi].scale_120 = ms.scale_120 }
                         c.monitors[mi].transform = ms.transform.to_i32()
                         c.monitors[mi].vrr = ms.vrr > 0u32
-                        if mi == c.focused_monitor { c.width = c.monitors[mi].width; c.height = c.monitors[mi].height }
+                        let _ = c.fit(mi)
                     }
                 }
                 c.publish_screens(mut srv)
@@ -4439,6 +4502,18 @@ priv fn Compositor.handle_single_ipc(
         return "err: invalid keyword"
     }
 
+    if cmd.starts_with("dispatch safearea try") {
+        // Here rather than with the other dispatchers, because it reads the file
+        let parts = cmd[21u64..cmd.len()].trim().split(" ")
+        let .Some(mi) = c.find_monitor(parts[0u64]) else { return "no such monitor" }
+        if c.session_lock.is_locked() { return "err: not while locked" }
+        let secs = if parts.len() > 1u64 { std.num.clamp(std.num.parse_u64(parts[1u64].trim()) ?? 15u64, 1u64, 120u64) } else { 15u64 }
+        let name = c.monitors[mi].name.clone()
+        if !c.damaged.try_marks(name, c.home_dir, std.perf.now_ns() + secs * 1_000_000_000u64) { return "err: the file has nothing to try for $name" }
+        c.refit_all(mut srv, mut ipc)
+        return "ok"
+    }
+
     if cmd.starts_with("dispatch ") {
         let rest = cmd[9u64..cmd.len()].trim()
         let sp = rest.find(" ") ?? rest.len()
@@ -4456,6 +4531,197 @@ priv fn parse_dir(arg: str) -> Option<osmund_wm_core.layout.Direction> {
     if arg == "u" || arg == "up" { return .Some(.Up) }
     if arg == "d" || arg == "down" { return .Some(.Down) }
     .None
+}
+
+/// Floating windows keep their place relative to the screen, and stay reachable on a smaller one.
+priv fn Compositor.keep_reachable(mut c: Compositor, idx: u64, lw: i32, lh: i32, nw: i32, nh: i32) {
+    for i in 0..c.windows.len() {
+        if c.windows[i].monitor_id != c.monitors[idx].id { continue }
+        let r = c.windows[i].float_rect
+        if r.w <= 0i32 || r.h <= 0i32 { continue }
+        let w = std.num.min(r.w, nw)
+        let h = std.num.min(r.h, nh)
+        let x = moved_along(r.x, r.w, lw, w, nw)
+        let y = moved_along(r.y, r.h, lh, h, nh)
+        c.windows[i].float_rect = osmund_wm_core.layout.Rect { x: x, y: y, w: w, h: h }
+    }
+}
+
+/// Works out the good part of a monitor's panel and makes the monitor that size. `true` if anything is different.
+priv fn Compositor.fit(mut c: Compositor, idx: u64) -> bool {
+    let m = c.monitors[idx]
+    let (pw, ph) = (if m.panel_w > 0i32 { m.panel_w } else { m.width }, if m.panel_h > 0i32 { m.panel_h } else { m.height })
+    let s = std.num.max(m.scale_120, 60u32)
+    let (lw, lh) = (unscale_px(pw, s), unscale_px(ph, s))
+    let part = c.damaged.part(m.name, lw, lh)
+    let g = part.good.rect
+    // Inwards to whole pixels; an edge of the panel stays the edge
+    let x0 = inwards(g.x0, s)
+    let y0 = inwards(g.y0, s)
+    let x1 = if g.x1 >= lw { pw } else { g.x1 * s.to_i32() / 120i32 }
+    let y1 = if g.y1 >= lh { ph } else { g.y1 * s.to_i32() / 120i32 }
+    let kept: Vec<osmund_wm_core.screen_damage.Kept> = Vec.with_capacity(part.good.kept.len())
+    for i in 0..part.good.kept.len() {
+        let k = part.good.kept[i]
+        kept.push(osmund_wm_core.screen_damage.Kept { kind: k.kind, piece: k.piece, rect: shifted(k.rect, g.x0, g.y0), round: shifted(k.round, g.x0, g.y0) })
+    }
+    let same = m.width == x1 - x0 && m.height == y1 - y0 && m.cut_x == x0 && m.cut_y == y0 && m.marked == part.marked && m.mask == part.mask
+        && m.clamped == part.good.clamped && m.touch_works == part.touch_works && m.good == g && same_pieces(m.kept, kept)
+    c.monitors[idx].panel_w = pw
+    c.monitors[idx].panel_h = ph
+    c.monitors[idx].width = x1 - x0
+    c.monitors[idx].height = y1 - y0
+    c.monitors[idx].cut_x = x0
+    c.monitors[idx].cut_y = y0
+    c.monitors[idx].good = g
+    c.monitors[idx].kept = move kept
+    c.monitors[idx].marked = part.marked
+    c.monitors[idx].clamped = part.good.clamped
+    c.monitors[idx].mask = part.mask
+    c.monitors[idx].touch_works = part.touch_works
+    if idx == c.focused_monitor {
+        c.width = x1 - x0
+        c.height = y1 - y0
+    }
+    !same
+}
+
+priv fn inwards(v: i32, s: u32) -> i32 { (v * s.to_i32() + 119i32) / 120i32 }
+
+priv fn shifted(a: osmund_wm_core.screen_damage.Area, x: i32, y: i32) -> osmund_wm_core.screen_damage.Area { osmund_wm_core.screen_damage.Area { x0: a.x0 - x, y0: a.y0 - y, x1: a.x1 - x, y1: a.y1 - y } }
+
+priv fn same_pieces(a: [osmund_wm_core.screen_damage.Kept], b: [osmund_wm_core.screen_damage.Kept]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].rect != b[i].rect || a[i].kind != b[i].kind { return false } }
+    true
+}
+
+/// Looks at the damaged screens again, after the file, the scale or a switch changed.
+pub fn Compositor.refit_all(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, mut ipc: osmund_wm.hypr_ipc.IpcServer) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    c.damage_due = false
+    let any = false
+    for idx in 0..c.monitors.len() {
+        let s = c.monitors[idx].scale_120
+        let (lw, lh) = (unscale_px(c.monitors[idx].width, s), unscale_px(c.monitors[idx].height, s))
+        let (right, below) = (c.monitors[idx].x + lw, c.monitors[idx].y + lh)
+        let was = c.monitors[idx].good
+        if !c.fit(idx) { continue }
+        any = true
+        let now = c.monitors[idx].good
+        let (nw, nh) = (unscale_px(c.monitors[idx].width, s), unscale_px(c.monitors[idx].height, s))
+        c.keep_reachable(idx, lw, lh, nw, nh)
+        // Neighbours stay neighbours
+        for k in 0..c.monitors.len() {
+            if k == idx { continue }
+            if c.monitors[k].x >= right { c.monitors[k].x += nw - lw }
+            if c.monitors[k].y >= below { c.monitors[k].y += nh - lh }
+        }
+        c.monitors[idx].stale = true
+        if idx == c.focused_monitor {
+            // The pointer stays where it is on the glass
+            c.input.cursor_x = std.num.clamp(c.input.cursor_x + was.x0 - now.x0, 0i32, nw - 1i32)
+            c.input.cursor_y = std.num.clamp(c.input.cursor_y + was.y0 - now.y0, 0i32, nh - 1i32)
+        }
+        ipc.broadcast_event("safearea>>${c.monitors[idx].name}")
+    }
+    if !any { return }
+    c.publish_screens(mut srv)
+    c.recompute_layers()
+    c.ensure_fb()
+    c.apply_layout_to_clients(mut srv)
+    c.bg_dirty = true
+    c.damage_dirty = true
+    c.settle_pointer(mut srv, mut ipc)
+}
+
+/// Ends what was only for a while. Call it in every round of the main loop.
+pub fn Compositor.tick_damage(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, mut ipc: osmund_wm.hypr_ipc.IpcServer, now: u64) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    if c.damaged.expire(now) || c.damage_due { c.refit_all(mut srv, mut ipc) }
+}
+
+/// Switches the broken part of one screen, or of all, on or off. Never anything else, as it works while locked.
+priv fn Compositor.toggle_damage(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, mut ipc: osmund_wm.hypr_ipc.IpcServer, name: str) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    let on = false
+    for i in 0..c.monitors.len() { if (name.is_empty() || c.monitors[i].name == name) && c.damaged.is_on(c.monitors[i].name) { on = true } }
+    for i in 0..c.monitors.len() { if name.is_empty() || c.monitors[i].name == name { c.damaged.set_enabled(c.monitors[i].name, !on) } }
+    c.refit_all(mut srv, mut ipc)
+}
+
+/// Does this monitor's picture need more than being shown as it is?
+pub fn Compositor.needs_panel(c: Compositor, idx: u64) -> bool {
+    let m = c.monitors[idx]
+    m.width != m.panel_w || m.height != m.panel_h || (m.mask && !m.kept.is_empty())
+}
+
+/// Makes `panel` the picture for the whole panel: black, the good part in its place, and the broken pieces black on top.
+/// Only here, so that screenshots and recordings show the picture as it is.
+pub fn Compositor.draw_panel(mut c: Compositor, idx: u64) {
+    let (pw, ph) = (c.monitors[idx].panel_w, c.monitors[idx].panel_h)
+    let (w, h) = (c.monitors[idx].width, c.monitors[idx].height)
+    let (x0, y0) = (c.monitors[idx].cut_x, c.monitors[idx].cut_y)
+    let black = 0xFF00_0000u32
+    let panel = std.mem.replace(mut c.panel, Vec.new())
+    if panel.len() != pw.to_u64() * ph.to_u64() { panel = Vec.filled(pw.to_u64() * ph.to_u64(), black) }
+    let current = idx == c.focused_monitor
+    let have = if current { c.fb.len() } else { c.monitors[idx].fb.len() }
+    if have == w.to_u64() * h.to_u64() {
+        osmund_wm_core.render.fill_rect(mut panel, pw, ph, 0i32, 0i32, pw, y0, black)
+        osmund_wm_core.render.fill_rect(mut panel, pw, ph, 0i32, y0 + h, pw, ph - y0 - h, black)
+        osmund_wm_core.render.fill_rect(mut panel, pw, ph, 0i32, y0, x0, h, black)
+        osmund_wm_core.render.fill_rect(mut panel, pw, ph, x0 + w, y0, pw - x0 - w, h, black)
+        let wide = w.to_u64()
+        for y in 0..h.to_u64() {
+            let (from, to) = (y * wide, (y + y0.to_u64()) * pw.to_u64() + x0.to_u64())
+            let _ = if current {
+                std.slice.copy_from(mut panel[to..to + wide], c.fb[from..from + wide])
+            } else {
+                std.slice.copy_from(mut panel[to..to + wide], c.monitors[idx].fb[from..from + wide])
+            }
+        }
+    } else {
+        osmund_wm_core.render.simd_fill_u32(mut panel, black)
+    }
+    c.panel = move panel
+    if !c.monitors[idx].mask { return }
+    let s = c.monitors[idx].scale_120.to_i32()
+    let g = c.monitors[idx].good
+    for i in 0..c.monitors[idx].kept.len() {
+        // Outwards to whole pixels, so that nothing broken stays lit
+        let r = shifted(c.monitors[idx].kept[i].rect, -g.x0, -g.y0)
+        let (a, b) = (r.x0 * s / 120i32, r.y0 * s / 120i32)
+        osmund_wm_core.render.fill_rect(mut c.panel, pw, ph, a, b, (r.x1 * s + 119i32) / 120i32 - a, (r.y1 * s + 119i32) / 120i32 - b, black)
+    }
+}
+
+priv fn push_area(mut out: std.bytes.Bytes, a: osmund_wm_core.screen_damage.Area) { out.push_str("\"x\":${a.x0},\"y\":${a.y0},\"width\":${a.w()},\"height\":${a.h()}") }
+
+/// Every damaged screen: its good part in the panel, and the broken pieces inside it, from the good part's top left.
+priv fn Compositor.damage_json(c: Compositor) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":\"2.0.0\",\"loaded_from_file\":${c.damaged.loaded_from_file},\"monitors\":[")
+    let n = 0u32
+    for i in 0..c.monitors.len() {
+        let m = c.monitors[i]
+        if !m.marked { continue }
+        if n > 0u32 { out.push_str(",") }
+        n += 1u32
+        let s = std.num.max(m.scale_120, 60u32)
+        let p = c.damaged.part(m.name, unscale_px(m.panel_w, s), unscale_px(m.panel_h, s))
+        out.push_str("{\"monitor\":\"${json_esc(m.name)}\",\"on\":${c.damaged.is_on(m.name)},\"whole\":${p.whole},\"trying\":${p.trying},\"clamped\":${m.clamped},\"touch_works\":${m.touch_works},\"goodPart\":{")
+        push_area(mut out, m.good)
+        out.push_str("},\"panel\":{\"width\":${unscale_px(m.panel_w, s)},\"height\":${unscale_px(m.panel_h, s)}},\"kept\":[")
+        for k in 0..m.kept.len() {
+            if k > 0u64 { out.push_str(",") }
+            out.push_str("{\"kind\":\"${m.kept[k].kind.name()}\",\"piece\":${m.kept[k].piece},")
+            push_area(mut out, m.kept[k].rect)
+            out.push_str(",\"round\":{")
+            push_area(mut out, m.kept[k].round)
+            out.push_str("}}")
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
 }
 
 /// Tells the Wayland side which monitors there are. Cheap when nothing changed.
@@ -4581,10 +4847,13 @@ pub fn Compositor.add_monitor(mut c: Compositor, mut srv: osmund_wm.wl_server.Wl
         refresh_mhz: spec.refresh_mhz, scale_120: spec.scale_120, transform: 0i32
         active_ws: ws, prev_ws: 1u32, special_visible: false, special_active: "scratchpad", special_ws_name: ""
         fb: Vec.new(), tiled: Vec.new(), stale: true, drawn: false, drm_handle: spec.drm_handle
+        panel_w: spec.width, panel_h: spec.height, good: osmund_wm_core.screen_damage.Area.of(0i32, 0i32, 0i32, 0i32), cut_x: 0i32, cut_y: 0i32
+        kept: Vec.new(), marked: false, clamped: false, mask: true, touch_works: false
         reserved_l: 0i32, reserved_t: 0i32, reserved_r: 0i32, reserved_b: 0i32
         dpms: c.dpms_on, vrr: c.config.vrr > 0i32, focused: false
     })
     let idx = c.monitors.len() - 1u64
+    let _ = c.fit(idx)
     c.ws_monitor[ws.to_u64()] = mid + 1u32
     c.publish_screens(mut srv)
     ipc.broadcast_event("monitoradded>>${spec.name}")
@@ -4693,7 +4962,7 @@ pub fn Compositor.match_outputs(mut c: Compositor, mut srv: osmund_wm.wl_server.
         }
         if known is .Some(k) {
             c.monitors[k].drm_handle = o.handle
-            if c.monitors[k].width != o.width || c.monitors[k].height != o.height { c.set_screen(mut srv, mut ipc, k, o.name, o.width, o.height, o.refresh_mhz) }
+            if c.monitors[k].panel_w != o.width || c.monitors[k].panel_h != o.height { c.set_screen(mut srv, mut ipc, k, o.name, o.width, o.height, o.refresh_mhz) }
             c.monitors[k].stale = true
         } else if unseen is .Some(k) {
             c.monitors[k].drm_handle = o.handle
@@ -5137,50 +5406,65 @@ pub fn Compositor.run_dispatcher(
     }
     if disp == "safearea" {
         let parts = arg.split(" ")
-        if parts.len() >= 5u64 {
-            let mon = parts[0u64].trim()
-            let ins = osmund_wm_core.safe_area.EdgeInsets {
-                top: (std.num.parse_i64(parts[1u64].trim()) ?? 0i64).to_i32()
-                bottom: (std.num.parse_i64(parts[2u64].trim()) ?? 0i64).to_i32()
-                left: (std.num.parse_i64(parts[3u64].trim()) ?? 0i64).to_i32()
-                right: (std.num.parse_i64(parts[4u64].trim()) ?? 0i64).to_i32()
-            }
-            c.safe_areas.set_insets(mon, ins)
-            c.recompute_layers()
-            c.apply_layout_to_clients(mut srv)
+        let verb = parts[0u64].trim()
+        if verb == "toggle" && parts.len() == 1u64 {
+            c.toggle_damage(mut srv, mut ipc, "")
+            return "ok"
         }
+        if verb == "whole" || verb == "try" || verb == "keep" || verb == "back" || verb == "toggle" {
+            if parts.len() < 2u64 { return "err: which monitor?" }
+            let .Some(mi) = c.find_monitor(parts[1u64]) else { return "no such monitor" }
+            let name = c.monitors[mi].name.clone()
+            let now = std.perf.now_ns()
+            if verb == "toggle" {
+                c.toggle_damage(mut srv, mut ipc, name)
+                return "ok"
+            }
+            if verb == "back" {
+                let _ = c.damaged.go_back(name)
+                c.refit_all(mut srv, mut ipc)
+                return "ok"
+            }
+            if c.session_lock.is_locked() { return "err: not while locked" }
+            if verb == "whole" {
+                c.damaged.use_whole(name, now)
+            } else if verb == "keep" {
+                if !c.damaged.keep(name) { return "err: nothing is being tried" }
+            } else {
+                return "err: only as hyprctl dispatch safearea try"
+            }
+            c.refit_all(mut srv, mut ipc)
+            return "ok"
+        }
+        if parts.len() < 5u64 { return "err: safearea MONITOR TOP BOTTOM LEFT RIGHT" }
+        let n: [i32; 4] = [0i32; 4]
+        for i in 0..4u64 { n[i] = std.num.clamp(std.num.parse_i64(parts[i + 1u64].trim()) ?? 0i64, 0i64, 32767i64).to_i32() }
+        c.damaged.set_margins(verb, n[0u64], n[1u64], n[2u64], n[3u64])
+        c.refit_all(mut srv, mut ipc)
         return "ok"
     }
     if disp == "safearea_deadzone" {
         let parts = arg.split(" ")
-        if parts.len() >= 5u64 {
-            let mon = parts[0u64].trim()
-            let dz = osmund_wm_core.safe_area.DeadZoneRect {
-                x: (std.num.parse_i64(parts[1u64].trim()) ?? 0i64).to_i32()
-                y: (std.num.parse_i64(parts[2u64].trim()) ?? 0i64).to_i32()
-                w: (std.num.parse_i64(parts[3u64].trim()) ?? 0i64).to_i32()
-                h: (std.num.parse_i64(parts[4u64].trim()) ?? 0i64).to_i32()
-            }
-            c.safe_areas.add_dead_zone(mon, dz)
-            c.bg_dirty = true; c.damage_dirty = true
-        }
+        if parts.len() < 5u64 { return "err: safearea_deadzone MONITOR X Y WIDTH HEIGHT" }
+        let n: [i32; 4] = [0i32; 4]
+        for i in 0..4u64 { n[i] = std.num.clamp(std.num.parse_i64(parts[i + 1u64].trim()) ?? 0i64, 0i64, 32767i64).to_i32() }
+        c.damaged.add_zone(parts[0u64].trim(), osmund_wm_core.screen_damage.Area.of(n[0u64], n[1u64], n[2u64], n[3u64]))
+        c.refit_all(mut srv, mut ipc)
         return "ok"
     }
-    if disp == "safearea_mask" || disp == "safearea_clamp" {
+    if disp == "safearea_mask" {
         let parts = arg.split(" ")
-        if parts.len() >= 2u64 {
-            let mon = parts[0u64].trim()
-            let v = parts[1u64].trim() == "on" || parts[1u64].trim() == "true" || parts[1u64].trim() == "1"
-            if disp == "safearea_mask" { c.safe_areas.set_mask_black(mon, v) }
-            else { c.safe_areas.set_clamp_cursor(mon, v) }
-            c.bg_dirty = true; c.damage_dirty = true
-        }
+        if parts.len() < 2u64 { return "err: safearea_mask MONITOR on|off" }
+        let v = parts[1u64].trim()
+        c.damaged.set_mask(parts[0u64].trim(), v == "on" || v == "true" || v == "1")
+        c.refit_all(mut srv, mut ipc)
         return "ok"
     }
+    // The pointer always stays in the good part now
+    if disp == "safearea_clamp" { return "ok" }
     if disp == "safearea_clear" {
-        c.safe_areas.clear_monitor(arg.trim())
-        c.recompute_layers()
-        c.apply_layout_to_clients(mut srv)
+        c.damaged.clear(arg.trim())
+        c.refit_all(mut srv, mut ipc)
         return "ok"
     }
     if disp == "ai_mcp" {
@@ -6562,9 +6846,11 @@ test "Compositor handles layer exclusive zones, Master+Dwindle layouts, and name
     assert wa_om.x == 0i32 && wa_om.y == 0i32 && wa_om.w == 1536i32 && wa_om.h == 960i32
 
     // Milestone 12: Popup positioning inside Display Safe Area + nested submenu parent origin resolution
-    comp.safe_areas.set_insets("eDP-1", osmund_wm_core.safe_area.EdgeInsets { top: 20i32, bottom: 80i32, left: 0i32, right: 100i32 })
+    comp.damaged.set_margins("eDP-1", 20i32, 80i32, 0i32, 100i32)
+    assert comp.fit(0u64) && !comp.fit(0u64)
     let safe_wa = comp.work_area()
-    assert safe_wa.y == 20i32 && safe_wa.w == 1436i32 && safe_wa.h == 860i32 // bottom = 880
+    // The monitor itself is smaller, so everything in it starts at 0
+    assert safe_wa.y == 0i32 && safe_wa.w == 1436i32 && safe_wa.h == 860i32 && comp.monitors[0u64].cut_y > 0i32
     let pop_pos = osmund_wm_core.surface_tree.XdgPositionerState {
         width: 240i32, height: 180i32
         anchor_x: 1320i32, anchor_y: 800i32, anchor_w: 60i32, anchor_h: 24i32

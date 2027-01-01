@@ -238,6 +238,14 @@ def main() -> int:
             ipc("keyword monitor RIGHT-1,addreserved,0,0,0,0")
             check("and can be taken back", place() == [x, y, w, h], place())
 
+            # A damaged first monitor gets narrower: its neighbour stays beside it, and comes back with it
+            spot = lambda n: next((m["x"], m["width"]) for m in json.loads(ipc("j/monitors")) if m["name"] == n)  # noqa: E731
+            before = spot("RIGHT-1")
+            do(f"safearea {first} 0 0 0 200")
+            check("the neighbour of a damaged monitor moves up to it", spot(first) == (0, 800) and spot("RIGHT-1") == (before[0] - 200, before[1]), (spot(first), before, spot("RIGHT-1")))
+            do(f"safearea_clear {first}")
+            check("and back", spot(first) == (0, 1000) and spot("RIGHT-1") == before, (spot(first), spot("RIGHT-1")))
+
             # A bar on each: reserved space stays with its own monitor
             bars = Panels(path)
             bars.setup()

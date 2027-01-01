@@ -190,6 +190,24 @@ def main() -> int:
         got = during("screen", lift(2))
         check("and both fingers lift", sorted(e[3] for e in got if e[0] == "up") == [0, 1], got)
 
+        # A broken strip, a quarter of the screen: touches there are for nobody, and the rest still lands under the finger
+        hyprctl(vm, "dispatch safearea * 0 0 320 0")
+        settle()
+        got = during("screen", finger(0, 100, 1000, 3) + SYN + [20] + finger(0, 150, 1000) + SYN + lift(1))
+        check("a touch on a broken strip reaches nobody", not [e for e in got if e[0] in ("down", "up", "touch_motion")], got)
+        got = during("screen", finger(0, 500, 1000, 4) + SYN + lift(1))
+        downs = [e for e in got if e[0] == "down"]
+        check("beside it, a touch is where the finger is", len(downs) == 1 and abs(downs[0][5] / 256 - 309) < 4 and abs(downs[0][6] / 256 - 389) < 4, got)
+        hyprctl(vm, "dispatch safearea_clear *")
+        hyprctl(vm, "dispatch safearea_deadzone * 540 300 200 200")
+        settle()
+        got = during("screen", finger(0, 500, 1000, 5) + SYN + [20] + finger(0, 300, 1000) + SYN + lift(1))
+        check("a touch that starts on a broken patch is dropped to its end", not [e for e in got if e[0] in ("down", "up", "touch_motion")], got)
+        got = during("screen", finger(0, 300, 1000, 6) + SYN + [20] + finger(0, 500, 1000) + SYN + [20] + lift(1))
+        check("one that starts beside it goes on across, and lifts there", [e[0] for e in got if e[0] in ("down", "up", "touch_motion")] == ["down", "touch_motion", "up"], got)
+        hyprctl(vm, "dispatch safearea_clear *")
+        settle()
+
         do("screen", finger(0, 500, 1000, 7) + SYN)
         settle()
         a = len(events())
