@@ -160,9 +160,9 @@ typedef struct {
     uint64_t count;
 } WinEnumCtx;
 
-static int is_manageable_window(HWND hwnd) {
+static int is_app_window(HWND hwnd, int minimized_too) {
     if (!IsWindowVisible(hwnd)) return 0;
-    if (IsIconic(hwnd)) return 0;
+    if (IsIconic(hwnd) && !minimized_too) return 0;
     HWND owner = GetWindow(hwnd, GW_OWNER);
     if (owner != NULL) return 0;
 
@@ -193,11 +193,14 @@ static int is_manageable_window(HWND hwnd) {
     int tlen = GetWindowTextLengthW(hwnd);
     if (tlen <= 0) return 0;
 
+    if (IsIconic(hwnd)) return 1; /* parked off the screen, with no size of its own */
     RECT rc;
     if (!GetWindowRect(hwnd, &rc)) return 0;
     if ((rc.right - rc.left) < 40 || (rc.bottom - rc.top) < 30) return 0;
     return 1;
 }
+
+static int is_manageable_window(HWND hwnd) { return is_app_window(hwnd, 0); }
 
 static BOOL CALLBACK enum_win_cb(HWND hwnd, LPARAM data) {
     WinEnumCtx *ctx = (WinEnumCtx *)data;
@@ -233,6 +236,74 @@ uint64_t osw_win_enum_windows(uint64_t *hwnds_out, size_t hwnds_len,
     return ctx.count;
 }
 
+/* ---------------- What the shell's dock lists ---------------- */
+
+typedef struct { uint64_t *out; uint64_t cap; uint64_t count; } AppEnumCtx;
+
+static BOOL CALLBACK enum_app_cb(HWND hwnd, LPARAM data) {
+    AppEnumCtx *ctx = (AppEnumCtx *)data;
+    if (ctx->count >= ctx->cap) return FALSE;
+    if (is_app_window(hwnd, 1)) ctx->out[ctx->count++] = (uint64_t)(uintptr_t)hwnd;
+    return TRUE;
+}
+
+/* Every open app window, minimised ones too. */
+uint64_t osw_win_app_windows(uint64_t *out, size_t len) {
+    if (!out || len == 0u) return 0u;
+    AppEnumCtx ctx = { out, (uint64_t)len, 0u };
+    EnumWindows(enum_app_cb, (LPARAM)&ctx);
+    return ctx.count;
+}
+
+/* 0: gone, 1: open, 2: open and minimised */
+uint32_t osw_win_window_state(uint64_t hwnd_raw) {
+    HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
+    if (!IsWindow(hwnd)) return 0u;
+    return IsIconic(hwnd) ? 2u : 1u;
+}
+
+uint32_t osw_win_window_pid(uint64_t hwnd_raw) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId((HWND)(uintptr_t)hwnd_raw, &pid);
+    return (uint32_t)pid;
+}
+
+static BOOL CALLBACK other_process_cb(HWND child, LPARAM data) {
+    DWORD *pid = (DWORD *)data, its = 0;
+    GetWindowThreadProcessId(child, &its);
+    if (its == 0 || its == *pid) return TRUE;
+    *pid = its;
+    return FALSE;
+}
+
+static uint64_t wide_to_utf8(const wchar_t *src, uint8_t *dst, size_t cap);
+
+/* "zen.exe". A Store app's frame belongs to ApplicationFrameHost; the app itself is the window inside it. */
+uint64_t osw_win_window_program(uint64_t hwnd_raw, uint8_t *buf, size_t cap) {
+    HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    wchar_t cls[64];
+    if (GetClassNameW(hwnd, cls, 64) > 0 && wcscmp(cls, L"ApplicationFrameWindow") == 0) {
+        EnumChildWindows(hwnd, other_process_cb, (LPARAM)&pid);
+    }
+    if (pid == 0) return 0u;
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!p) return 0u;
+    wchar_t path[1024];
+    DWORD n = 1024;
+    BOOL ok = QueryFullProcessImageNameW(p, 0, path, &n);
+    CloseHandle(p);
+    if (!ok) return 0u;
+    wchar_t *slash = wcsrchr(path, L'\\');
+    return wide_to_utf8(slash ? slash + 1 : path, buf, cap);
+}
+
+void osw_win_minimize_window(uint64_t hwnd_raw) {
+    HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
+    if (IsWindow(hwnd)) ShowWindowAsync(hwnd, SW_MINIMIZE);
+}
+
 static uint64_t wide_to_utf8(const wchar_t *src, uint8_t *dst, size_t cap) {
     if (!src || !dst || cap == 0u) return 0u;
     int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, (char *)dst, (int)cap, NULL, NULL);
@@ -266,7 +337,7 @@ uint64_t osw_win_get_foreground(void) {
 void osw_win_focus_window(uint64_t hwnd_raw) {
     HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
     if (!IsWindow(hwnd)) return;
-    ShowWindow(hwnd, SW_SHOWNA);
+    ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOWNA);
     SetForegroundWindow(hwnd);
     BringWindowToTop(hwnd);
 }
@@ -434,6 +505,69 @@ void osw_win_ipc_reply_close(int64_t client_sock, const uint8_t *data, size_t le
 
 void osw_win_ipc_close(int64_t sock) {
     if (sock >= 0) closesocket((SOCKET)sock);
+}
+
+/* ---------------- The shell's pipe ----------------
+ * The shell asks for open windows and workspaces on this pipe, one JSON line each way. Two threads pass each line to
+ * the loopback IPC above, so only the main loop touches the window manager's state. Lines that are no JSON object are
+ * dropped: the pipe is not a way to the other commands. Only the signed-in user can write to it (the default
+ * protection), and no other computer. */
+
+#define SHELL_PIPE L"\\\\.\\pipe\\obuntu-win-wm"
+static uint16_t g_ipc_port = 0;
+
+static void pass_on(HANDLE pipe) {
+    char line[4096];
+    DWORD got = 0, n = 0;
+    while (got < sizeof(line)) {
+        if (!ReadFile(pipe, line + got, (DWORD)sizeof(line) - got, &n, NULL) || n == 0) return;
+        got += n;
+        if (line[got - 1] == '\n') break;
+    }
+    if (line[0] != '{' || line[got - 1] != '\n') return;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return;
+    DWORD patience = 2000;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&patience, sizeof(patience));
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons(g_ipc_port);
+    if (connect(s, (struct sockaddr *)&a, sizeof(a)) == 0 && send(s, line, (int)got, 0) == (int)got) {
+        char buf[16384];
+        int r;
+        while ((r = recv(s, buf, sizeof(buf), 0)) > 0) {
+            if (!WriteFile(pipe, buf, (DWORD)r, &n, NULL)) break;
+        }
+        WriteFile(pipe, "\n", 1, &n, NULL);
+        FlushFileBuffers(pipe);
+    }
+    closesocket(s);
+}
+
+static DWORD WINAPI shell_pipe_thread(LPVOID pipe_raw) {
+    HANDLE pipe = (HANDLE)pipe_raw;
+    for (;;) {
+        if (ConnectNamedPipe(pipe, NULL) || GetLastError() == ERROR_PIPE_CONNECTED) pass_on(pipe);
+        else Sleep(50);
+        DisconnectNamedPipe(pipe);
+    }
+}
+
+/* 1 when it listens. 0 when another window manager already has the pipe. */
+uint32_t osw_win_serve_shell(uint16_t ipc_port) {
+    g_ipc_port = ipc_port;
+    for (int i = 0; i < 2; i++) {
+        HANDLE pipe = CreateNamedPipeW(SHELL_PIPE, PIPE_ACCESS_DUPLEX | (i == 0 ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
+                                       PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                                       2, 16384, 8192, 0, NULL);
+        if (pipe == INVALID_HANDLE_VALUE) return i > 0 ? 1u : 0u;
+        HANDLE t = CreateThread(NULL, 0, shell_pipe_thread, (LPVOID)pipe, 0, NULL);
+        if (!t) { CloseHandle(pipe); return i > 0 ? 1u : 0u; }
+        CloseHandle(t);
+    }
+    return 1u;
 }
 
 /* Blocks cleanly up to `timeout_ms` waiting for IPC readability (near-0.0% idle CPU, instant IPC wake!). */
