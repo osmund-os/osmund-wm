@@ -471,17 +471,41 @@ uint64_t osw_win_app_windows(uint64_t *out, size_t len) {
     return ctx.count;
 }
 
+static BOOL CALLBACK put_away_cb(HWND hwnd, LPARAM data) {
+    (void)data;
+    RECT rc;
+    if (is_app_window(hwnd, 1) && IsIconic(hwnd) && GetWindowRect(hwnd, &rc) && rc.left > -30000) {
+        SetWindowPos(hwnd, NULL, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    }
+    return TRUE;
+}
+
 /* Explorer tells Windows to keep minimised windows out of sight. Without it each becomes a small title bar in a corner
- * of the desktop. Their icons in the dock bring them back. Only for this session: nothing is written to the user's
- * settings. */
+ * of the desktop. Their icons in the dock bring them back. Windows only listens (ARW_HIDE) when some program has said
+ * that it lists the windows, which is the "task window": a window of ours that is never seen and lives as long as we do.
+ * With Explorer running there is one already, and nothing is changed. Nothing is written to the user's settings. */
 void osw_win_hide_minimized(void) {
+    typedef HWND (WINAPI *GetTaskman)(void);
+    typedef BOOL (WINAPI *SetTaskman)(HWND);
+    HMODULE user = GetModuleHandleW(L"user32.dll");
+    GetTaskman get = user ? (GetTaskman)(void *)GetProcAddress(user, "GetTaskmanWindow") : NULL;
+    SetTaskman set = user ? (SetTaskman)(void *)GetProcAddress(user, "SetTaskmanWindow") : NULL;
+    if (!get || !set || get()) return;
+    HWND ours = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"", WS_POPUP, 0, 0, 0, 0, NULL, NULL,
+                                GetModuleHandleW(NULL), NULL);
+    if (!ours) return;
     MINIMIZEDMETRICS mm;
     memset(&mm, 0, sizeof(mm));
     mm.cbSize = sizeof(mm);
-    if (!SystemParametersInfoW(SPI_GETMINIMIZEDMETRICS, sizeof(mm), &mm, 0)) return;
-    mm.iArrange |= ARW_HIDE;
-    SystemParametersInfoW(SPI_SETMINIMIZEDMETRICS, sizeof(mm), &mm, 0);
-    ArrangeIconicWindows(GetDesktopWindow()); /* those that lie about already */
+    if (SystemParametersInfoW(SPI_GETMINIMIZEDMETRICS, sizeof(mm), &mm, 0)) {
+        mm.iArrange |= ARW_HIDE;
+        SystemParametersInfoW(SPI_SETMINIMIZEDMETRICS, sizeof(mm), &mm, 0);
+    }
+    if (!set(ours)) {
+        DestroyWindow(ours);
+        return;
+    }
+    EnumWindows(put_away_cb, 0); /* those that lie about already */
 }
 
 uint32_t osw_win_window_pid(uint64_t hwnd_raw) {
