@@ -210,7 +210,7 @@ priv fn WinCompositor.new(
         groups: Vec.with_capacity(8u64)
         next_group_id: 1u32
         next_win_id: 1u32
-        tiled: Vec.with_capacity(64u64)
+        tiled: Vec.with_capacity(256u64)
         windows: Vec.with_capacity(32u64)
         focused_win: 0u32
         dry_run: dry_run
@@ -248,6 +248,31 @@ priv fn WinCompositor.primary_work_area(c: WinCompositor) -> osmund_wm_core.layo
     c.monitor_work_area(0u64)
 }
 
+/// Resolves Display Safe Area insets for a Windows monitor regardless of whether
+/// `~/.config/osmund/display-safe-areas.json` saved the name as `DISPLAY-1`, `DISPLAY1`,
+/// `\\.\DISPLAY1`, `primary`, or `*`.
+priv fn WinCompositor.insets_for_monitor(
+    c: WinCompositor,
+    idx: u64,
+    mname: str,
+) -> osmund_wm_core.safe_area.EdgeInsets {
+    let ins = c.safe_areas.insets_for(mname)
+    if !ins.is_zero() { return ins }
+    let num = idx + 1u64
+    ins = c.safe_areas.insets_for("DISPLAY$num")
+    if !ins.is_zero() { return ins }
+    ins = c.safe_areas.insets_for("\\\\.\\DISPLAY$num")
+    if !ins.is_zero() { return ins }
+    let is_primary = idx == 0u64 || (idx < c.monitors.len() && c.monitors[idx].primary)
+    if is_primary {
+        ins = c.safe_areas.insets_for("primary")
+        if !ins.is_zero() { return ins }
+        ins = c.safe_areas.insets_for("PRIMARY")
+        if !ins.is_zero() { return ins }
+    }
+    c.safe_areas.insets_for("*")
+}
+
 /// Usable area of one monitor: its work area minus the Display Safe Area and the bar.
 priv fn WinCompositor.monitor_work_area(c: WinCompositor, idx: u64) -> osmund_wm_core.layout.Rect {
     let base = osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1040i32 }
@@ -256,7 +281,7 @@ priv fn WinCompositor.monitor_work_area(c: WinCompositor, idx: u64) -> osmund_wm
         base = c.monitors[idx].work
         mname = c.monitors[idx].name.clone()
     }
-    let ins = c.safe_areas.insets_for(mname)
+    let ins = c.insets_for_monitor(idx, mname)
     if !ins.is_zero() {
         let sr = osmund_wm_core.safe_area.safe_rect_for(base.w, base.h, ins)
         base = osmund_wm_core.layout.Rect { x: base.x + sr.x, y: base.y + sr.y, w: sr.w, h: sr.h }
@@ -332,9 +357,9 @@ priv fn WinCompositor.find_by_id(c: WinCompositor, win_id: u32) -> Option<u64> {
 }
 
 priv fn WinCompositor.sync_live_windows(mut c: WinCompositor) needs { Win32Platform } {
-    let hwnds: [u64; 64] = [0u64; 64]
-    let pids: [u32; 64] = [0u32; 64]
-    let rects: [i32; 256] = [0i32; 256]
+    let hwnds: [u64; 256] = [0u64; 256]
+    let pids: [u32; 256] = [0u32; 256]
+    let rects: [i32; 1024] = [0i32; 1024]
     let count = Win32Platform.enum_windows(mut hwnds, mut pids, mut rects)
 
     let tbuf: [u8; 256] = [0u8; 256]
@@ -694,6 +719,27 @@ priv fn json_esc(s: str) -> str {
     s.replace("\\", "\\\\").replace("\"", "\\\"")
 }
 
+/// Formats a `u64` as lowercase hexadecimal without a `0x` prefix (for Hyprland `address` fields).
+priv fn fmt_hex_u64(v: u64) -> str {
+    if v == 0u64 { return "0" }
+    let hex: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let rev: [u64; 16] = [0u64; 16]
+    let len = 0u64
+    let n = v
+    while n > 0u64 && len < 16u64 {
+        rev[len] = n & 15u64
+        len += 1u64
+        n = n >> 4u64
+    }
+    let out = std.bytes.Bytes.new()
+    let i = len
+    while i > 0u64 {
+        i -= 1u64
+        out.push_str(hex[rev[i]])
+    }
+    out.to_str() ?? "0"
+}
+
 priv fn parse_dir(arg: str) -> Option<osmund_wm_core.layout.Direction> {
     if arg == "l" || arg == "left" { return .Some(.Left) }
     if arg == "r" || arg == "right" { return .Some(.Right) }
@@ -767,7 +813,7 @@ priv fn look_at(hwnd: u64, minimized: bool) -> ShellWin needs { Win32Platform } 
 /// Windows says what is open and what is minimised; only what this program hid itself, on another workspace, is
 /// added. Windows that were closed stay in `c.windows` for a while, so those are asked for first.
 priv fn WinCompositor.open_windows(c: WinCompositor) -> Vec<ShellWin> needs { Win32Platform } {
-    let hwnds: [u64; 128] = [0u64; 128]
+    let hwnds: [u64; 256] = [0u64; 256]
     let count = Win32Platform.app_windows(mut hwnds)
     let out: Vec<ShellWin> = Vec.new()
     for i in 0..count { out.push(look_at(hwnds[i], Win32Platform.window_state(hwnds[i]) == WIN_MINIMIZED)) }
@@ -897,7 +943,8 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
             let fhid = c.mods.focus_history_id(w.win_id)
             let cls = json_esc(w.class_name)
             let ttl = json_esc(w.title)
-            out.push_str("{\"address\":\"0x${w.hwnd}\",\"id\":${w.win_id},\"mapped\":true,\"hidden\":$hid,\"at\":[${r.x},${r.y}],\"size\":[${r.w},${r.h}],\"workspace\":{\"id\":${w.workspace},\"name\":\"${w.workspace}\"},\"floating\":$fl,\"pseudo\":$ps,\"monitor\":0,\"class\":\"$cls\",\"title\":\"$ttl\",\"initialClass\":\"$cls\",\"initialTitle\":\"$ttl\",\"pid\":${w.pid},\"xwayland\":false,\"pinned\":$pin,\"fullscreen\":$fs_n,\"fullscreenClient\":$fs_n,\"grouped\":[],\"tags\":[],\"focused\":$foc,\"focusHistoryID\":$fhid}")
+            let hhex = fmt_hex_u64(w.hwnd)
+            out.push_str("{\"address\":\"0x$hhex\",\"id\":${w.win_id},\"mapped\":true,\"hidden\":$hid,\"at\":[${r.x},${r.y}],\"size\":[${r.w},${r.h}],\"workspace\":{\"id\":${w.workspace},\"name\":\"${w.workspace}\"},\"floating\":$fl,\"pseudo\":$ps,\"monitor\":0,\"class\":\"$cls\",\"title\":\"$ttl\",\"initialClass\":\"$cls\",\"initialTitle\":\"$ttl\",\"pid\":${w.pid},\"xwayland\":false,\"pinned\":$pin,\"fullscreen\":$fs_n,\"fullscreenClient\":$fs_n,\"grouped\":[],\"tags\":[],\"focused\":$foc,\"focusHistoryID\":$fhid}")
         }
         out.push_str("]")
         return out.to_str() ?? "[]"
@@ -907,7 +954,8 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
             let w = c.windows[wi]
             let cls = json_esc(w.class_name)
             let ttl = json_esc(w.title)
-            return "{\"address\":\"0x${w.hwnd}\",\"id\":${w.win_id},\"workspace\":{\"id\":${w.workspace},\"name\":\"${w.workspace}\"},\"pid\":${w.pid},\"class\":\"$cls\",\"title\":\"$ttl\"}"
+            let hhex = fmt_hex_u64(w.hwnd)
+            return "{\"address\":\"0x$hhex\",\"id\":${w.win_id},\"workspace\":{\"id\":${w.workspace},\"name\":\"${w.workspace}\"},\"pid\":${w.pid},\"class\":\"$cls\",\"title\":\"$ttl\"}"
         }
         return "{}"
     }
@@ -921,7 +969,7 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
             let wa = if m.primary {
                 c.primary_work_area()
             } else {
-                let ins = c.safe_areas.insets_for(m.name)
+                let ins = c.insets_for_monitor(i, m.name)
                 let mb = if ins.is_zero() { m.work } else {
                     let sr = osmund_wm_core.safe_area.safe_rect_for(m.work.w, m.work.h, ins)
                     osmund_wm_core.layout.Rect { x: m.work.x + sr.x, y: m.work.y + sr.y, w: sr.w, h: sr.h }
@@ -938,7 +986,8 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
     if cmd == "activeworkspace" {
         let wi = c.ws_idx()
         let cnt = if c.config.layout_name == "master" { c.ws_masters[wi].windows.len().to_u32() } else { c.ws_trees[wi].window_count }
-        return "{\"id\":$wi,\"name\":\"$wi\",\"monitor\":\"DISPLAY-1\",\"windows\":$cnt,\"lastwindow\":\"0x${c.focused_win}\"}"
+        let fhex = fmt_hex_u64(c.focused_win.to_u64())
+        return "{\"id\":$wi,\"name\":\"$wi\",\"monitor\":\"DISPLAY-1\",\"windows\":$cnt,\"lastwindow\":\"0x$fhex\"}"
     }
     if cmd == "workspaces" {
         let out = std.bytes.Bytes.new()
@@ -948,7 +997,8 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
             let cnt = if c.config.layout_name == "master" { c.ws_masters[ws].windows.len().to_u32() } else { c.ws_trees[ws].window_count }
             if cnt > 0u32 || ws == c.ws_idx() {
                 if emitted > 0u32 { out.push_str(",") }
-                out.push_str("{\"id\":$ws,\"name\":\"$ws\",\"monitor\":\"DISPLAY-1\",\"windows\":$cnt,\"lastwindow\":\"0x${c.ws_focused[ws]}\"}")
+                let lhex = fmt_hex_u64(c.ws_focused[ws].to_u64())
+                out.push_str("{\"id\":$ws,\"name\":\"$ws\",\"monitor\":\"DISPLAY-1\",\"windows\":$cnt,\"lastwindow\":\"0x$lhex\"}")
                 emitted += 1u32
             }
         }
@@ -2323,7 +2373,7 @@ priv fn WinCompositor.build_semantic_tree(c: WinCompositor) -> osmund_wm_core.se
             rect: w.rect
             focused: w.win_id == c.focused_win, floating: w.floating, fullscreen: w.fullscreen
             visible: !w.minimized && !w.hidden_by_wm && (w.workspace == cur_ws || w.pinned), urgent: false, pinned: w.pinned
-            ipc_target: "dispatch focuswindow address:0x${w.win_id}", children: Vec.new()
+            ipc_target: "dispatch focuswindow address:0x${fmt_hex_u64(w.win_id.to_u64())}", children: Vec.new()
         })
     }
     tree
@@ -3004,6 +3054,43 @@ test "Shortcuts: our settings' list replaces the config's, typing is never touch
             assert Win32Platform.keys_event(w, 1u32, 0u32, 1u32, 0u32) == 0u32
             assert comp.handle_ipc("keypause 0") == "ok"
             assert Win32Platform.keys_event(w, 1u32, 0u32, 1u32, 0u32) == (9u32 << 16u32) + fire
+            }
+        }
+    }
+}
+
+test "SafeArea monitor aliases (primary, \\\\.\\DISPLAY1, DISPLAY1) and real hex address formatting" {
+    assert fmt_hex_u64(0u64) == "0"
+    assert fmt_hex_u64(255u64) == "ff"
+    assert fmt_hex_u64(0x1a2b3cu64) == "1a2b3c"
+
+    let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+    provide { std.sys.MemFs } {
+        provide { std.sys.SystemEnv } {
+            provide { Win32Platform } {
+            let comp = WinCompositor.new(move cfg, "", "", true)
+            comp.use_test_screen()
+            // Setting safe area under Windows "primary" alias shifts DISPLAY-1 work area!
+            assert comp.handle_ipc("dispatch safearea primary 0 0 160 0") == "ok"
+            let wa1 = comp.monitor_work_area(0u64)
+            assert wa1.x == 160i32 && wa1.w == 1760i32
+
+            // Setting under "\\.\DISPLAY1" also matches DISPLAY-1!
+            assert comp.handle_ipc("dispatch safearea_clear primary") == "ok"
+            assert comp.handle_ipc("dispatch safearea \\\\.\\DISPLAY1 0 0 140 0") == "ok"
+            let wa2 = comp.monitor_work_area(0u64)
+            assert wa2.x == 140i32 && wa2.w == 1780i32
+
+            // j/clients emits real hex after 0x (hwnd 256 -> "0x100", not "0x256")
+            comp.windows.push(ManagedWin {
+                win_id: 1u32, hwnd: 256u64, pid: 100u32, workspace: 1u32,
+                title: "HexCheck", class_name: "Test",
+                floating: false, minimized: false, fullscreen: false, pseudo: false,
+                pinned: false, hidden_by_wm: false, mode_float: false, group_id: 0u32,
+                rect: osmund_wm_core.layout.Rect { x: 160i32, y: 0i32, w: 800i32, h: 600i32 },
+            })
+            let clients = comp.handle_ipc("j/clients")
+            assert clients.contains("\"address\":\"0x100\"")
             }
         }
     }

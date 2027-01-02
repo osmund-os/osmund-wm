@@ -28,6 +28,9 @@
 #ifndef DWMWA_BORDER_COLOR
 #define DWMWA_BORDER_COLOR 34
 #endif
+#ifndef DWMWA_CLOAK
+#define DWMWA_CLOAK 13
+#endif
 #ifndef DWMWA_CLOAKED
 #define DWMWA_CLOAKED 14
 #endif
@@ -41,6 +44,61 @@ static HWINEVENTHOOK g_hook_fg = NULL;
 static HWINEVENTHOOK g_hook_obj = NULL;
 static HWINEVENTHOOK g_hook_drag = NULL;
 static int g_wsa_ready = 0;
+
+/* Track every window cloaked by osmund-wm-win so exit or unhandled crash restores them all. */
+#define OSW_CLOAK_MAX 256u
+static SRWLOCK g_cloak_lock = SRWLOCK_INIT;
+static HWND g_cloaked[OSW_CLOAK_MAX];
+static size_t g_cloaked_count = 0u;
+static int g_cloak_atexit_ready = 0;
+
+static void cloak_track_add(HWND hwnd) {
+    AcquireSRWLockExclusive(&g_cloak_lock);
+    for (size_t i = 0; i < g_cloaked_count; i++) {
+        if (g_cloaked[i] == hwnd) {
+            ReleaseSRWLockExclusive(&g_cloak_lock);
+            return;
+        }
+    }
+    if (g_cloaked_count < OSW_CLOAK_MAX) {
+        g_cloaked[g_cloaked_count++] = hwnd;
+    }
+    ReleaseSRWLockExclusive(&g_cloak_lock);
+}
+
+static void cloak_track_remove(HWND hwnd) {
+    AcquireSRWLockExclusive(&g_cloak_lock);
+    for (size_t i = 0; i < g_cloaked_count; i++) {
+        if (g_cloaked[i] == hwnd) {
+            g_cloaked[i] = g_cloaked[--g_cloaked_count];
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_cloak_lock);
+}
+
+static void uncloak_all_windows(void) {
+    HWND copy[OSW_CLOAK_MAX];
+    size_t n = 0u;
+    AcquireSRWLockExclusive(&g_cloak_lock);
+    n = g_cloaked_count;
+    for (size_t i = 0; i < n; i++) copy[i] = g_cloaked[i];
+    g_cloaked_count = 0u;
+    ReleaseSRWLockExclusive(&g_cloak_lock);
+    BOOL uncloak = FALSE;
+    for (size_t i = 0; i < n; i++) {
+        if (IsWindow(copy[i])) {
+            DwmSetWindowAttribute(copy[i], DWMWA_CLOAK, &uncloak, sizeof(uncloak));
+            if (!IsWindowVisible(copy[i])) ShowWindow(copy[i], SW_SHOWNA);
+        }
+    }
+}
+
+static LONG WINAPI on_unhandled_exception(EXCEPTION_POINTERS *info) {
+    (void)info;
+    uncloak_all_windows();
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 
 /* ---------------- Real title-bar / border drags (EVENT_SYSTEM_MOVESIZESTART/END) ----------------
  * WINEVENT_OUTOFCONTEXT callbacks run on the WM thread while it pumps messages, so this state is
@@ -316,6 +374,11 @@ static BOOL WINAPI on_console_ctrl(DWORD ctrl_type) {
 void osw_win_install_ctrl_handler(void) {
     InterlockedExchange(&g_win_quit, 0);
     SetConsoleCtrlHandler(on_console_ctrl, TRUE);
+    if (!g_cloak_atexit_ready) {
+        g_cloak_atexit_ready = 1;
+        atexit(uncloak_all_windows);
+        SetUnhandledExceptionFilter(on_unhandled_exception);
+    }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (!g_wsa_ready) {
         WSADATA wsa;
@@ -597,7 +660,20 @@ void osw_win_close_window(uint64_t hwnd_raw) {
 
 void osw_win_show_window(uint64_t hwnd_raw, uint32_t visible) {
     HWND hwnd = (HWND)(uintptr_t)hwnd_raw;
-    if (!IsWindow(hwnd)) return;
+    if (!IsWindow(hwnd)) {
+        cloak_track_remove(hwnd);
+        return;
+    }
+    BOOL cloak = visible ? FALSE : TRUE;
+    if (SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak)))) {
+        if (visible) {
+            cloak_track_remove(hwnd);
+            if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOWNA);
+        } else {
+            cloak_track_add(hwnd);
+        }
+        return;
+    }
     ShowWindow(hwnd, visible ? SW_SHOWNA : SW_HIDE);
 }
 
