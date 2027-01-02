@@ -489,7 +489,7 @@ pub struct DisplayBackend {
     pub width: i32
     pub height: i32
     pub refresh_mhz: i32
-    drm_fd: i32
+    drm_fds: Vec<i32>
     /// Empty when nothing is connected: everything keeps running, but nothing is drawn.
     pub outputs: Vec<OutputInfo>
     pub evdev_fds: Vec<i32>
@@ -507,7 +507,7 @@ pub struct DisplayBackend {
     pub dead_fds: Vec<i32>
     /// Releases owed for devices that went away, for the next `poll_events`.
     pub owed: Vec<osmund_wm_core.input_devices.InputAction>
-    pub drm_id: (u32, u32)
+    pub drm_ids: Vec<(u32, u32)>
     pub seat: osmund_wm.seat.Seat
     /// The screen belongs to another console, or logind has paused it: draw nothing.
     pub paused: bool
@@ -523,7 +523,7 @@ pub fn DisplayBackend.headless(width: i32, height: i32) -> DisplayBackend {
         width: width
         height: height
         refresh_mhz: 60000i32
-        drm_fd: -1i32
+        drm_fds: Vec.new()
         outputs: Vec.new()
         evdev_fds: Vec.new()
         evdev_ids: Vec.new()
@@ -534,7 +534,7 @@ pub fn DisplayBackend.headless(width: i32, height: i32) -> DisplayBackend {
         last_key_ms: 0u64
         dead_fds: Vec.new()
         owed: Vec.new()
-        drm_id: (0u32, 0u32)
+        drm_ids: Vec.new()
         seat: osmund_wm.seat.Seat.none()
         paused: false
         screens_due: false
@@ -550,7 +550,7 @@ pub fn DisplayBackend.open_nested(host_socket_path: str, width: i32, height: i32
             width: width
             height: height
             refresh_mhz: 60000i32
-            drm_fd: -1i32
+            drm_fds: Vec.new()
             outputs: Vec.new()
             evdev_fds: Vec.new()
         evdev_ids: Vec.new()
@@ -561,7 +561,7 @@ pub fn DisplayBackend.open_nested(host_socket_path: str, width: i32, height: i32
         last_key_ms: 0u64
         dead_fds: Vec.new()
         owed: Vec.new()
-        drm_id: (0u32, 0u32)
+        drm_ids: Vec.new()
         seat: osmund_wm.seat.Seat.none()
         paused: false
         screens_due: false
@@ -571,32 +571,53 @@ pub fn DisplayBackend.open_nested(host_socket_path: str, width: i32, height: i32
     .None
 }
 
-/// Opens the screen and input devices of this login session. `.None`, with the reason on stderr, when it cannot.
+priv fn card_has_connectors(entries: [str], card: u32) -> bool {
+    let prefix = "card$card-"
+    for i in 0..entries.len() {
+        if entries[i].starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn has_drm_id(ids: [(u32, u32)], dev: (u32, u32)) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] == dev { return true }
+    }
+    false
+}
+
+/// Opens the screen and input devices of this login session across all KMS cards (including secondary/NVIDIA GPUs).
+/// Returns `.None`, with the reason on stderr, when no connected display can be set up.
 pub fn DisplayBackend.open_drm(seat_cfg: osmund_wm.seat.SeatConfig) -> Option<DisplayBackend> needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let .Some(seat) = osmund_wm.seat.Seat.open(seat_cfg) else {
         std.sys.Stdio.eprintln("osmund-wm: cannot control this login session: systemd-logind and seatd are unavailable, or another desktop is running in it")
         return .None
     }
-    let drm_fd = -1i32
-    let drm_id = (0u32, 0u32)
+    let raw_entries = try { std.sys.Fs.list("/sys/class/drm")? } catch { _ => Vec.new() }
+    let drm_entries: Vec<str> = Vec.new()
+    for i in 0..raw_entries.len() { drm_entries.push(raw_entries[i].name.clone()) }
+    let drm_fds: Vec<i32> = Vec.new()
+    let drm_ids: Vec<(u32, u32)> = Vec.new()
     let outputs: Vec<OutputInfo> = Vec.new()
     for card in 0..8u32 {
         let (ma, mi) = osmund_wm.seat.read_devnum("/sys/class/drm/card$card/dev")
         if ma == 0u32 { continue }
+        // Skip render-only cards (e.g. panfrost card0 on Pixel 6 Pro) when sysfs lists connectors
+        if !drm_entries.is_empty() && !card_has_connectors(drm_entries, card) { continue }
         let fd = seat.take_device("/dev/dri/card$card", ma, mi)
         if fd < 0i32 { continue }
         let _ = osmund_wm.os_unix.PosixScm.drm_sync(fd)
-        outputs = read_outputs(outputs)
-        if !outputs.is_empty() {
-            drm_fd = fd
-            drm_id = (ma, mi)
-            break
-        }
-        osmund_wm.os_unix.close_raw_fd(fd)
-        seat.release(ma, mi)
+        drm_fds.push(fd)
+        drm_ids.push((ma, mi))
     }
-    if drm_fd < 0i32 {
+    outputs = read_outputs(outputs)
+    if outputs.is_empty() {
         std.sys.Stdio.eprintln("osmund-wm: no usable screen: no connected display could be set up")
+        for i in 0..drm_fds.len() {
+            osmund_wm.os_unix.PosixScm.drm_close(drm_fds[i])
+            let (ma, mi) = drm_ids[i]
+            seat.release(ma, mi)
+        }
         seat.close()
         return .None
     }
@@ -607,7 +628,7 @@ pub fn DisplayBackend.open_drm(seat_cfg: osmund_wm.seat.SeatConfig) -> Option<Di
         width: w
         height: h
         refresh_mhz: hz
-        drm_fd: drm_fd
+        drm_fds: move drm_fds
         outputs: move outputs
         evdev_fds: Vec.new()
         evdev_ids: Vec.new()
@@ -618,7 +639,7 @@ pub fn DisplayBackend.open_drm(seat_cfg: osmund_wm.seat.SeatConfig) -> Option<Di
         last_key_ms: 0u64
         dead_fds: Vec.new()
         owed: Vec.new()
-        drm_id: drm_id
+        drm_ids: move drm_ids
         seat: move seat
         paused: false
         screens_due: false
@@ -761,7 +782,7 @@ pub fn DisplayBackend.poll_seat(mut b: DisplayBackend, mut new_fds: Vec<i32>, mu
     for ei in 0..n {
         match b.seat.events[ei] {
             .Pause { major, minor } => {
-                if (major, minor) == b.drm_id {
+                if has_drm_id(b.drm_ids, (major, minor)) {
                     b.paused = true
                     changed = true
                 }
@@ -778,7 +799,7 @@ pub fn DisplayBackend.poll_seat(mut b: DisplayBackend, mut new_fds: Vec<i32>, mu
             }
             .Resume { major, minor, fd } => {
                 let used = false
-                if (major, minor) == b.drm_id {
+                if has_drm_id(b.drm_ids, (major, minor)) {
                     // Same open file as the one we hold, with DRM master back
                     b.paused = false
                     b.screens_due = true
@@ -916,7 +937,11 @@ priv fn read_outputs(old: [OutputInfo]) -> Vec<OutputInfo> needs { osmund_wm.os_
 pub fn DisplayBackend.rescan_screens(mut b: DisplayBackend) -> bool needs { osmund_wm.os_unix.PosixScm, std.sys.Stdio } {
     if !b.screens_due || b.paused || b.kind != .DrmKms { return false }
     b.screens_due = false
-    if osmund_wm.os_unix.PosixScm.drm_sync(b.drm_fd) == 0u32 { return false }
+    let any_changed = false
+    for i in 0..b.drm_fds.len() {
+        if osmund_wm.os_unix.PosixScm.drm_sync(b.drm_fds[i]) != 0u32 { any_changed = true }
+    }
+    if !any_changed { return false }
     b.outputs = read_outputs(b.outputs)
     // A screen that was set up again is lit, whatever it was before
     for i in 0..b.outputs.len() { if b.outputs[i].off { let _ = osmund_wm.os_unix.PosixScm.drm_off(b.outputs[i].handle) } }
@@ -978,9 +1003,16 @@ pub fn DisplayBackend.present(mut b: DisplayBackend, handle: i32, pixels: [u32],
     }
 }
 
-pub fn DisplayBackend.close(mut b: DisplayBackend) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
-    osmund_wm.os_unix.PosixScm.drm_close(b.drm_fd)
-    b.drm_fd = -1i32
+pub fn DisplayBackend.close(mut b: DisplayBackend) needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock } {
+    for i in 0..b.drm_fds.len() {
+        osmund_wm.os_unix.PosixScm.drm_close(b.drm_fds[i])
+        if i < b.drm_ids.len() {
+            let (ma, mi) = b.drm_ids[i]
+            b.seat.release(ma, mi)
+        }
+    }
+    b.drm_fds.clear()
+    b.drm_ids.clear()
     b.outputs.clear()
     for i in 0..b.evdev_fds.len() {
         if b.evdev_fds[i] >= 0i32 { osmund_wm.os_unix.close_raw_fd(b.evdev_fds[i]) }
@@ -1046,4 +1078,18 @@ test "NestedWlClient allocates strictly sequential client IDs regardless of host
             assert evs.len() == 1u64 && evs[0u64] == .Configured
         }
     }
+}
+
+test "multi-card DRM: skips render-only cards and detects hybrid Intel + NVIDIA KMS cards" {
+    let phone: [str; 4] = ["card0", "card1", "card1-DSI-1", "renderD128"]
+    assert !card_has_connectors(phone, 0u32)
+    assert card_has_connectors(phone, 1u32)
+
+    let laptop: [str; 6] = ["card1", "card1-eDP-1", "card2", "card2-HDMI-A-2", "renderD128", "renderD129"]
+    assert card_has_connectors(laptop, 1u32)
+    assert card_has_connectors(laptop, 2u32)
+    assert !card_has_connectors(laptop, 0u32)
+
+    let ids: [(u32, u32); 2] = [(226u32, 1u32), (226u32, 2u32)]
+    assert has_drm_id(ids, (226u32, 1u32)) && has_drm_id(ids, (226u32, 2u32)) && !has_drm_id(ids, (226u32, 0u32))
 }
