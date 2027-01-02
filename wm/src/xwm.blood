@@ -1,0 +1,736 @@
+/// Pure zero-`unsafe` Bloodlang X11 Window Manager for rootless Xwayland (`-wm <fd>`).
+///
+/// Speaks the X11 core wire protocol directly over the Unix `socketpair` passed to `Xwayland -wm`:
+/// zero `libxcb`, zero `libX11`, zero RAM when idle (lazy socket activation on `/tmp/.X11-unix/X<N>`).
+namespace osmund_wm.xwm
+
+@derive(Copy, Eq, Show)
+pub enum XwmState {
+    Dormant
+    Connecting
+    Ready
+}
+
+pub enum XwmEvent {
+    SurfaceSerial {
+        xid: u32
+        serial: u64
+        title: str
+        app_id: str
+        floating: bool
+        override_redirect: bool
+        x: i32
+        y: i32
+        w: i32
+        h: i32
+    }
+    TitleChanged { xid: u32, title: str }
+    ClassChanged { xid: u32, app_id: str }
+    Unmapped { xid: u32, win_id: u32 }
+    Destroyed { xid: u32, win_id: u32 }
+    Disconnected
+}
+
+@derive(Copy)
+priv struct PendingReq {
+    seq: u16
+    kind: u8   // 1..=12 = InternAtom slot, 20 = GetProperty(title), 21 = GetProperty(class), 22 = GetProperty(wtype)
+    xid: u32
+}
+
+pub struct X11ClientWin {
+    pub xid: u32
+    pub serial: u64
+    pub win_id: u32
+    pub title: str
+    pub app_id: str
+    pub floating: bool
+    pub override_redirect: bool
+    pub mapped: bool
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+pub struct Xwm {
+    pub state: XwmState
+    pub listen_fd: i32
+    pub display_num: i32
+    pub wm_fd: i32
+    pub pid: i32
+    pub root: u32
+    pub wm_win: u32
+    pub seq: u16
+    // Interned atoms (0 until reply arrives)
+    pub atom_wl_surface_serial: u32
+    pub atom_wm_protocols: u32
+    pub atom_wm_delete_window: u32
+    pub atom_net_wm_name: u32
+    pub atom_utf8_string: u32
+    pub atom_wm_class: u32
+    pub atom_wm_name: u32
+    pub atom_net_wm_window_type: u32
+    pub atom_net_wm_window_type_dialog: u32
+    pub atom_net_wm_state: u32
+    pub atom_net_wm_state_fullscreen: u32
+    pub atom_net_active_window: u32
+    pub windows: Vec<X11ClientWin>
+    pub events: Vec<XwmEvent>
+    pending: Vec<PendingReq>
+    in_buf: std.bytes.Bytes
+    out_buf: std.bytes.Bytes
+    rx: [u8; 8192]
+    rx_fds: [i32; 8]
+}
+
+pub fn Xwm.new() -> Xwm {
+    Xwm {
+        state: .Dormant
+        listen_fd: -1i32
+        display_num: -1i32
+        wm_fd: -1i32
+        pid: -1i32
+        root: 0u32
+        wm_win: 0u32
+        seq: 0u16
+        atom_wl_surface_serial: 0u32
+        atom_wm_protocols: 0u32
+        atom_wm_delete_window: 0u32
+        atom_net_wm_name: 0u32
+        atom_utf8_string: 0u32
+        atom_wm_class: 0u32
+        atom_wm_name: 0u32
+        atom_net_wm_window_type: 0u32
+        atom_net_wm_window_type_dialog: 0u32
+        atom_net_wm_state: 0u32
+        atom_net_wm_state_fullscreen: 0u32
+        atom_net_active_window: 0u32
+        windows: Vec.new()
+        events: Vec.new()
+        pending: Vec.new()
+        in_buf: std.bytes.Bytes.new()
+        out_buf: std.bytes.Bytes.new()
+        rx: [0u8; 8192]
+        rx_fds: [-1i32; 8]
+    }
+}
+
+/// Opens the lazy X11 Unix socket `/tmp/.X11-unix/X<N>` and exports `DISPLAY=:<N>`.
+pub fn Xwm.start_listening(mut x: Xwm) -> bool needs { osmund_wm.os_unix.PosixScm } {
+    if x.listen_fd >= 0i32 { return true }
+    let dnum = -1i32
+    let lfd = osmund_wm.os_unix.PosixScm.xwayland_listen(mut dnum)
+    if lfd < 0i32 || dnum < 0i32 { return false }
+    x.listen_fd = lfd
+    x.display_num = dnum
+    true
+}
+
+/// Spawns `Xwayland :<N> -rootless -noreset -listenfd ... -wm ...` and initiates the X11 WM handshake.
+pub fn Xwm.launch(mut x: Xwm, wl_display: str) -> bool needs { osmund_wm.os_unix.PosixScm } {
+    if x.wm_fd >= 0i32 { return true }
+    if x.listen_fd < 0i32 && !x.start_listening() { return false }
+    let wfd = -1i32
+    let wl_b: [u8] = wl_display
+    let pid = osmund_wm.os_unix.PosixScm.xwayland_launch(wl_b, x.display_num, x.listen_fd, mut wfd)
+    if pid <= 0i32 || wfd < 0i32 { return false }
+    x.pid = pid
+    x.wm_fd = wfd
+    x.state = .Connecting
+    x.seq = 0u16
+    x.in_buf.clear()
+    x.out_buf.clear()
+    x.pending.clear()
+    // X11 Client Setup: little-endian ('l'), protocol 11.0, no auth
+    x.out_buf.push_byte(0x6Cu8)
+    x.out_buf.push_byte(0u8)
+    x.out_buf.push_u16_le(11u16)
+    x.out_buf.push_u16_le(0u16)
+    x.out_buf.push_u16_le(0u16)
+    x.out_buf.push_u16_le(0u16)
+    x.out_buf.push_u16_le(0u16)
+    x.flush()
+    true
+}
+
+pub fn Xwm.flush(mut x: Xwm) needs { osmund_wm.os_unix.PosixScm } {
+    if x.wm_fd < 0i32 || x.out_buf.is_empty() { return }
+    let none: [i32; 0] = []
+    let n = osmund_wm.os_unix.PosixScm.send_with_fds(x.wm_fd, x.out_buf.view_of(), none)
+    if n > 0i64 {
+        let sent = n.to_u64()
+        if sent >= x.out_buf.len() {
+            x.out_buf.clear()
+        } else {
+            let rem = x.out_buf.view_of()[sent..x.out_buf.len()].to_vec()
+            x.out_buf.clear()
+            x.out_buf.push_bytes(rem)
+        }
+    }
+}
+
+priv fn Xwm.next_seq(mut x: Xwm) -> u16 {
+    x.seq = x.seq + 1u16
+    x.seq
+}
+
+priv fn Xwm.intern_atom(mut x: Xwm, slot: u8, name: str) {
+    let nlen = name.len()
+    let pad = (4u64 - (nlen % 4u64)) % 4u64
+    let words = (8u64 + nlen + pad) / 4u64
+    let seq = x.next_seq()
+    x.out_buf.push_byte(16u8) // InternAtom
+    x.out_buf.push_byte(0u8)  // only_if_exists = false
+    x.out_buf.push_u16_le(words.to_u16())
+    x.out_buf.push_u16_le(nlen.to_u16())
+    x.out_buf.push_u16_le(0u16)
+    x.out_buf.push_str(name)
+    for _ in 0..pad { x.out_buf.push_byte(0u8) }
+    x.pending.push(PendingReq { seq: seq, kind: slot, xid: 0u32 })
+}
+
+priv fn Xwm.create_wm_window(mut x: Xwm, wid: u32, root: u32) {
+    // CreateWindow (op=1, depth=0, len=8 words, wid, parent=root, 0,0, 1,1, border=0, class=2 InputOnly, visual=0, mask=0)
+    let _ = x.next_seq()
+    x.out_buf.push_byte(1u8)
+    x.out_buf.push_byte(0u8)
+    x.out_buf.push_u16_le(8u16)
+    x.out_buf.push_u32_le(wid)
+    x.out_buf.push_u32_le(root)
+    x.out_buf.push_u16_le(0u16)
+    x.out_buf.push_u16_le(0u16)
+    x.out_buf.push_u16_le(1u16)
+    x.out_buf.push_u16_le(1u16)
+    x.out_buf.push_u16_le(0u16)
+    x.out_buf.push_u16_le(2u16) // InputOnly
+    x.out_buf.push_u32_le(0u32)
+    x.out_buf.push_u32_le(0u32)
+}
+
+priv fn Xwm.set_selection_owner(mut x: Xwm, owner: u32, selection: u32) {
+    // SetSelectionOwner (op=22, len=4 words, owner, selection, time=CurrentTime=0)
+    let _ = x.next_seq()
+    x.out_buf.push_byte(22u8)
+    x.out_buf.push_byte(0u8)
+    x.out_buf.push_u16_le(4u16)
+    x.out_buf.push_u32_le(owner)
+    x.out_buf.push_u32_le(selection)
+    x.out_buf.push_u32_le(0u32)
+}
+
+priv fn Xwm.query_composite(mut x: Xwm) {
+    // QueryExtension (op=98) for "Composite" (len=9, pad=3 -> 5 words)
+    let seq = x.next_seq()
+    x.out_buf.push_byte(98u8)
+    x.out_buf.push_byte(0u8)
+    x.out_buf.push_u16_le(5u16)
+    x.out_buf.push_u16_le(9u16)
+    x.out_buf.push_u16_le(0u16)
+    x.out_buf.push_str("Composite")
+    x.out_buf.push_byte(0u8)
+    x.out_buf.push_byte(0u8)
+    x.out_buf.push_byte(0u8)
+    x.pending.push(PendingReq { seq: seq, kind: 14u8, xid: 0u32 })
+}
+
+priv fn Xwm.redirect_subwindows(mut x: Xwm, comp_major: u8, root: u32) {
+    // CompositeQueryVersion(0, 4)
+    let _ = x.next_seq()
+    x.out_buf.push_byte(comp_major)
+    x.out_buf.push_byte(0u8)
+    x.out_buf.push_u16_le(3u16)
+    x.out_buf.push_u32_le(0u32)
+    x.out_buf.push_u32_le(4u32)
+    // CompositeRedirectSubwindows(root, update=1 Manual)
+    let _ = x.next_seq()
+    x.out_buf.push_byte(comp_major)
+    x.out_buf.push_byte(2u8)
+    x.out_buf.push_u16_le(3u16)
+    x.out_buf.push_u32_le(root)
+    x.out_buf.push_byte(1u8)
+    x.out_buf.push_byte(0u8)
+    x.out_buf.push_byte(0u8)
+    x.out_buf.push_byte(0u8)
+}
+
+priv fn Xwm.select_events(mut x: Xwm, win: u32, mask: u32) {
+    let _ = x.next_seq()
+    x.out_buf.push_byte(2u8) // ChangeWindowAttributes
+    x.out_buf.push_byte(0u8)
+    x.out_buf.push_u16_le(4u16)
+    x.out_buf.push_u32_le(win)
+    x.out_buf.push_u32_le(0x0000_0800u32) // CWEventMask
+    x.out_buf.push_u32_le(mask)
+}
+
+priv fn Xwm.map_window(mut x: Xwm, win: u32) {
+    let _ = x.next_seq()
+    x.out_buf.push_byte(8u8) // MapWindow
+    x.out_buf.push_byte(0u8)
+    x.out_buf.push_u16_le(2u16)
+    x.out_buf.push_u32_le(win)
+}
+
+priv fn Xwm.query_property(mut x: Xwm, xid: u32, prop_atom: u32, kind: u8) {
+    if prop_atom == 0u32 { return }
+    let seq = x.next_seq()
+    x.out_buf.push_byte(20u8) // GetProperty
+    x.out_buf.push_byte(0u8)  // delete = false
+    x.out_buf.push_u16_le(6u16)
+    x.out_buf.push_u32_le(xid)
+    x.out_buf.push_u32_le(prop_atom)
+    x.out_buf.push_u32_le(0u32)  // AnyPropertyType
+    x.out_buf.push_u32_le(0u32)  // offset
+    x.out_buf.push_u32_le(64u32) // up to 256 bytes
+    x.pending.push(PendingReq { seq: seq, kind: kind, xid: xid })
+}
+
+pub fn Xwm.configure_window(mut x: Xwm, xid: u32, px: i32, py: i32, pw: i32, ph: i32) needs { osmund_wm.os_unix.PosixScm } {
+    if x.state != .Ready || x.wm_fd < 0i32 || xid == 0u32 { return }
+    let w = std.num.max(pw, 1i32).to_u32()
+    let h = std.num.max(ph, 1i32).to_u32()
+    let _ = x.next_seq()
+    x.out_buf.push_byte(12u8) // ConfigureWindow
+    x.out_buf.push_byte(0u8)
+    x.out_buf.push_u16_le(7u16) // 3 header + 4 values (x, y, w, h)
+    x.out_buf.push_u32_le(xid)
+    x.out_buf.push_u16_le(0x000Fu16) // X | Y | Width | Height
+    x.out_buf.push_u16_le(0u16)
+    x.out_buf.push_u32_le(px.to_u32())
+    x.out_buf.push_u32_le(py.to_u32())
+    x.out_buf.push_u32_le(w)
+    x.out_buf.push_u32_le(h)
+    x.flush()
+}
+
+pub fn Xwm.set_input_focus(mut x: Xwm, xid: u32) needs { osmund_wm.os_unix.PosixScm } {
+    if x.state != .Ready || x.wm_fd < 0i32 || xid == 0u32 { return }
+    // Raise above siblings
+    let _ = x.next_seq()
+    x.out_buf.push_byte(12u8)
+    x.out_buf.push_byte(0u8)
+    x.out_buf.push_u16_le(4u16)
+    x.out_buf.push_u32_le(xid)
+    x.out_buf.push_u16_le(0x0040u16) // StackMode
+    x.out_buf.push_u16_le(0u16)
+    x.out_buf.push_u32_le(0u32) // Above
+    // SetInputFocus(revert_to=PointerRoot=1, focus=xid, time=CurrentTime=0)
+    let _ = x.next_seq()
+    x.out_buf.push_byte(42u8)
+    x.out_buf.push_byte(1u8)
+    x.out_buf.push_u16_le(3u16)
+    x.out_buf.push_u32_le(xid)
+    x.out_buf.push_u32_le(0u32)
+    x.flush()
+}
+
+pub fn Xwm.close_window(mut x: Xwm, xid: u32) needs { osmund_wm.os_unix.PosixScm } {
+    if x.state != .Ready || x.wm_fd < 0i32 || xid == 0u32 { return }
+    if x.atom_wm_protocols != 0u32 && x.atom_wm_delete_window != 0u32 {
+        // SendEvent(propagate=0, destination=xid, event_mask=0, ClientMessage(WM_PROTOCOLS, WM_DELETE_WINDOW))
+        let _ = x.next_seq()
+        x.out_buf.push_byte(25u8)
+        x.out_buf.push_byte(0u8)
+        x.out_buf.push_u16_le(11u16)
+        x.out_buf.push_u32_le(xid)
+        x.out_buf.push_u32_le(0u32)
+        // 32-byte ClientMessage
+        x.out_buf.push_byte(33u8)
+        x.out_buf.push_byte(32u8)
+        x.out_buf.push_u16_le(0u16)
+        x.out_buf.push_u32_le(xid)
+        x.out_buf.push_u32_le(x.atom_wm_protocols)
+        x.out_buf.push_u32_le(x.atom_wm_delete_window)
+        x.out_buf.push_u32_le(0u32)
+        x.out_buf.push_u32_le(0u32)
+        x.out_buf.push_u32_le(0u32)
+        x.out_buf.push_u32_le(0u32)
+    } else {
+        // Fallback: DestroyWindow (opcode 4)
+        let _ = x.next_seq()
+        x.out_buf.push_byte(4u8)
+        x.out_buf.push_byte(0u8)
+        x.out_buf.push_u16_le(2u16)
+        x.out_buf.push_u32_le(xid)
+    }
+    x.flush()
+}
+
+pub fn Xwm.find_win_idx(x: Xwm, xid: u32) -> Option<u64> {
+    for i in 0..x.windows.len() {
+        if x.windows[i].xid == xid { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Xwm.find_by_win_id(x: Xwm, win_id: u32) -> Option<u32> {
+    for i in 0..x.windows.len() {
+        if x.windows[i].win_id == win_id { return .Some(x.windows[i].xid) }
+    }
+    .None
+}
+
+pub fn Xwm.bind_win_id(mut x: Xwm, xid: u32, win_id: u32) {
+    if x.find_win_idx(xid) is .Some(i) {
+        x.windows[i].win_id = win_id
+        x.windows[i].mapped = true
+    }
+}
+
+priv fn Xwm.drop_in(mut x: Xwm, n: u64) {
+    if n >= x.in_buf.len() {
+        x.in_buf.clear()
+    } else {
+        let rem = x.in_buf.view_of()[n..x.in_buf.len()].to_vec()
+        x.in_buf.clear()
+        x.in_buf.push_bytes(rem)
+    }
+}
+
+priv fn parse_setup_root(b: [u8]) -> Option<(u32, u32, u64)> {
+    if b.len() < 8u64 { return .None }
+    let extra_words = std.bytes.load_u16_le(b, 6u64).to_u64()
+    let total = 8u64 + extra_words * 4u64
+    if b.len() < total { return .None }
+    if b[0u64] != 1u8 || total < 44u64 { return .Some((0u32, 0u32, total)) }
+    let res_base = std.bytes.load_u32_le(b, 12u64)
+    let vendor_len = std.bytes.load_u16_le(b, 24u64).to_u64()
+    let num_formats = b[29u64].to_u64()
+    let vendor_pad = (vendor_len + 3u64) / 4u64 * 4u64
+    let screen_off = 40u64 + vendor_pad + num_formats * 8u64
+    if screen_off + 4u64 > total { return .Some((0u32, 0u32, total)) }
+    .Some((std.bytes.load_u32_le(b, screen_off), res_base, total))
+}
+
+priv fn read_i16_le(b: [u8], off: u64) -> i32 {
+    let u = std.bytes.load_u16_le(b, off).to_i32()
+    if u >= 32768i32 { u - 65536i32 } else { u }
+}
+
+priv fn clean_x11_str(raw: [u8]) -> str {
+    let end = raw.len()
+    for i in 0..raw.len() {
+        if raw[i] == 0u8 { end = i; break }
+    }
+    try { std.text.from_utf8_slice(raw[0u64..end])? } catch { _ => "" }
+}
+
+priv fn parse_wm_class(raw: [u8]) -> str {
+    // WM_CLASS is "instance\0class\0" -> prefer class (second string), fallback to instance
+    let first_nul = for i in 0..raw.len() {
+        if raw[i] == 0u8 { break i }
+    } else { raw.len() }
+    if first_nul + 1u64 < raw.len() {
+        let cls = clean_x11_str(raw[first_nul + 1u64..raw.len()])
+        if !cls.is_empty() { return cls }
+    }
+    clean_x11_str(raw[0u64..first_nul])
+}
+
+priv fn Xwm.handle_reply(mut x: Xwm, b: [u8]) {
+    if b.len() < 32u64 { return }
+    let seq = std.bytes.load_u16_le(b, 2u64)
+    let found_kind: u8 = 0u8
+    let found_xid: u32 = 0u32
+    let pi = 0u64
+    while pi < x.pending.len() {
+        if x.pending[pi].seq == seq {
+            found_kind = x.pending[pi].kind
+            found_xid = x.pending[pi].xid
+            let _ = try { let _ = x.pending.remove(pi)?; true } catch { _ => false }
+            break
+        }
+        pi += 1u64
+    }
+    if found_kind == 0u8 { return }
+    if found_kind <= 13u8 {
+        let atom = std.bytes.load_u32_le(b, 8u64)
+        if found_kind == 1u8 { x.atom_wl_surface_serial = atom }
+        else if found_kind == 2u8 { x.atom_wm_protocols = atom }
+        else if found_kind == 3u8 { x.atom_wm_delete_window = atom }
+        else if found_kind == 4u8 { x.atom_net_wm_name = atom }
+        else if found_kind == 5u8 { x.atom_utf8_string = atom }
+        else if found_kind == 6u8 { x.atom_wm_class = atom }
+        else if found_kind == 7u8 { x.atom_wm_name = atom }
+        else if found_kind == 8u8 { x.atom_net_wm_window_type = atom }
+        else if found_kind == 9u8 { x.atom_net_wm_window_type_dialog = atom }
+        else if found_kind == 10u8 { x.atom_net_wm_state = atom }
+        else if found_kind == 11u8 { x.atom_net_wm_state_fullscreen = atom }
+        else if found_kind == 12u8 { x.atom_net_active_window = atom }
+        else if found_kind == 13u8 && x.wm_win != 0u32 && atom != 0u32 {
+            // Claim WM_S0 selection so Xwayland starts accepting X11 clients on -listenfd
+            x.set_selection_owner(x.wm_win, atom)
+        }
+        return
+    }
+    if found_kind == 14u8 {
+        if b[8u64] != 0u8 && x.root != 0u32 {
+            // Redirect root subwindows via XComposite so Xwayland creates wl_surfaces + WL_SURFACE_SERIAL
+            x.redirect_subwindows(b[9u64], x.root)
+        }
+        return
+    }
+    let fmt = b[1u64]
+    let vlen = std.bytes.load_u32_le(b, 16u64).to_u64()
+    if fmt == 8u8 && vlen > 0u64 && 32u64 + vlen <= b.len() {
+        let data = b[32u64..32u64 + vlen]
+        if found_kind == 20u8 {
+            let title = clean_x11_str(data)
+            if !title.is_empty() {
+                if x.find_win_idx(found_xid) is .Some(wi) { x.windows[wi].title = title.clone() }
+                x.events.push(.TitleChanged { xid: found_xid, title: move title })
+            }
+        } else if found_kind == 21u8 {
+            let cls = parse_wm_class(data)
+            if !cls.is_empty() {
+                if x.find_win_idx(found_xid) is .Some(wi) { x.windows[wi].app_id = cls.clone() }
+                x.events.push(.ClassChanged { xid: found_xid, app_id: move cls })
+            }
+        }
+    } else if fmt == 32u8 && vlen > 0u64 && 32u64 + 4u64 <= b.len() && found_kind == 22u8 {
+        let wtype = std.bytes.load_u32_le(b, 32u64)
+        if wtype == x.atom_net_wm_window_type_dialog && x.atom_net_wm_window_type_dialog != 0u32 {
+            if x.find_win_idx(found_xid) is .Some(wi) { x.windows[wi].floating = true }
+        }
+    }
+}
+
+priv fn Xwm.handle_event(mut x: Xwm, b: [u8]) {
+    let code = b[0u64] & 0x7Fu8
+    if code == 16u8 {
+        // CreateNotify
+        let xid = std.bytes.load_u32_le(b, 8u64)
+        let px = read_i16_le(b, 12u64)
+        let py = read_i16_le(b, 14u64)
+        let pw = std.bytes.load_u16_le(b, 16u64).to_i32()
+        let ph = std.bytes.load_u16_le(b, 18u64).to_i32()
+        let or_flag = b[22u64] != 0u8
+        if x.find_win_idx(xid) is .None {
+            x.windows.push(X11ClientWin {
+                xid: xid, serial: 0u64, win_id: 0u32, title: "", app_id: "xwayland"
+                floating: or_flag, override_redirect: or_flag, mapped: false
+                x: px, y: py, w: std.num.max(pw, 1i32), h: std.num.max(ph, 1i32)
+            })
+        }
+        if !or_flag {
+            x.select_events(xid, 0x0040_0000u32) // PropertyChangeMask
+            x.query_property(xid, x.atom_net_wm_name, 20u8)
+            x.query_property(xid, x.atom_wm_name, 20u8)
+            x.query_property(xid, x.atom_wm_class, 21u8)
+            x.query_property(xid, x.atom_net_wm_window_type, 22u8)
+        }
+    } else if code == 20u8 {
+        // MapRequest
+        let xid = std.bytes.load_u32_le(b, 8u64)
+        if x.find_win_idx(xid) is .None {
+            x.windows.push(X11ClientWin {
+                xid: xid, serial: 0u64, win_id: 0u32, title: "", app_id: "xwayland"
+                floating: false, override_redirect: false, mapped: false
+                x: 0i32, y: 0i32, w: 640i32, h: 480i32
+            })
+        }
+        x.query_property(xid, x.atom_net_wm_name, 20u8)
+        x.query_property(xid, x.atom_wm_name, 20u8)
+        x.query_property(xid, x.atom_wm_class, 21u8)
+        x.query_property(xid, x.atom_net_wm_window_type, 22u8)
+        x.map_window(xid)
+    } else if code == 23u8 {
+        // ConfigureRequest
+        let xid = std.bytes.load_u32_le(b, 8u64)
+        let rx = read_i16_le(b, 16u64)
+        let ry = read_i16_le(b, 18u64)
+        let rw = std.bytes.load_u16_le(b, 20u64).to_i32()
+        let rh = std.bytes.load_u16_le(b, 22u64).to_i32()
+        let mask = std.bytes.load_u16_le(b, 26u64)
+        if x.find_win_idx(xid) is .Some(wi) {
+            if (mask & 1u16) != 0u16 { x.windows[wi].x = rx }
+            if (mask & 2u16) != 0u16 { x.windows[wi].y = ry }
+            if (mask & 4u16) != 0u16 && rw > 0i32 { x.windows[wi].w = rw }
+            if (mask & 8u16) != 0u16 && rh > 0i32 { x.windows[wi].h = rh }
+            // Honour requested geometry before compositor tiles it, or if floating
+            if !x.windows[wi].mapped || x.windows[wi].floating {
+                let _ = x.next_seq()
+                x.out_buf.push_byte(12u8)
+                x.out_buf.push_byte(0u8)
+                x.out_buf.push_u16_le(7u16)
+                x.out_buf.push_u32_le(xid)
+                x.out_buf.push_u16_le(0x000Fu16)
+                x.out_buf.push_u16_le(0u16)
+                x.out_buf.push_u32_le(x.windows[wi].x.to_u32())
+                x.out_buf.push_u32_le(x.windows[wi].y.to_u32())
+                x.out_buf.push_u32_le(std.num.max(x.windows[wi].w, 1i32).to_u32())
+                x.out_buf.push_u32_le(std.num.max(x.windows[wi].h, 1i32).to_u32())
+            }
+        }
+    } else if code == 28u8 {
+        // PropertyNotify
+        let xid = std.bytes.load_u32_le(b, 4u64)
+        let atom = std.bytes.load_u32_le(b, 8u64)
+        if atom == x.atom_net_wm_name || atom == x.atom_wm_name { x.query_property(xid, atom, 20u8) }
+        else if atom == x.atom_wm_class { x.query_property(xid, atom, 21u8) }
+    } else if code == 33u8 {
+        // ClientMessage
+        let xid = std.bytes.load_u32_le(b, 4u64)
+        let mtype = std.bytes.load_u32_le(b, 8u64)
+        if x.atom_wl_surface_serial != 0u32 && mtype == x.atom_wl_surface_serial {
+            let lo = std.bytes.load_u32_le(b, 12u64).to_u64()
+            let hi = std.bytes.load_u32_le(b, 16u64).to_u64()
+            let serial = lo | (hi << 32u64)
+            let (title, app_id, fl, or_flag, wx, wy, ww, wh) = if x.find_win_idx(xid) is .Some(wi) {
+                x.windows[wi].serial = serial
+                (x.windows[wi].title.clone(), x.windows[wi].app_id.clone(), x.windows[wi].floating, x.windows[wi].override_redirect, x.windows[wi].x, x.windows[wi].y, x.windows[wi].w, x.windows[wi].h)
+            } else {
+                x.windows.push(X11ClientWin {
+                    xid: xid, serial: serial, win_id: 0u32, title: "", app_id: "xwayland"
+                    floating: false, override_redirect: false, mapped: false
+                    x: 0i32, y: 0i32, w: 640i32, h: 480i32
+                })
+                ("", "xwayland", false, false, 0i32, 0i32, 640i32, 480i32)
+            }
+            x.events.push(.SurfaceSerial {
+                xid: xid, serial: serial, title: move title, app_id: move app_id
+                floating: fl, override_redirect: or_flag, x: wx, y: wy, w: ww, h: wh
+            })
+        }
+    } else if code == 18u8 {
+        // UnmapNotify
+        let xid = std.bytes.load_u32_le(b, 8u64)
+        let wid = 0u32
+        if x.find_win_idx(xid) is .Some(wi) {
+            wid = x.windows[wi].win_id
+            x.windows[wi].mapped = false
+            x.windows[wi].win_id = 0u32
+        }
+        x.events.push(.Unmapped { xid: xid, win_id: wid })
+    } else if code == 17u8 {
+        // DestroyNotify
+        let xid = std.bytes.load_u32_le(b, 8u64)
+        let wid = 0u32
+        if x.find_win_idx(xid) is .Some(wi) {
+            wid = x.windows[wi].win_id
+            let _ = try { let _ = x.windows.remove(wi)?; true } catch { _ => false }
+        }
+        x.events.push(.Destroyed { xid: xid, win_id: wid })
+    }
+}
+
+/// Reads and processes pending X11 replies and events from `Xwayland -wm`.
+pub fn Xwm.dispatch(mut x: Xwm) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    if x.wm_fd < 0i32 { return }
+    let alive = true
+    loop () {
+        let nfds = 0u64
+        let n = osmund_wm.os_unix.PosixScm.recv_with_fds(x.wm_fd, mut x.rx, mut x.rx_fds, mut nfds)
+        for fi in 0..nfds { osmund_wm.os_unix.close_raw_fd(x.rx_fds[fi]) }
+        if n == -1i64 { break }
+        if n <= 0i64 { alive = false; break }
+        x.in_buf.push_bytes(x.rx[0u64..n.to_u64()])
+        continue()
+    }
+    if x.state == .Connecting {
+        if parse_setup_root(x.in_buf.view_of()) is .Some((root, res_base, consumed)) {
+            x.drop_in(consumed)
+            if root != 0u32 {
+                x.root = root
+                x.wm_win = res_base + 1u32
+                x.state = .Ready
+                x.create_wm_window(x.wm_win, root)
+                x.intern_atom(1u8, "WL_SURFACE_SERIAL")
+                x.intern_atom(2u8, "WM_PROTOCOLS")
+                x.intern_atom(3u8, "WM_DELETE_WINDOW")
+                x.intern_atom(4u8, "_NET_WM_NAME")
+                x.intern_atom(5u8, "UTF8_STRING")
+                x.intern_atom(6u8, "WM_CLASS")
+                x.intern_atom(7u8, "WM_NAME")
+                x.intern_atom(8u8, "_NET_WM_WINDOW_TYPE")
+                x.intern_atom(9u8, "_NET_WM_WINDOW_TYPE_DIALOG")
+                x.intern_atom(10u8, "_NET_WM_STATE")
+                x.intern_atom(11u8, "_NET_WM_STATE_FULLSCREEN")
+                x.intern_atom(12u8, "_NET_ACTIVE_WINDOW")
+                x.intern_atom(13u8, "WM_S0")
+                x.query_composite()
+                // SubstructureRedirectMask | SubstructureNotifyMask on root window
+                x.select_events(root, 0x0018_0000u32)
+            } else {
+                alive = false
+            }
+        }
+    }
+    if x.state == .Ready {
+        loop () {
+            let v = x.in_buf.view_of()
+            if v.len() < 32u64 { break }
+            let code = v[0u64]
+            if code == 1u8 {
+                let extra = std.bytes.load_u32_le(v, 4u64).to_u64() * 4u64
+                let total = 32u64 + extra
+                if v.len() < total { break }
+                let pkt = v[0u64..total].to_vec()
+                x.drop_in(total)
+                x.handle_reply(pkt)
+            } else {
+                let pkt = v[0u64..32u64].to_vec()
+                x.drop_in(32u64)
+                if code != 0u8 { x.handle_event(pkt) }
+            }
+            continue()
+        }
+    }
+    x.flush()
+    if !alive {
+        osmund_wm.os_unix.close_raw_fd(x.wm_fd)
+        x.wm_fd = -1i32
+        x.state = .Dormant
+        x.windows.clear()
+        x.pending.clear()
+        x.events.push(.Disconnected)
+    }
+}
+
+pub fn Xwm.close(mut x: Xwm) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    if x.wm_fd >= 0i32 {
+        osmund_wm.os_unix.close_raw_fd(x.wm_fd)
+        x.wm_fd = -1i32
+    }
+    if x.listen_fd >= 0i32 {
+        osmund_wm.os_unix.close_raw_fd(x.listen_fd)
+        x.listen_fd = -1i32
+    }
+    if x.display_num >= 0i32 {
+        osmund_wm.os_unix.PosixScm.xwayland_cleanup(x.display_num)
+        x.display_num = -1i32
+    }
+    x.state = .Dormant
+}
+
+test "xwm wire parsing: setup reply, WM_CLASS, and WL_SURFACE_SERIAL client message" {
+    // Build a minimal X11 setup success reply (vendor_len=4, 0 formats, root=0x123456)
+    let setup = std.bytes.Bytes.new()
+    setup.push_byte(1u8); setup.push_byte(0u8)
+    setup.push_u16_le(11u16); setup.push_u16_le(0u16)
+    setup.push_u16_le(10u16) // 10 extra words -> total 48 bytes
+    for _ in 0..16 { setup.push_byte(0u8) }
+    setup.push_u16_le(4u16)  // vendor_len = 4 at offset 24
+    for _ in 0..14 { setup.push_byte(0u8) }
+    setup.push_str("Xorg")   // vendor at offset 40..44
+    setup.push_u32_le(0x0012_3456u32) // root window at offset 44
+    assert parse_setup_root(setup.view_of()) == .Some((0x0012_3456u32, 0u32, 48u64))
+
+    assert parse_wm_class("xterm\0XTerm\0") == "XTerm"
+    assert parse_wm_class("app\0") == "app"
+
+    let x = Xwm.new()
+    x.state = .Ready
+    x.atom_wl_surface_serial = 400u32
+    let cm = std.bytes.Bytes.new()
+    cm.push_byte(33u8); cm.push_byte(32u8); cm.push_u16_le(0u16)
+    cm.push_u32_le(0x0020_0001u32) // xid
+    cm.push_u32_le(400u32)         // WL_SURFACE_SERIAL
+    cm.push_u32_le(0x1122_3344u32) // lo
+    cm.push_u32_le(0x0000_0001u32) // hi
+    for _ in 0..12 { cm.push_byte(0u8) }
+    x.handle_event(cm.view_of())
+    assert x.events.len() == 1u64
+    assert x.events[0u64] is .SurfaceSerial { xid: 0x0020_0001u32, serial: 0x0000_0001_1122_3344u64, .. }
+}

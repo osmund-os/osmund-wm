@@ -124,6 +124,9 @@ pub extern service PosixScm {
     fn gl_quad(program: u32, floc: i32, f: [f32], iloc: i32, i: [i32], target: u32, tex: u32) = "osw_sys_gl_quad"
     fn gl_finish() = "osw_sys_gl_finish"
     fn gl_read(w: i32, h: i32, mut out: [u32]) -> u32 = "osw_sys_gl_read"
+    fn xwayland_listen(mut out_display: i32) -> i32 = "osw_sys_xwayland_listen"
+    fn xwayland_launch(wl_disp: [u8], display_num: i32, listen_fd: i32, mut out_wm_fd: i32) -> i32 = "osw_sys_xwayland_launch"
+    fn xwayland_cleanup(display_num: i32) = "osw_sys_xwayland_cleanup"
     fn xwayland_spawn(wl_disp: [u8], display_num: i32) -> i32 = "osw_sys_xwayland_spawn"
 }
 

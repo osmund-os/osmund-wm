@@ -1089,6 +1089,101 @@ uint32_t osw_sys_blit_linear_dmabuf(int32_t dmabuf_fd,
     return 1u;
 }
 
+int32_t osw_sys_xwayland_listen(int32_t *out_display) {
+    if (out_display) *out_display = -1;
+    (void)mkdir("/tmp/.X11-unix", 01777);
+    for (int d = 1; d < 64; d++) {
+        char lock_path[64], sock_path[64];
+        snprintf(lock_path, sizeof(lock_path), "/tmp/.X%d-lock", d);
+        snprintf(sock_path, sizeof(sock_path), "/tmp/.X11-unix/X%d", d);
+        int lfd = open(lock_path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0444);
+        if (lfd < 0) continue;
+        char pid_buf[16];
+        int plen = snprintf(pid_buf, sizeof(pid_buf), "%10d\n", (int)getpid());
+        if (plen > 0) (void)write(lfd, pid_buf, (size_t)plen);
+        close(lfd);
+        unlink(sock_path);
+        int sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (sfd < 0) {
+            unlink(lock_path);
+            continue;
+        }
+        struct sockaddr_un sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sun_family = AF_UNIX;
+        snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", sock_path);
+        if (bind(sfd, (struct sockaddr *)&sa, sizeof(sa)) < 0 || listen(sfd, 16) < 0) {
+            close(sfd);
+            unlink(sock_path);
+            unlink(lock_path);
+            continue;
+        }
+        chmod(sock_path, 0777);
+        char disp_env[16];
+        snprintf(disp_env, sizeof(disp_env), ":%d", d);
+        setenv("DISPLAY", disp_env, 1);
+        if (out_display) *out_display = d;
+        return sfd;
+    }
+    return -1;
+}
+
+int32_t osw_sys_xwayland_launch(const uint8_t *wl_disp, size_t wl_len, int32_t display_num, int32_t listen_fd, int32_t *out_wm_fd) {
+    if (out_wm_fd) *out_wm_fd = -1;
+    if (listen_fd < 0 || display_num < 0) return -1;
+    int sv[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) < 0) return -1;
+    char wl_buf[256];
+    size_t wcl = wl_len < 255 ? wl_len : 255;
+    if (wl_disp && wcl > 0) memcpy(wl_buf, wl_disp, wcl);
+    wl_buf[wcl] = '\0';
+    char disp_arg[32], listen_arg[32], wm_arg[32];
+    snprintf(disp_arg, sizeof(disp_arg), ":%d", display_num);
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(sv[0]);
+        close(sv[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        setsid();
+        close(sv[0]);
+        int lfd = fcntl(listen_fd, F_DUPFD, 3);
+        int wfd = fcntl(sv[1], F_DUPFD, 3);
+        if (lfd < 0 || wfd < 0) _exit(127);
+        int fl = fcntl(wfd, F_GETFL, 0);
+        if (fl >= 0) (void)fcntl(wfd, F_SETFL, fl & ~O_NONBLOCK);
+        snprintf(listen_arg, sizeof(listen_arg), "%d", lfd);
+        snprintf(wm_arg, sizeof(wm_arg), "%d", wfd);
+        if (wcl > 0) setenv("WAYLAND_DISPLAY", wl_buf, 1);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        char lock_path[64];
+        snprintf(lock_path, sizeof(lock_path), "/tmp/.X%d-lock", display_num);
+        unlink(lock_path);
+        execlp("Xwayland", "Xwayland", disp_arg, "-rootless", "-noreset",
+               "-listenfd", listen_arg, "-wm", wm_arg, (char *)NULL);
+        _exit(127);
+    }
+    close(sv[1]);
+    if (out_wm_fd) *out_wm_fd = sv[0];
+    return (int32_t)pid;
+}
+
+void osw_sys_xwayland_cleanup(int32_t display_num) {
+    if (display_num < 0) return;
+    char path[64];
+    snprintf(path, sizeof(path), "/tmp/.X11-unix/X%d", display_num);
+    unlink(path);
+    snprintf(path, sizeof(path), "/tmp/.X%d-lock", display_num);
+    unlink(path);
+}
+
 int32_t osw_sys_xwayland_spawn(const uint8_t *wl_disp, size_t wl_len, int32_t display_num) {
     char wl_buf[256];
     size_t wcl = wl_len < 255 ? wl_len : 255;

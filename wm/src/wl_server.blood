@@ -5688,6 +5688,21 @@ priv fn WlServer.find_client_idx_by_win(s: WlServer, win_id: u32) -> Option<u64>
 }
 
 /// Resolves a window/layer `win_id` to its owning `(client_id, surface_obj_id)`.
+/// Promotes an Xwayland `wl_surface` (paired via `xwayland_shell_v1.set_serial`) to a managed toplevel window.
+pub fn WlServer.bind_xwayland_toplevel(mut s: WlServer, client_id: u32, surface_id: u32) -> u32 {
+    let .Some((ci, si)) = s.find_surface_idx_on_client(client_id, surface_id) else { return 0u32 }
+    if s.clients[ci].surfaces[si].win_id != 0u32 {
+        return s.clients[ci].surfaces[si].win_id
+    }
+    let wid = s.next_win_id
+    s.next_win_id += 1u32
+    s.clients[ci].surfaces[si].win_id = wid
+    s.clients[ci].surfaces[si].has_toplevel = true
+    s.clients[ci].surfaces[si].is_xwayland = true
+    s.win_to_client.insert(wid, client_id)
+    wid
+}
+
 pub fn WlServer.find_win_surface(s: WlServer, win_id: u32) -> Option<(u32, u32)> {
     let .Some(ci) = s.find_client_idx_by_win(win_id) else { return .None }
     for si in 0..s.clients[ci].surfaces.len() {
