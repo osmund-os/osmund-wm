@@ -313,8 +313,8 @@ priv fn WinCompositor.monitor_work_area(c: WinCompositor, idx: u64) -> osmund_wm
     )
 }
 
-/// Usable area of the monitor under (or nearest to) a screen point.
-priv fn WinCompositor.work_area_at(c: WinCompositor, px: i32, py: i32) -> osmund_wm_core.layout.Rect {
+/// Index of the monitor under (or nearest to) a screen point.
+priv fn WinCompositor.monitor_index_at(c: WinCompositor, px: i32, py: i32) -> u64 {
     let best = 0u64
     let best_d = -1i64
     for i in 0..c.monitors.len() {
@@ -324,8 +324,142 @@ priv fn WinCompositor.work_area_at(c: WinCompositor, px: i32, py: i32) -> osmund
         let d = dx * dx + dy * dy
         if best_d < 0i64 || d < best_d { best = i; best_d = d }
     }
+    best
+}
+
+/// Full monitor bounds (covering TopBar/Dock for borderless fullscreen).
+priv fn WinCompositor.monitor_full_rect(c: WinCompositor, idx: u64) -> osmund_wm_core.layout.Rect {
+    if idx < c.monitors.len() {
+        let m = c.monitors[idx]
+        return osmund_wm_core.layout.Rect {
+            x: m.work.x
+            y: if m.work.y < 120i32 && m.work.y >= 0i32 { 0i32 } else { m.work.y }
+            w: std.num.max(m.full_w, m.work.w)
+            h: std.num.max(m.full_h, m.work.h)
+        }
+    }
+    osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 1920i32, h: 1080i32 }
+}
+
+/// Usable area of the monitor under (or nearest to) a screen point.
+priv fn WinCompositor.work_area_at(c: WinCompositor, px: i32, py: i32) -> osmund_wm_core.layout.Rect {
     if c.monitors.is_empty() { return c.primary_work_area() }
-    c.monitor_work_area(best)
+    c.monitor_work_area(c.monitor_index_at(px, py))
+}
+
+/// Refreshes monitors and returns `true` when any monitor was added, removed, or changed geometry.
+priv fn WinCompositor.refresh_monitors_changed(mut c: WinCompositor) -> bool needs { Win32Platform } {
+    let old_len = c.monitors.len()
+    let old_sig: Vec<i64> = Vec.with_capacity(old_len * 6u64)
+    for i in 0..old_len {
+        let m = c.monitors[i]
+        old_sig.push(m.work.x.to_i64())
+        old_sig.push(m.work.y.to_i64())
+        old_sig.push(m.work.w.to_i64())
+        old_sig.push(m.work.h.to_i64())
+        old_sig.push(m.full_w.to_i64())
+        old_sig.push(m.full_h.to_i64())
+    }
+    c.refresh_monitors()
+    if c.monitors.len() != old_len { return true }
+    for i in 0..c.monitors.len() {
+        let m = c.monitors[i]
+        let base = i * 6u64
+        if m.work.x.to_i64() != old_sig[base]
+            || m.work.y.to_i64() != old_sig[base + 1u64]
+            || m.work.w.to_i64() != old_sig[base + 2u64]
+            || m.work.h.to_i64() != old_sig[base + 3u64]
+            || m.full_w.to_i64() != old_sig[base + 4u64]
+            || m.full_h.to_i64() != old_sig[base + 5u64]
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Path where workspace and window state is persisted across hot-reloads and restarts.
+priv fn WinCompositor.session_state_path(c: WinCompositor) -> str {
+    if c.home_dir.is_empty() { return "" }
+    "${c.home_dir}/.config/osmund/wm-session.txt"
+}
+
+/// Saves active workspace and per-HWND workspace/floating/pinned/minimized/fullscreen flags.
+priv fn WinCompositor.save_session_state(c: WinCompositor) needs { std.sys.Fs } {
+    let path = c.session_state_path()
+    if path.is_empty() { return }
+    let out = std.bytes.Bytes.new()
+    out.push_str("active_ws=${c.active_ws}\n")
+    for i in 0..c.windows.len() {
+        let w = c.windows[i]
+        if w.hwnd == 0u64 { continue }
+        let fl = if w.floating { "1" } else { "0" }
+        let pn = if w.pinned { "1" } else { "0" }
+        let mn = if w.minimized { "1" } else { "0" }
+        let fs = if w.fullscreen { "1" } else { "0" }
+        out.push_str("win 0x${fmt_hex_u64(w.hwnd)} ${w.workspace} $fl $pn $mn $fs\n")
+    }
+    let text = out.to_str() ?? ""
+    try {
+        std.sys.Fs.make_dir_all("${c.home_dir}/.config/osmund")?
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+    } catch {
+        _ => {}
+    }
+}
+
+/// Restores saved workspace and window flags for living HWNDs after a hot-reload or crash restart.
+priv fn WinCompositor.restore_session_state(mut c: WinCompositor) -> u32 needs { std.sys.Fs, Win32Platform } {
+    let path = c.session_state_path()
+    if path.is_empty() { return 0u32 }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    if text.is_empty() { return 0u32 }
+    let restored = 0u32
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("active_ws=") {
+            let ws = (std.num.parse_u64(line[10u64..line.len()].trim()) ?? 1u64).to_u32()
+            if ws >= 1u32 && ws <= 10u32 { c.active_ws = ws }
+            continue
+        }
+        if line.starts_with("win ") {
+            let parts = line.split(" ")
+            if parts.len() >= 7u64 {
+                if parse_hex_u64(parts[1u64]) is .Some(h) {
+                    if c.find_by_hwnd(h) is .Some(mi) {
+                        let ws = (std.num.parse_u64(parts[2u64]) ?? 1u64).to_u32()
+                        if ws >= 1u32 && ws <= 10u32 { c.windows[mi].workspace = ws }
+                        c.windows[mi].floating = parts[3u64] == "1"
+                        c.windows[mi].pinned = parts[4u64] == "1"
+                        c.windows[mi].minimized = parts[5u64] == "1"
+                        c.windows[mi].fullscreen = parts[6u64] == "1"
+                        restored += 1u32
+                    }
+                }
+            }
+        }
+    }
+    if restored > 0u32 {
+        for wi in 0..WS_COUNT {
+            c.ws_trees[wi] = osmund_wm_core.layout.DwindleTree.new()
+            c.ws_masters[wi] = osmund_wm_core.layout.MasterLayout.new(
+                c.config.master_mfact,
+                c.config.master_new_status == "master",
+                c.config.master_orientation,
+            )
+        }
+        for i in 0..c.windows.len() {
+            let w = c.windows[i]
+            if !w.floating && !w.minimized && w.workspace.to_u64() < WS_COUNT {
+                let wi = w.workspace.to_u64()
+                let _ = c.ws_trees[wi].insert_window(w.win_id, 0u32, c.primary_work_area())
+                c.ws_masters[wi].insert_window(w.win_id)
+            }
+        }
+        c.recompute_and_apply()
+    }
+    restored
 }
 
 priv fn WinCompositor.refresh_monitors(mut c: WinCompositor) needs { Win32Platform } {
@@ -674,16 +808,71 @@ priv fn WinCompositor.now_minimized(mut c: WinCompositor, mi: u64, away: bool) -
 priv fn WinCompositor.recompute_and_apply(mut c: WinCompositor) needs { Win32Platform } {
     c.reconcile_layout()
     let t0 = std.perf.now_ns()
-    let work = c.primary_work_area()
     let wi = c.ws_idx()
     let is_master = c.config.layout_name == "master"
-    let cnt = if is_master { c.ws_masters[wi].windows.len().to_u32() } else { c.ws_trees[wi].window_count }
-    let (g_in, g_out) = c.mods.effective_gaps(c.config.palette.gaps_in, c.config.palette.gaps_out, cnt)
+    let cur_ws = wi.to_u32()
 
-    if is_master {
-        c.ws_masters[wi].recompute(work, g_in, g_out, 0i32, mut c.tiled)
+    if c.monitors.len() <= 1u64 {
+        let work = c.primary_work_area()
+        let cnt = if is_master { c.ws_masters[wi].windows.len().to_u32() } else { c.ws_trees[wi].window_count }
+        let (g_in, g_out) = c.mods.effective_gaps(c.config.palette.gaps_in, c.config.palette.gaps_out, cnt)
+        if is_master {
+            c.ws_masters[wi].recompute(work, g_in, g_out, 0i32, mut c.tiled)
+        } else {
+            c.ws_trees[wi].recompute(work, g_in, g_out, 0i32, mut c.tiled)
+        }
     } else {
-        c.ws_trees[wi].recompute(work, g_in, g_out, 0i32, mut c.tiled)
+        // Multi-monitor layout: partition tiled windows on the active workspace by owning monitor.
+        c.tiled.clear()
+        let mon_tiled: Vec<osmund_wm_core.layout.TiledRect> = Vec.with_capacity(64u64)
+        for m in 0..c.monitors.len() {
+            let m_work = c.monitor_work_area(m)
+            let m_tree = osmund_wm_core.layout.DwindleTree.new()
+            let m_master = osmund_wm_core.layout.MasterLayout.new(
+                c.config.master_mfact,
+                c.config.master_new_status == "master",
+                c.config.master_orientation,
+            )
+            let m_cnt = 0u32
+            for i in 0..c.windows.len() {
+                let w = c.windows[i]
+                let active_tiled = !w.minimized && !w.floating && !w.fullscreen && (w.workspace == cur_ws || w.pinned)
+                if active_tiled {
+                    let cx = w.rect.x + w.rect.w / 2i32
+                    let cy = w.rect.y + w.rect.h / 2i32
+                    if c.monitor_index_at(cx, cy) == m {
+                        let _ = m_tree.insert_window(w.win_id, 0u32, m_work)
+                        m_master.insert_window(w.win_id)
+                        m_cnt += 1u32
+                    }
+                }
+            }
+            if m_cnt > 0u32 {
+                let (g_in, g_out) = c.mods.effective_gaps(c.config.palette.gaps_in, c.config.palette.gaps_out, m_cnt)
+                if is_master {
+                    m_master.recompute(m_work, g_in, g_out, 0i32, mut mon_tiled)
+                } else {
+                    m_tree.recompute(m_work, g_in, g_out, 0i32, mut mon_tiled)
+                }
+                for ti in 0..mon_tiled.len() {
+                    c.tiled.push(mon_tiled[ti])
+                }
+            }
+        }
+    }
+
+    // Apply borderless fullscreen bounds for fullscreen windows on the active workspace.
+    for i in 0..c.windows.len() {
+        let on_ws = !c.windows[i].minimized && (c.windows[i].workspace == cur_ws || c.windows[i].pinned)
+        if on_ws && c.windows[i].fullscreen {
+            let cx = c.windows[i].rect.x + c.windows[i].rect.w / 2i32
+            let cy = c.windows[i].rect.y + c.windows[i].rect.h / 2i32
+            let fs_rect = c.monitor_full_rect(c.monitor_index_at(cx, cy))
+            c.windows[i].rect = fs_rect
+            if !c.dry_run {
+                Win32Platform.set_window_rect(c.windows[i].hwnd, fs_rect.x, fs_rect.y, fs_rect.w, fs_rect.h)
+            }
+        }
     }
 
     let dt = std.perf.now_ns() - t0
@@ -692,7 +881,6 @@ priv fn WinCompositor.recompute_and_apply(mut c: WinCompositor) needs { Win32Pla
 
     if c.dry_run { return }
 
-    let cur_ws = wi.to_u32()
     let corner_pref: u32 = if c.config.palette.rounding > 0i32 { 2u32 } else { 1u32 } // DWMWCP_ROUND / DONOTROUND
     for i in 0..c.windows.len() {
         let on_ws = !c.windows[i].minimized && (c.windows[i].workspace == cur_ws || c.windows[i].pinned)
@@ -716,6 +904,7 @@ priv fn WinCompositor.recompute_and_apply(mut c: WinCompositor) needs { Win32Pla
     for i in 0..c.tiled.len() {
         let tr = c.tiled[i]
         if c.find_by_id(tr.win_id) is .Some(mi) {
+            if c.windows[mi].fullscreen { continue }
             c.windows[mi].rect = tr.frame
             Win32Platform.set_window_rect(c.windows[mi].hwnd, tr.frame.x, tr.frame.y, tr.frame.w, tr.frame.h)
         }
@@ -1003,6 +1192,42 @@ priv fn WinCompositor.answer_shell(mut c: WinCompositor, line: str) -> str needs
         if !c.dry_run { Win32Platform.focus_window(hwnd) }
         return ok
     }
+    if cmd == "restore_last_minimized" {
+        let _ = c.run_dispatcher("restoreminimized", "")
+        return ok
+    }
+    if cmd == "restore_all_minimized" {
+        let _ = c.run_dispatcher("restoreallminimized", "")
+        return ok
+    }
+    if cmd == "toggle_show_desktop" {
+        let _ = c.run_dispatcher("showdesktop", "")
+        return ok
+    }
+    if cmd == "aero_shake" {
+        let t = if hwnd != 0u64 { "address:0x${fmt_hex_u64(hwnd)}" } else { "" }
+        let _ = c.run_dispatcher("aeroshake", t)
+        return ok
+    }
+    if cmd == "toggle_gaps" {
+        let _ = c.run_dispatcher("togglegaps", "")
+        return ok
+    }
+    if cmd == "toggle_pin" || cmd == "float_pin" {
+        let t = if hwnd != 0u64 { "address:0x${fmt_hex_u64(hwnd)}" } else { "" }
+        let _ = c.run_dispatcher("pin", t)
+        return ok
+    }
+    if cmd == "toggle_aspect_center" {
+        let _ = c.run_dispatcher("centerlone", "")
+        return ok
+    }
+    if cmd == "move_window_to_monitor" {
+        let dir = json_arg(line, "direction")
+        let t = if hwnd != 0u64 { "$dir address:0x${fmt_hex_u64(hwnd)}" } else { dir }
+        let _ = c.run_dispatcher("movetomonitor", t)
+        return ok
+    }
     "{\"status\":\"error\",\"message\":\"osmund-wm does not know this command\"}"
 }
 
@@ -1020,6 +1245,10 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
     else if cmd.starts_with("j/") { cmd = cmd[2u64..cmd.len()].trim() }
     else if cmd.starts_with("/") { cmd = cmd[1u64..cmd.len()].trim() }
 
+    if cmd == "hotreload" || cmd == "dispatch hotreload" {
+        c.save_session_state()
+        return "ok"
+    }
     if cmd == "clients" {
         let out = std.bytes.Bytes.new()
         out.push_str("[")
@@ -2233,6 +2462,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         comp.set_morphglass_config(osmund_wm_core.morphglass.load_morphglass_config(home))
         comp.recompute_and_apply()
         comp.sync_live_windows()
+        let _ = comp.restore_session_state()
         comp.keys_path = keys_path
         comp.ipc_token = ipc_token.clone()
         comp.load_keys_file()
@@ -2295,14 +2525,25 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
                     let dirty = Win32Platform.take_event_dirty()
                     let was_dragging = dragging
                     dragging = comp.pump_drag()
-                    // Never re-tile under the user's hand; catch up once the drag ends.
-                    if !dragging && (dirty != 0u32 || was_dragging) {
-                        comp.sync_live_windows()
+                    poll_tick += 1u32
+                    let mon_check = poll_tick >= 25u32
+                    if mon_check { poll_tick = 0u32 }
+                    // Never re-tile under the user's hand; catch up once the drag ends or monitors change.
+                    if !dragging && (dirty != 0u32 || was_dragging || mon_check) {
+                        if comp.refresh_monitors_changed() {
+                            comp.recompute_and_apply()
+                        }
+                        if dirty != 0u32 || was_dragging {
+                            comp.sync_live_windows()
+                        }
                     }
                 } else {
                     poll_tick += 1u32
                     if poll_tick >= 25u32 {
                         poll_tick = 0u32
+                        if comp.refresh_monitors_changed() {
+                            comp.recompute_and_apply()
+                        }
                         comp.sync_live_windows()
                     }
                 }
@@ -2311,6 +2552,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
             Win32Platform.keys_stop()
         }
 
+        comp.save_session_state()
         comp.restore_all_windows()
         Win32Platform.ipc_close(listen_sock)
     }
@@ -3482,6 +3724,87 @@ test "Per-window targeting, showdesktop, aeroshake, togglegaps, restoreminimized
             assert comp.handle_ipc("j/clients") == "err: unauthorized"
             assert comp.handle_ipc("token:wrong j/clients") == "err: unauthorized"
             assert comp.handle_ipc("token:secret123 dispatch togglegaps") == "ok"
+            }
+        }
+    }
+}
+
+test "Multi-monitor tiling, monitor hotplug detection, borderless fullscreen & session hot-reload restore" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.SystemEnv } {
+            provide { Win32Platform } {
+            let hcfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+            let comp = WinCompositor.new(move hcfg, "", "/home/test", true)
+            comp.monitors.push(WinMonitor {
+                id: 0u32, name: "DISPLAY-1",
+                work: osmund_wm_core.layout.Rect { x: 0i32, y: 30i32, w: 1920i32, h: 1010i32 },
+                full_w: 1920i32, full_h: 1080i32, primary: true,
+            })
+            comp.monitors.push(WinMonitor {
+                id: 1u32, name: "DISPLAY-2",
+                work: osmund_wm_core.layout.Rect { x: 1920i32, y: 0i32, w: 1920i32, h: 1040i32 },
+                full_w: 1920i32, full_h: 1080i32, primary: false,
+            })
+            comp.windows.push(ManagedWin {
+                win_id: 1u32, hwnd: 0x301u64, pid: 3001u32, workspace: 1u32,
+                title: "LeftMon", class_name: "Term",
+                floating: false, minimized: false, fullscreen: false, pseudo: false,
+                pinned: false, hidden_by_wm: false, mode_float: false, group_id: 0u32,
+                rect: osmund_wm_core.layout.Rect { x: 100i32, y: 100i32, w: 800i32, h: 600i32 },
+            })
+            comp.windows.push(ManagedWin {
+                win_id: 2u32, hwnd: 0x302u64, pid: 3002u32, workspace: 1u32,
+                title: "RightMon", class_name: "Browser",
+                floating: false, minimized: false, fullscreen: false, pseudo: false,
+                pinned: false, hidden_by_wm: false, mode_float: false, group_id: 0u32,
+                rect: osmund_wm_core.layout.Rect { x: 2100i32, y: 100i32, w: 800i32, h: 600i32 },
+            })
+            comp.focused_win = 1u32
+
+            // Multi-monitor layout tiles each window on its own monitor work area!
+            comp.recompute_and_apply()
+            assert comp.tiled.len() == 2u64
+            let r0 = comp.tiled[0u64].frame
+            let r1 = comp.tiled[1u64].frame
+            assert r0.x < 1920i32 && r1.x >= 1920i32
+
+            // Borderless fullscreen expands window 1 to full monitor bounds (1920x1080)
+            assert comp.handle_ipc("dispatch fullscreen") == "ok"
+            assert comp.windows[0u64].fullscreen
+            assert comp.windows[0u64].rect.w == 1920i32 && comp.windows[0u64].rect.h == 1080i32
+            assert comp.handle_ipc("dispatch fullscreen") == "ok"
+            assert !comp.windows[0u64].fullscreen
+
+            // Hot-reload session persistence across restart preserves workspaces, floating & pinned!
+            comp.active_ws = 3u32
+            comp.windows[0u64].workspace = 2u32
+            comp.windows[0u64].floating = true
+            comp.windows[1u64].workspace = 3u32
+            comp.windows[1u64].pinned = true
+            assert comp.handle_ipc("hotreload") == "ok"
+
+            let hcfg2 = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+            let comp2 = WinCompositor.new(move hcfg2, "", "/home/test", true)
+            comp2.use_test_screen()
+            comp2.windows.push(ManagedWin {
+                win_id: 1u32, hwnd: 0x301u64, pid: 3001u32, workspace: 1u32,
+                title: "LeftMon", class_name: "Term",
+                floating: false, minimized: false, fullscreen: false, pseudo: false,
+                pinned: false, hidden_by_wm: false, mode_float: false, group_id: 0u32,
+                rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 },
+            })
+            comp2.windows.push(ManagedWin {
+                win_id: 2u32, hwnd: 0x302u64, pid: 3002u32, workspace: 1u32,
+                title: "RightMon", class_name: "Browser",
+                floating: false, minimized: false, fullscreen: false, pseudo: false,
+                pinned: false, hidden_by_wm: false, mode_float: false, group_id: 0u32,
+                rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 800i32, h: 600i32 },
+            })
+            let restored = comp2.restore_session_state()
+            assert restored == 2u32
+            assert comp2.active_ws == 3u32
+            assert comp2.windows[0u64].workspace == 2u32 && comp2.windows[0u64].floating
+            assert comp2.windows[1u64].workspace == 3u32 && comp2.windows[1u64].pinned
             }
         }
     }
