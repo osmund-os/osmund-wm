@@ -167,6 +167,15 @@ priv struct WinCompositor {
     morph_base: osmund_wm_core.layout.Rect // its rect when `morph_drag` began
     morph_overlay: str               // last overlay state sent to the shell
     keys_path: str                   // shortcut list written by our settings (`--keys`)
+    ipc_token: str                   // optional per-user shared secret for TCP IPC (`--ipc-token`)
+    show_desktop_active: bool
+    show_desktop_ids: Vec<u32>
+    shake_anchor_id: u32
+    shake_saved_ids: Vec<u32>
+    minimized_stack: Vec<u32>
+    gaps_disabled: bool
+    saved_gaps_in: i32
+    saved_gaps_out: i32
     morphglass: osmund_wm_core.morphglass.MorphGlassEngine
     plugins: osmund_wm_core.plugin_host.PluginHost
     layout_runs: u64
@@ -225,6 +234,15 @@ priv fn WinCompositor.new(
         morph_base: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
         morph_overlay: ""
         keys_path: ""
+        ipc_token: ""
+        show_desktop_active: false
+        show_desktop_ids: Vec.new()
+        shake_anchor_id: 0u32
+        shake_saved_ids: Vec.new()
+        minimized_stack: Vec.new()
+        gaps_disabled: false
+        saved_gaps_in: 0i32
+        saved_gaps_out: 0i32
         morphglass: osmund_wm_core.morphglass.MorphGlassEngine.default_engine()
         plugins: osmund_wm_core.plugin_host.PluginHost.new()
         layout_runs: 0u64
@@ -740,6 +758,79 @@ priv fn fmt_hex_u64(v: u64) -> str {
     out.to_str() ?? "0"
 }
 
+/// Parses a hexadecimal string (with optional `0x`/`0X` prefix) into `Option<u64>`.
+priv fn parse_hex_u64(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    let start = if t.starts_with("0x") || t.starts_with("0X") { 2u64 } else { 0u64 }
+    let b = std.bytes.of_str(t)
+    if b.len() <= start { return .None }
+    let acc = 0u64
+    for i in start..b.len() {
+        let ch = b[i]
+        let d = if ch >= 48u8 && ch <= 57u8 { (ch - 48u8).to_u64() }
+        else if ch >= 97u8 && ch <= 102u8 { (ch - 87u8).to_u64() }
+        else if ch >= 65u8 && ch <= 70u8 { (ch - 55u8).to_u64() }
+        else { return .None }
+        acc = (acc << 4u64) | d
+    }
+    .Some(acc)
+}
+
+/// Resolves a Hyprland/OSmund window selector (`""`, `address:0x...`, `hwnd:...`, `pid:...`,
+/// `title:...`, `class:...`) to an index in `c.windows`.
+priv fn WinCompositor.resolve_target_idx(c: WinCompositor, raw_target: str) -> Option<u64> {
+    let t = raw_target.trim()
+    if t.is_empty() {
+        return if c.focused_win != 0u32 { c.find_by_id(c.focused_win) } else { .None }
+    }
+    if t.starts_with("address:") {
+        let val = t[8u64..t.len()].trim()
+        if parse_hex_u64(val) is .Some(num) {
+            if c.find_by_hwnd(num) is .Some(idx) { return .Some(idx) }
+            if c.find_by_id(num.to_u32()) is .Some(idx) { return .Some(idx) }
+        }
+        return .None
+    }
+    if t.starts_with("hwnd:") {
+        let val = t[5u64..t.len()].trim()
+        if val.starts_with("0x") || val.starts_with("0X") {
+            if parse_hex_u64(val) is .Some(h) { return c.find_by_hwnd(h) }
+        } else {
+            let h = std.num.parse_u64(val) ?? 0u64
+            if h > 0u64 { return c.find_by_hwnd(h) }
+        }
+        return .None
+    }
+    if t.starts_with("pid:") {
+        let p = std.num.parse_u64(t[4u64..t.len()].trim()) ?? 0u64
+        if p > 0u64 {
+            for i in 0..c.windows.len() {
+                if c.windows[i].pid.to_u64() == p { return .Some(i) }
+            }
+        }
+        return .None
+    }
+    if t.starts_with("title:") {
+        let needle = t[6u64..t.len()].trim().lower()
+        for i in 0..c.windows.len() {
+            if c.windows[i].title.lower().contains(needle) { return .Some(i) }
+        }
+        return .None
+    }
+    if t.starts_with("class:") {
+        let needle = t[6u64..t.len()].trim().lower()
+        for i in 0..c.windows.len() {
+            if c.windows[i].class_name.lower().contains(needle) { return .Some(i) }
+        }
+        return .None
+    }
+    if parse_hex_u64(t) is .Some(num) {
+        if c.find_by_hwnd(num) is .Some(idx) { return .Some(idx) }
+        if c.find_by_id(num.to_u32()) is .Some(idx) { return .Some(idx) }
+    }
+    .None
+}
+
 priv fn parse_dir(arg: str) -> Option<osmund_wm_core.layout.Direction> {
     if arg == "l" || arg == "left" { return .Some(.Left) }
     if arg == "r" || arg == "right" { return .Some(.Right) }
@@ -918,6 +1009,13 @@ priv fn WinCompositor.answer_shell(mut c: WinCompositor, line: str) -> str needs
 priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> str needs { Win32Platform, std.sys.Fs, std.sys.Env } {
     c.ipc_commands += 1u64
     let cmd = raw_cmd.trim()
+    if !c.ipc_token.is_empty() {
+        let prefix = "token:${c.ipc_token} "
+        if !cmd.starts_with(prefix) {
+            return "err: unauthorized"
+        }
+        cmd = cmd[prefix.len()..cmd.len()].trim()
+    }
     if cmd.starts_with("/j/") { cmd = cmd[3u64..cmd.len()].trim() }
     else if cmd.starts_with("j/") { cmd = cmd[2u64..cmd.len()].trim() }
     else if cmd.starts_with("/") { cmd = cmd[1u64..cmd.len()].trim() }
@@ -1270,15 +1368,20 @@ priv fn WinCompositor.run_dispatcher(mut c: WinCompositor, disp: str, arg: str) 
         return "ok"
     }
     if disp == "aerosnap" {
-        if c.config.aero_snap_enabled && c.focused_win != 0u32 {
-            if osmund_wm_core.layout_preset.parse_aero_snap_edge(arg) is .Some(edge) {
-                if c.find_by_id(c.focused_win) is .Some(mi) {
+        if c.config.aero_snap_enabled {
+            let raw_arg = arg.trim()
+            let sp = raw_arg.find(" ") ?? raw_arg.len()
+            let edge_s = if sp < raw_arg.len() { raw_arg[0u64..sp].trim() } else { raw_arg }
+            let target_s = if sp < raw_arg.len() { raw_arg[(sp + 1u64)..raw_arg.len()].trim() } else { "" }
+            if osmund_wm_core.layout_preset.parse_aero_snap_edge(edge_s) is .Some(edge) {
+                if c.resolve_target_idx(target_s) is .Some(mi) {
+                    let wid = c.windows[mi].win_id
                     let snapped = osmund_wm_core.layout_preset.aero_snap_rect(
                         c.primary_work_area(), edge, c.config.palette.gaps_in, c.config.palette.gaps_out,
                     )
                     c.windows[mi].floating = true
                     c.windows[mi].rect = snapped
-                    if c.morphglass.find_window_idx(c.focused_win) is .Some(mwi) {
+                    if c.morphglass.find_window_idx(wid) is .Some(mwi) {
                         c.morphglass.windows[mwi].rect = snapped
                     }
                     c.snap_preview = osmund_wm_core.layout_preset.SnapPreviewState.inactive()
@@ -1416,8 +1519,9 @@ priv fn WinCompositor.run_dispatcher(mut c: WinCompositor, disp: str, arg: str) 
         return "ok"
     }
     if disp == "pin" {
-        if c.find_by_id(c.focused_win) is .Some(mi) {
-            if c.windows[mi].floating { c.windows[mi].pinned = !c.windows[mi].pinned }
+        if c.resolve_target_idx(arg) is .Some(mi) {
+            if !c.windows[mi].floating { c.windows[mi].floating = true }
+            c.windows[mi].pinned = !c.windows[mi].pinned
             c.recompute_and_apply()
         }
         return "ok"
@@ -1664,6 +1768,214 @@ priv fn WinCompositor.run_dispatcher(mut c: WinCompositor, disp: str, arg: str) 
         if c.mods.toggle_mod(arg) { c.recompute_and_apply(); return "ok" }
         return "err: unknown mod"
     }
+    if disp == "focuswindow" {
+        if c.resolve_target_idx(arg) is .Some(mi) {
+            let ws = c.windows[mi].workspace
+            let wid = c.windows[mi].win_id
+            let hwnd = c.windows[mi].hwnd
+            if ws >= 1u32 && ws <= 10u32 && ws != c.active_ws {
+                c.prev_ws = c.active_ws
+                c.active_ws = ws
+            }
+            if c.windows[mi].minimized {
+                c.windows[mi].minimized = false
+                if !c.dry_run { Win32Platform.show_window(hwnd, 1u32) }
+            }
+            c.focused_win = wid
+            c.ws_focused[c.ws_idx()] = wid
+            if !c.dry_run { Win32Platform.focus_window(hwnd) }
+            c.recompute_and_apply()
+            return "ok"
+        }
+        return "err: window not found"
+    }
+    if disp == "closewindow" {
+        if c.resolve_target_idx(arg) is .Some(mi) {
+            let hwnd = c.windows[mi].hwnd
+            if !c.dry_run { Win32Platform.close_window(hwnd) }
+            return "ok"
+        }
+        return "err: window not found"
+    }
+    if disp == "minimizewindow" {
+        if c.resolve_target_idx(arg) is .Some(mi) {
+            let wid = c.windows[mi].win_id
+            let hwnd = c.windows[mi].hwnd
+            c.windows[mi].minimized = true
+            c.minimized_stack.push(wid)
+            if !c.dry_run { Win32Platform.show_window(hwnd, 0u32) }
+            c.recompute_and_apply()
+            return "ok"
+        }
+        return "err: window not found"
+    }
+    if disp == "restoreminimized" {
+        while c.minimized_stack.len() > 0u64 {
+            let last_idx = c.minimized_stack.len() - 1u64
+            let wid = c.minimized_stack[last_idx]
+            let _ = c.minimized_stack.pop() ?? 0u32
+            if c.find_by_id(wid) is .Some(mi) {
+                if c.windows[mi].minimized {
+                    c.windows[mi].minimized = false
+                    c.focused_win = wid
+                    if !c.dry_run {
+                        Win32Platform.show_window(c.windows[mi].hwnd, 1u32)
+                        Win32Platform.focus_window(c.windows[mi].hwnd)
+                    }
+                    c.recompute_and_apply()
+                    return "ok"
+                }
+            }
+        }
+        for i in 0..c.windows.len() {
+            if c.windows[i].minimized {
+                c.windows[i].minimized = false
+                c.focused_win = c.windows[i].win_id
+                if !c.dry_run {
+                    Win32Platform.show_window(c.windows[i].hwnd, 1u32)
+                    Win32Platform.focus_window(c.windows[i].hwnd)
+                }
+                c.recompute_and_apply()
+                return "ok"
+            }
+        }
+        return "ok"
+    }
+    if disp == "restoreallminimized" {
+        c.minimized_stack = Vec.new()
+        for i in 0..c.windows.len() {
+            if c.windows[i].minimized {
+                c.windows[i].minimized = false
+                if !c.dry_run { Win32Platform.show_window(c.windows[i].hwnd, 1u32) }
+            }
+        }
+        c.recompute_and_apply()
+        return "ok"
+    }
+    if disp == "showdesktop" {
+        let cur_ws = c.ws_idx().to_u32()
+        if c.show_desktop_active {
+            for k in 0..c.show_desktop_ids.len() {
+                if c.find_by_id(c.show_desktop_ids[k]) is .Some(mi) {
+                    c.windows[mi].minimized = false
+                    if !c.dry_run { Win32Platform.show_window(c.windows[mi].hwnd, 1u32) }
+                }
+            }
+            c.show_desktop_ids = Vec.new()
+            c.show_desktop_active = false
+        } else {
+            c.show_desktop_ids = Vec.new()
+            for i in 0..c.windows.len() {
+                if !c.windows[i].minimized && (c.windows[i].workspace == cur_ws || c.windows[i].pinned) {
+                    c.windows[i].minimized = true
+                    c.show_desktop_ids.push(c.windows[i].win_id)
+                    if !c.dry_run { Win32Platform.show_window(c.windows[i].hwnd, 0u32) }
+                }
+            }
+            c.show_desktop_active = true
+        }
+        c.recompute_and_apply()
+        return "ok"
+    }
+    if disp == "aeroshake" {
+        if c.resolve_target_idx(arg) is .Some(anchor_idx) {
+            let anchor_id = c.windows[anchor_idx].win_id
+            let cur_ws = c.ws_idx().to_u32()
+            if c.shake_anchor_id == anchor_id && c.shake_saved_ids.len() > 0u64 {
+                for k in 0..c.shake_saved_ids.len() {
+                    if c.find_by_id(c.shake_saved_ids[k]) is .Some(mi) {
+                        c.windows[mi].minimized = false
+                        if !c.dry_run { Win32Platform.show_window(c.windows[mi].hwnd, 1u32) }
+                    }
+                }
+                c.shake_saved_ids = Vec.new()
+                c.shake_anchor_id = 0u32
+            } else {
+                c.shake_saved_ids = Vec.new()
+                c.shake_anchor_id = anchor_id
+                for i in 0..c.windows.len() {
+                    if c.windows[i].win_id != anchor_id && !c.windows[i].minimized && c.windows[i].workspace == cur_ws {
+                        c.windows[i].minimized = true
+                        c.shake_saved_ids.push(c.windows[i].win_id)
+                        if !c.dry_run { Win32Platform.show_window(c.windows[i].hwnd, 0u32) }
+                    }
+                }
+            }
+            c.recompute_and_apply()
+            return "ok"
+        }
+        return "err: window not found"
+    }
+    if disp == "togglegaps" {
+        if c.gaps_disabled {
+            c.config.palette.gaps_in = c.saved_gaps_in
+            c.config.palette.gaps_out = c.saved_gaps_out
+            c.gaps_disabled = false
+        } else {
+            c.saved_gaps_in = c.config.palette.gaps_in
+            c.saved_gaps_out = c.config.palette.gaps_out
+            c.config.palette.gaps_in = 0i32
+            c.config.palette.gaps_out = 0i32
+            c.gaps_disabled = true
+        }
+        c.recompute_and_apply()
+        return "ok"
+    }
+    if disp == "centerlone" {
+        let cur_ws = c.ws_idx().to_u32()
+        let vis_count = 0u64
+        let lone_idx = 0u64
+        for i in 0..c.windows.len() {
+            if !c.windows[i].minimized && c.windows[i].workspace == cur_ws {
+                vis_count += 1u64
+                lone_idx = i
+            }
+        }
+        if vis_count == 1u64 {
+            let wa = c.primary_work_area()
+            let cw = (wa.w * 72i32) / 100i32
+            let ch = (wa.h * 80i32) / 100i32
+            let cx = wa.x + (wa.w - cw) / 2i32
+            let cy = wa.y + (wa.h - ch) / 2i32
+            let centered = osmund_wm_core.layout.Rect { x: cx, y: cy, w: cw, h: ch }
+            c.windows[lone_idx].floating = true
+            c.windows[lone_idx].rect = centered
+            if !c.dry_run {
+                Win32Platform.set_window_rect(c.windows[lone_idx].hwnd, cx, cy, cw, ch)
+            }
+        }
+        return "ok"
+    }
+    if disp == "movetomonitor" {
+        let raw_arg = arg.trim()
+        let sp = raw_arg.find(" ") ?? raw_arg.len()
+        let mon_s = if sp < raw_arg.len() { raw_arg[0u64..sp].trim() } else { raw_arg }
+        let target_s = if sp < raw_arg.len() { raw_arg[(sp + 1u64)..raw_arg.len()].trim() } else { "" }
+        if c.monitors.len() > 0u64 && c.resolve_target_idx(target_s) is .Some(mi) {
+            let m_idx = if mon_s == "next" {
+                1u64 % c.monitors.len()
+            } else if mon_s == "prev" {
+                c.monitors.len() - 1u64
+            } else {
+                let n = std.num.parse_u64(mon_s) ?? 0u64
+                if n < c.monitors.len() { n } else { 0u64 }
+            }
+            let wa = c.monitor_work_area(m_idx)
+            let cur = c.windows[mi].rect
+            let nw = std.num.min(cur.w, wa.w)
+            let nh = std.num.min(cur.h, wa.h)
+            let nx = wa.x + (wa.w - nw) / 2i32
+            let ny = wa.y + (wa.h - nh) / 2i32
+            let moved = osmund_wm_core.layout.Rect { x: nx, y: ny, w: nw, h: nh }
+            c.windows[mi].floating = true
+            c.windows[mi].rect = moved
+            if !c.dry_run {
+                Win32Platform.set_window_rect(c.windows[mi].hwnd, nx, ny, nw, nh)
+            }
+            return "ok"
+        }
+        return "err: monitor or window not found"
+    }
     if disp == "exit" {
         c.running = false
         return "ok"
@@ -1838,6 +2150,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let port: u16 = 0u16
     let shell_pipe = "osmund-wm"       // where the shell asks for windows; the supervisor says so if it is another
     let overlay_pipe = ""
+    let ipc_token = ""
     let keys_path = ""
     let dry_run = false
     let oneshot = false
@@ -1867,6 +2180,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         } else if a == "--overlay-pipe" && i + 1u64 < args.len() {
             i += 1u64
             overlay_pipe = args[i].clone()
+        } else if a == "--ipc-token" && i + 1u64 < args.len() {
+            i += 1u64
+            ipc_token = args[i].clone()
         } else if a == "--dry-run" {
             dry_run = true
         } else if a == "--oneshot" {
@@ -1918,6 +2234,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         comp.recompute_and_apply()
         comp.sync_live_windows()
         comp.keys_path = keys_path
+        comp.ipc_token = ipc_token.clone()
         comp.load_keys_file()
         comp.activate_keys()
         // A trial run must not take keys from the desktop it runs on.
@@ -3091,6 +3408,80 @@ test "SafeArea monitor aliases (primary, \\\\.\\DISPLAY1, DISPLAY1) and real hex
             })
             let clients = comp.handle_ipc("j/clients")
             assert clients.contains("\"address\":\"0x100\"")
+            }
+        }
+    }
+}
+
+test "Per-window targeting, showdesktop, aeroshake, togglegaps, restoreminimized, movetomonitor & IPC token ACL" {
+    let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+    provide { std.sys.MemFs } {
+        provide { std.sys.SystemEnv } {
+            provide { Win32Platform } {
+            let comp = WinCompositor.new(move cfg, "", "", true)
+            comp.use_test_screen()
+            comp.monitors.push(WinMonitor {
+                id: 1u32, name: "DISPLAY-2", primary: false, full_w: 1920i32, full_h: 1080i32,
+                work: osmund_wm_core.layout.Rect { x: 1920i32, y: 0i32, w: 1920i32, h: 1040i32 },
+            })
+            comp.windows.push(ManagedWin {
+                win_id: 1u32, hwnd: 0x100u64, pid: 1001u32, workspace: 1u32,
+                title: "Editor", class_name: "Code",
+                floating: false, minimized: false, fullscreen: false, pseudo: false,
+                pinned: false, hidden_by_wm: false, mode_float: false, group_id: 0u32,
+                rect: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 960i32, h: 1040i32 },
+            })
+            comp.windows.push(ManagedWin {
+                win_id: 2u32, hwnd: 0x200u64, pid: 2002u32, workspace: 1u32,
+                title: "Browser", class_name: "Zen",
+                floating: false, minimized: false, fullscreen: false, pseudo: false,
+                pinned: false, hidden_by_wm: false, mode_float: false, group_id: 0u32,
+                rect: osmund_wm_core.layout.Rect { x: 960i32, y: 0i32, w: 960i32, h: 1040i32 },
+            })
+            comp.focused_win = 1u32
+
+            // Focus, pin, minimize, restore by explicit target address/pid
+            assert comp.handle_ipc("dispatch focuswindow address:0x200") == "ok"
+            assert comp.focused_win == 2u32
+            assert comp.handle_ipc("dispatch pin pid:1001") == "ok"
+            assert comp.windows[0u64].pinned
+            assert comp.handle_ipc("dispatch pin pid:1001") == "ok"
+            assert !comp.windows[0u64].pinned
+
+            // Aero Shake: first shake minimizes other windows; second shake restores them!
+            assert comp.handle_ipc("dispatch aeroshake address:0x200") == "ok"
+            assert comp.windows[0u64].minimized && !comp.windows[1u64].minimized
+            assert comp.handle_ipc("dispatch aeroshake address:0x200") == "ok"
+            assert !comp.windows[0u64].minimized && !comp.windows[1u64].minimized
+
+            // Show Desktop toggle
+            assert comp.handle_ipc("dispatch showdesktop") == "ok"
+            assert comp.windows[0u64].minimized && comp.windows[1u64].minimized
+            assert comp.handle_ipc("dispatch showdesktop") == "ok"
+            assert !comp.windows[0u64].minimized && !comp.windows[1u64].minimized
+
+            // Minimize & restoreminimized / restoreallminimized
+            assert comp.handle_ipc("dispatch minimizewindow address:0x100") == "ok"
+            assert comp.windows[0u64].minimized
+            assert comp.handle_ipc("dispatch restoreminimized") == "ok"
+            assert !comp.windows[0u64].minimized
+
+            // Toggle gaps on/off
+            let orig_in = comp.config.palette.gaps_in
+            assert comp.handle_ipc("dispatch togglegaps") == "ok"
+            assert comp.config.palette.gaps_in == 0i32 && comp.config.palette.gaps_out == 0i32
+            assert comp.handle_ipc("dispatch togglegaps") == "ok"
+            assert comp.config.palette.gaps_in == orig_in
+
+            // Move window to monitor 1 (DISPLAY-2, x >= 1920)
+            assert comp.handle_ipc("dispatch movetomonitor 1 address:0x200") == "ok"
+            assert comp.windows[1u64].rect.x >= 1920i32
+
+            // Strict IPC token ACL rejects unauthenticated & wrong-token requests
+            comp.ipc_token = "secret123"
+            assert comp.handle_ipc("j/clients") == "err: unauthorized"
+            assert comp.handle_ipc("token:wrong j/clients") == "err: unauthorized"
+            assert comp.handle_ipc("token:secret123 dispatch togglegaps") == "ok"
             }
         }
     }
