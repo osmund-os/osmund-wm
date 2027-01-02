@@ -74,6 +74,13 @@ void osw_win_get_window_meta(uint64_t hwnd_raw,
     if (class_len) *class_len = 0u;
 }
 
+uint64_t osw_win_app_windows(uint64_t *out, size_t len) { (void)out; (void)len; return 0u; }
+void osw_win_hide_minimized(void) {}
+uint32_t osw_win_window_pid(uint64_t hwnd_raw) { (void)hwnd_raw; return 0u; }
+uint64_t osw_win_window_program(uint64_t hwnd_raw, uint8_t *buf, size_t cap) { (void)hwnd_raw; (void)buf; (void)cap; return 0u; }
+void osw_win_minimize_window(uint64_t hwnd_raw) { (void)hwnd_raw; }
+uint32_t osw_win_serve_shell(uint16_t ipc_port, const uint8_t *name, size_t len) { (void)ipc_port; (void)name; (void)len; return 0u; }
+
 uint64_t osw_win_get_foreground(void) { return 0u; }
 void osw_win_focus_window(uint64_t hwnd_raw) { (void)hwnd_raw; }
 void osw_win_close_window(uint64_t hwnd_raw) { (void)hwnd_raw; }

@@ -21,7 +21,7 @@ Package {
         windows: Link {
             c_sources: ["csrc/win32_wm.c"]
             c_flags: ["-O3", "-DUNICODE", "-D_UNICODE", "-DWIN32_LEAN_AND_MEAN"]
-            libs: ["user32", "dwmapi", "gdi32", "shell32", "ws2_32"]
+            libs: ["user32", "dwmapi", "gdi32", "shell32", "ws2_32", "advapi32"]
         }
     }
 }
