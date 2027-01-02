@@ -311,6 +311,7 @@ pub struct Compositor {
     pub last_error: str
     pub rolling_log: Vec<str>
     pub global_shortcuts: Vec<str>
+    held_global_keys: Vec<(u32, str)>
     pub notifications: Vec<str>
     pub next_monitor_id: u32
     /// What was on monitors that have gone, to be put back if they return.
@@ -485,6 +486,7 @@ pub fn Compositor.new(
         last_error: ""
         rolling_log: move rlog
         global_shortcuts: Vec.new()
+        held_global_keys: Vec.new()
         notifications: Vec.new()
         next_monitor_id: 1u32
         away: Vec.new()
@@ -2391,6 +2393,18 @@ priv fn Compositor.handle_key(
             srv.send_keyboard_modifiers(c.keyboard_target(), c.input.xkb_depressed(), 0u32, c.input.xkb_locked())
         }
     }
+    if !pressed {
+        let gi = 0u64
+        while gi < c.held_global_keys.len() {
+            if c.held_global_keys[gi].0 == keycode {
+                let sc_name = c.held_global_keys[gi].1.clone()
+                let _ = try { let _ = c.held_global_keys.remove(gi)?; true } catch { _ => false }
+                let _ = srv.send_global_shortcut(sc_name, false, now_ns)
+                return
+            }
+            gi += 1u64
+        }
+    }
     let kctx = osmund_wm_core.input.KeyMatchCtx {
         mods: c.input.mods
         keycode: keycode
@@ -2400,6 +2414,9 @@ priv fn Compositor.handle_key(
     if osmund_wm_core.input.match_keybind(c.config.binds, kctx, c.input.active_submap) is .Some(bi) {
         let disp = c.config.binds[bi].dispatcher.clone()
         let arg = c.config.binds[bi].arg.clone()
+        if pressed && disp == "global" && !arg.trim().is_empty() {
+            c.held_global_keys.push((keycode, arg.trim().clone()))
+        }
         let _ = c.run_dispatcher(mut srv, mut ipc, disp, arg)
         return
     }
@@ -2712,6 +2729,7 @@ pub fn Compositor.handle_wl_action(
             // On a hidden workspace: its own choice of size until it is shown
             if tws != c.ws_idx() && c.shown_on(target_ws) is .None { srv.configure_toplevel(win_id, 0i32, 0i32, false, .Tiled) }
             let wname = c.ws_name(target_ws)
+            srv.announce_ext_toplevel(win_id, title, app_id)
             ipc.broadcast_event("openwindow>>$win_id,$wname,$app_id,$title")
             if !eval.no_focus && seen {
                 ipc.broadcast_event("activewindow>>$app_id,$title")
@@ -2795,17 +2813,22 @@ pub fn Compositor.handle_wl_action(
                 c.ws_focused[c.ws_idx()] = c.focused_win
             }
             c.apply_layout_to_clients(mut srv)
+            srv.close_ext_toplevel(win_id)
             ipc.broadcast_event("closewindow>>$win_id")
         }
         .ToplevelTitle { win_id, title } => {
             if c.find_window_meta(win_id) is .Some(wi) {
                 c.windows[wi].title = title.clone()
+                srv.update_ext_toplevel(win_id, c.windows[wi].title, c.windows[wi].app_id)
                 ipc.broadcast_event("windowtitle>>$win_id")
                 ipc.broadcast_event(osmund_wm_core.plugin_host.evt_window_title_v2("0x$win_id", title))
             }
         }
         .ToplevelAppId { win_id, app_id } => {
-            if c.find_window_meta(win_id) is .Some(wi) { c.windows[wi].app_id = app_id.clone() }
+            if c.find_window_meta(win_id) is .Some(wi) {
+                c.windows[wi].app_id = app_id.clone()
+                srv.update_ext_toplevel(win_id, c.windows[wi].title, c.windows[wi].app_id)
+            }
         }
         .ToplevelRequestFullscreen { win_id, enable } => {
             if c.find_window_meta(win_id) is .Some(wi) { c.set_fullscreen(mut srv, mut ipc, wi, if enable { 2u32 } else { 0u32 }) }
@@ -2889,18 +2912,88 @@ pub fn Compositor.handle_wl_action(
             c.render_fb = was_render
             c.telemetry.screencopies += 1u64
         }
-        .ImageCopyRequest { client_id, frame_obj_id, buf_id } => {
-            let was_render = c.render_fb
-            c.render_fb = true
-            let back = c.capture_monitor(mut srv, c.monitors[c.focused_monitor].id)
-            srv.complete_image_copy(
-                client_id, frame_obj_id, buf_id,
-                c.fb, c.width.to_u32(), c.height.to_u32(),
-                std.perf.now_ns(),
-            )
-            c.swap_monitor(back)
-            c.render_fb = was_render
-            c.telemetry.screencopies += 1u64
+        .ExtToplevelListBound { client_id, list_obj_id } => {
+            for i in 0..c.windows.len() {
+                srv.announce_ext_toplevel_to(client_id, list_obj_id, c.windows[i].win_id, c.windows[i].title, c.windows[i].app_id)
+            }
+        }
+        .ImageCopyWindowSession { client_id, session_id, win_id } => {
+            let (bw, bh) = (0i32, 0i32)
+            if srv.find_win_surface(win_id) is .Some((wcid, wsid)) {
+                if srv.surface_blit_info_by_obj(wcid, wsid) is .Some(bi) {
+                    if bi.is_single_pixel {
+                        if c.place_of(win_id) is .Some(r) {
+                            bw = std.num.max(r.w, 1i32)
+                            bh = std.num.max(r.h, 1i32)
+                        } else {
+                            bw = 1i32
+                            bh = 1i32
+                        }
+                    } else {
+                        bw = bi.width
+                        bh = bi.height
+                    }
+                } else if c.place_of(win_id) is .Some(r) {
+                    bw = std.num.max(r.w, 1i32)
+                    bh = std.num.max(r.h, 1i32)
+                }
+            }
+            srv.send_image_copy_constraints(client_id, session_id, bw, bh)
+        }
+        .ImageCopyRequest { client_id, frame_obj_id, buf_id, is_window, target_id, paint_cursors } => {
+            if is_window {
+                let done = false
+                if srv.find_win_surface(target_id) is .Some((wcid, wsid)) {
+                    if srv.surface_blit_info_by_obj(wcid, wsid) is .Some(bi) {
+                        if bi.is_single_pixel {
+                            let (bw, bh) = if c.place_of(target_id) is .Some(r) { (std.num.max(r.w, 1i32), std.num.max(r.h, 1i32)) } else { (1i32, 1i32) }
+                            let wfb = Vec.filled((bw * bh).to_u64(), bi.single_argb)
+                            srv.complete_image_copy(client_id, frame_obj_id, buf_id, wfb, bw.to_u32(), bh.to_u32(), std.perf.now_ns())
+                            done = true
+                        } else if bi.width > 0i32 && bi.height > 0i32 {
+                            if srv.find_pool_index(bi.client_id, bi.pool_obj_id) is .Some(pi) {
+                                let wfb = Vec.filled((bi.width * bi.height).to_u64(), 0xFF000000u32)
+                                osmund_wm_core.render.blit_surface_transformed(
+                                    srv.shm_pools[pi].map.view_of(), mut wfb, bi.width, bi.height,
+                                    osmund_wm_core.render.TransformBlitParams {
+                                        src_off: bi.offset, src_w: bi.width, src_h: bi.height, src_stride: bi.stride, format: bi.format
+                                        dst_x: 0i32, dst_y: 0i32, dst_w: bi.width, dst_h: bi.height, out_w: bi.width, out_h: bi.height
+                                        dmg_x: 0i32, dmg_y: 0i32, dmg_w: bi.width, dmg_h: bi.height, partial: false
+                                        opa: 255u8, over_solid_bg: false, solid_bg: 0u32, bilinear: false, tf: bi.transform
+                                    },
+                                )
+                                srv.complete_image_copy(client_id, frame_obj_id, buf_id, wfb, bi.width.to_u32(), bi.height.to_u32(), std.perf.now_ns())
+                                done = true
+                            }
+                        }
+                    }
+                }
+                if !done { srv.fail_image_copy(client_id, frame_obj_id) }
+                c.telemetry.screencopies += 1u64
+            } else {
+                let was_render = c.render_fb
+                let was_cursor = c.draw_cursor_enabled
+                c.render_fb = true
+                c.draw_cursor_enabled = paint_cursors
+                if paint_cursors != was_cursor { c.bg_dirty = true }
+                let back = c.capture_monitor(mut srv, if target_id == 0u32 { c.monitors[c.focused_monitor].id } else { target_id - 1u32 })
+                srv.complete_image_copy(
+                    client_id, frame_obj_id, buf_id,
+                    c.fb, c.width.to_u32(), c.height.to_u32(),
+                    std.perf.now_ns(),
+                )
+                c.draw_cursor_enabled = was_cursor
+                if paint_cursors != was_cursor { c.bg_dirty = true; c.damage_dirty = true }
+                c.swap_monitor(back)
+                c.render_fb = was_render
+                c.telemetry.screencopies += 1u64
+            }
+        }
+        .GlobalShortcutRegister { client_id, mgr_obj_id, sc_obj_id, id, app_id } => {
+            srv.register_global_shortcut(client_id, mgr_obj_id, sc_obj_id, id, app_id)
+        }
+        .GlobalShortcutDestroy { client_id, sc_obj_id } => {
+            srv.unregister_global_shortcut(client_id, sc_obj_id)
         }
         .SessionLockAcquire { client_id, lock_obj_id } => {
             if !c.session_lock.acquire(client_id, lock_obj_id) {
@@ -6397,6 +6490,7 @@ pub fn Compositor.run_dispatcher(
                 if c.global_shortcuts[i] == sc_name { break true }
             } else { false }
             if !exists { c.global_shortcuts.push(sc_name.clone()) }
+            let _ = srv.send_global_shortcut(sc_name, true, std.perf.now_ns())
             ipc.broadcast_event("globalshortcut>>$sc_name")
         }
         return "ok"
