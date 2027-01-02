@@ -668,7 +668,7 @@ pub fn Compositor.set_screen(
     c.input.cursor_x = std.num.clamp(c.input.cursor_x, 0i32, nw - 1i32)
     c.input.cursor_y = std.num.clamp(c.input.cursor_y, 0i32, nh - 1i32)
     c.recompute_layers()
-    c.ensure_fb()
+    if !c.gpu.active { c.ensure_fb() }
     c.apply_layout_to_clients(mut srv)
     c.bg_dirty = true
     c.damage_dirty = true
@@ -2983,18 +2983,25 @@ pub fn Compositor.handle_wl_action(
                             done = true
                         } else if bi.width > 0i32 && bi.height > 0i32 {
                             if srv.find_pool_index(bi.client_id, bi.pool_obj_id) is .Some(pi) {
-                                let wfb = Vec.filled((bi.width * bi.height).to_u64(), 0xFF000000u32)
-                                osmund_wm_core.render.blit_surface_transformed(
-                                    srv.shm_pools[pi].map.view_of(), mut wfb, bi.width, bi.height,
-                                    osmund_wm_core.render.TransformBlitParams {
-                                        src_off: bi.offset, src_w: bi.width, src_h: bi.height, src_stride: bi.stride, format: bi.format
-                                        dst_x: 0i32, dst_y: 0i32, dst_w: bi.width, dst_h: bi.height, out_w: bi.width, out_h: bi.height
-                                        dmg_x: 0i32, dmg_y: 0i32, dmg_w: bi.width, dmg_h: bi.height, partial: false
-                                        opa: 255u8, over_solid_bg: false, solid_bg: 0u32, bilinear: false, tf: bi.transform
-                                    },
-                                )
-                                srv.complete_image_copy(client_id, frame_obj_id, buf_id, wfb, bi.width.to_u32(), bi.height.to_u32(), std.perf.now_ns())
-                                done = true
+                                if srv.ensure_pool_mapped(pi) {
+                                    let wfb = Vec.filled((bi.width * bi.height).to_u64(), 0xFF000000u32)
+                                    if srv.shm_pools[pi].map is .Some(rmap) {
+                                        osmund_wm_core.render.blit_surface_transformed(
+                                            rmap.view_of(), mut wfb, bi.width, bi.height,
+                                            osmund_wm_core.render.TransformBlitParams {
+                                                src_off: bi.offset, src_w: bi.width, src_h: bi.height, src_stride: bi.stride, format: bi.format
+                                                dst_x: 0i32, dst_y: 0i32, dst_w: bi.width, dst_h: bi.height, out_w: bi.width, out_h: bi.height
+                                                dmg_x: 0i32, dmg_y: 0i32, dmg_w: bi.width, dmg_h: bi.height, partial: false
+                                                opa: 255u8, over_solid_bg: false, solid_bg: 0u32, bilinear: false, tf: bi.transform
+                                            },
+                                        )
+                                        done = true
+                                    }
+                                    if c.gpu.active { srv.unmap_pool(pi) }
+                                    if done {
+                                        srv.complete_image_copy(client_id, frame_obj_id, buf_id, wfb, bi.width.to_u32(), bi.height.to_u32(), std.perf.now_ns())
+                                    }
+                                }
                             }
                         }
                     }
@@ -3522,7 +3529,7 @@ pub fn Compositor.poll_xwm(
 /// GPU counterpart of `blit_single_surface_obj`: dmabufs are sampled in place, shm surfaces uploaded when they change.
 priv fn Compositor.gpu_draw_surface(
     mut c: Compositor,
-    srv: osmund_wm.wl_server.WlServer,
+    mut srv: osmund_wm.wl_server.WlServer,
     client_id: u32,
     surf_id: u32,
     dst_x: i32,
@@ -3530,7 +3537,7 @@ priv fn Compositor.gpu_draw_surface(
     dst_w: i32,
     dst_h: i32,
     opa: u8,
-) needs { osmund_wm.os_unix.PosixScm } {
+) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     let .Some((ci, si)) = srv.find_surface_idx_on_client(client_id, surf_id) else { return }
     let tf = srv.clients[ci].surfaces[si].current_transform
     let s120 = c.output_scale_120()
@@ -3542,13 +3549,27 @@ priv fn Compositor.gpu_draw_surface(
             c.gpu.fill_premultiplied(clip, bi.single_argb, opa)
             return
         }
-        let .Some(pi) = srv.find_pool_index(bi.client_id, bi.pool_obj_id) else { return }
-        let view = srv.shm_pools[pi].map.view_of()
-        if bi.offset >= view.len() { return }
         let key = (client_id.to_u64() << 32u64) | surf_id.to_u64()
-        let tex = c.gpu.shm_texture(
-            key, srv.clients[ci].surfaces[si].commit_serial, bi.width, bi.height, bi.stride.to_u32(), view[bi.offset..view.len()],
-        )
+        let serial = srv.clients[ci].surfaces[si].commit_serial
+        let tex = if c.gpu.has_shm_texture(key, serial, bi.width, bi.height) is .Some(cached) {
+            cached
+        } else {
+            let .Some(pi) = srv.find_pool_index(bi.client_id, bi.pool_obj_id) else { return }
+            if !srv.ensure_pool_mapped(pi) { return }
+            let uploaded: Option<osmund_wm.gpu.Texture> = if srv.shm_pools[pi].map is .Some(rmap) {
+                let view = rmap.view_of()
+                if bi.offset >= view.len() {
+                    .None
+                } else {
+                    .Some(c.gpu.shm_texture(key, serial, bi.width, bi.height, bi.stride.to_u32(), view[bi.offset..view.len()]))
+                }
+            } else {
+                .None
+            }
+            srv.unmap_pool(pi)
+            let .Some(t) = uploaded else { return }
+            t
+        }
         c.gpu.surface(tex, osmund_wm.gpu.TextureQuad {
             out: osmund_wm_core.layout.Rect { x: dst_x, y: dst_y, w: out_w, h: out_h }
             clip: clip, transform: tf, buf_w: bi.width, buf_h: bi.height, opaque: bi.format == 1u32, opacity: opa
@@ -3621,7 +3642,7 @@ priv fn Compositor.paint_cursor(mut c: Compositor) needs { osmund_wm.os_unix.Pos
 /// preserving 100% of our 4x-unrolled AVX2 SIMD speed when `transform.is_identity()`.
 priv fn Compositor.blit_single_surface_obj(
     mut c: Compositor,
-    srv: osmund_wm.wl_server.WlServer,
+    mut srv: osmund_wm.wl_server.WlServer,
     client_id: u32,
     surf_id: u32,
     dst_x: i32,
@@ -3635,9 +3656,9 @@ priv fn Compositor.blit_single_surface_obj(
     partial: bool,
     opa: u8,
     over_solid_bg: bool,
-) needs { osmund_wm.os_unix.PosixScm } {
+) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     if c.gpu.active {
-        c.gpu_draw_surface(srv, client_id, surf_id, dst_x, dst_y, dst_w, dst_h, opa)
+        c.gpu_draw_surface(mut srv, client_id, surf_id, dst_x, dst_y, dst_w, dst_h, opa)
         return
     }
     let .Some(bi) = srv.surface_blit_info_by_obj(client_id, surf_id) else {
@@ -3681,7 +3702,9 @@ priv fn Compositor.blit_single_surface_obj(
         return
     }
     let .Some(pi) = srv.find_pool_index(bi.client_id, bi.pool_obj_id) else { return }
-    let src_view = srv.shm_pools[pi].map.view_of()
+    if !srv.ensure_pool_mapped(pi) { return }
+    let .Some(rmap) = srv.shm_pools[pi].map else { return }
+    let src_view = rmap.view_of()
     let (log_w, log_h) = osmund_wm_core.render.surface_logical_size(bi.width, bi.height, bi.transform)
     let (out_w, out_h, clip_w, clip_h) = surface_out_and_clip(dst_w, dst_h, log_w, log_h, c.output_scale_120())
     osmund_wm_core.render.blit_surface_transformed(
@@ -3716,7 +3739,7 @@ priv fn Compositor.blit_single_surface_obj(
 /// (below-parent subsurfaces -> parent surface -> above-parent subsurfaces).
 priv fn Compositor.blit_surface_tree(
     mut c: Compositor,
-    srv: osmund_wm.wl_server.WlServer,
+    mut srv: osmund_wm.wl_server.WlServer,
     client_id: u32,
     surf_id: u32,
     dst_x: i32,
@@ -3731,7 +3754,7 @@ priv fn Compositor.blit_surface_tree(
     opa: u8,
     over_solid_bg: bool,
     depth: u32,
-) needs { osmund_wm.os_unix.PosixScm } {
+) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     if depth >= 16u32 || client_id == 0u32 || surf_id == 0u32 { return }
     if srv.find_surface_idx_on_client(client_id, surf_id) is .Some((ci, si)) {
         let slen = srv.clients[ci].surfaces[si].current_sub_stack.len()
@@ -3740,14 +3763,14 @@ priv fn Compositor.blit_surface_tree(
                 let entry_id = srv.clients[ci].surfaces[si].current_sub_stack[k]
                 if entry_id == surf_id {
                     c.blit_single_surface_obj(
-                        srv, client_id, surf_id, dst_x, dst_y, dst_w, dst_h,
+                        mut srv, client_id, surf_id, dst_x, dst_y, dst_w, dst_h,
                         dmg_x, dmg_y, dmg_w, dmg_h, false, opa, false,
                     )
                 } else if srv.find_surface_idx_on_client(client_id, entry_id) is .Some((_, csi)) {
                     let rx = scale_px(srv.clients[ci].surfaces[csi].rel_x, c.output_scale_120())
                     let ry = scale_px(srv.clients[ci].surfaces[csi].rel_y, c.output_scale_120())
                     c.blit_surface_tree(
-                        srv, client_id, entry_id, dst_x + rx, dst_y + ry, 0i32, 0i32,
+                        mut srv, client_id, entry_id, dst_x + rx, dst_y + ry, 0i32, 0i32,
                         0i32, 0i32, 0i32, 0i32, false, opa, false, depth + 1u32,
                     )
                 }
@@ -3756,14 +3779,14 @@ priv fn Compositor.blit_surface_tree(
         }
     }
     c.blit_single_surface_obj(
-        srv, client_id, surf_id, dst_x, dst_y, dst_w, dst_h,
+        mut srv, client_id, surf_id, dst_x, dst_y, dst_w, dst_h,
         dmg_x, dmg_y, dmg_w, dmg_h, partial, opa, over_solid_bg,
     )
 }
 
 priv fn Compositor.blit_one_surface(
     mut c: Compositor,
-    srv: osmund_wm.wl_server.WlServer,
+    mut srv: osmund_wm.wl_server.WlServer,
     win_id: u32,
     client_rect: osmund_wm_core.layout.Rect,
     dmg_x: i32,
@@ -3773,12 +3796,12 @@ priv fn Compositor.blit_one_surface(
     partial: bool,
     opa: u8,
     over_solid_bg: bool,
-) needs { osmund_wm.os_unix.PosixScm } {
+) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     let .Some((cid, sid)) = srv.find_win_surface(win_id) else { return }
     let phys = c.rect_to_phys(client_rect)
     let s = c.output_scale_120()
     c.blit_surface_tree(
-        srv, cid, sid,
+        mut srv, cid, sid,
         phys.x, phys.y, phys.w, phys.h,
         scale_px(dmg_x, s), scale_px(dmg_y, s), scale_px(dmg_w, s), scale_px(dmg_h, s),
         partial, opa, over_solid_bg, 0u32,
@@ -3822,7 +3845,7 @@ priv fn Compositor.draw_morph_bridge_preview(mut c: Compositor) needs { osmund_w
     }
 }
 
-priv fn Compositor.draw_layer_band(mut c: Compositor, srv: osmund_wm.wl_server.WlServer, band: u32, mut had_blur: bool) -> bool needs { osmund_wm.os_unix.PosixScm } {
+priv fn Compositor.draw_layer_band(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, band: u32, mut had_blur: bool) -> bool needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     let drew = false
     let blur_rad = (c.config.blur_size * std.num.max(c.config.blur_passes, 1i32)).to_f64()
     for i in 0..c.layers.len() {
@@ -3854,7 +3877,7 @@ priv fn Compositor.draw_layer_band(mut c: Compositor, srv: osmund_wm.wl_server.W
                     }
                 }
             }
-            c.blit_one_surface(srv, c.layers[i].win_id, c.layers[i].rect, 0i32, 0i32, c.layers[i].rect.w, c.layers[i].rect.h, false, 255u8, false)
+            c.blit_one_surface(mut srv, c.layers[i].win_id, c.layers[i].rect, 0i32, 0i32, c.layers[i].rect.w, c.layers[i].rect.h, false, 255u8, false)
             drew = true
         }
     }
@@ -3873,7 +3896,7 @@ pub fn Compositor.tick_animations(mut c: Compositor) -> bool {
 
 /// Damage-tracked AVX2 + alpha-blended + rounded-border + layer-ordered compositor.
 /// Draws every monitor that needs it, the current one last.
-pub fn Compositor.composite_and_present(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer) needs { osmund_wm.os_unix.PosixScm } {
+pub fn Compositor.composite_and_present(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     c.gpu.passes = c.monitors.len()
     if c.monitors.len() > 1u64 {
         let (back, focus) = (c.focused_monitor, c.focused_win)
@@ -3912,7 +3935,7 @@ priv fn Compositor.dirty_monitor(c: Compositor, win_id: u32) -> u64 {
 }
 
 /// Brings the picture of the monitor with this id up to date and runs `use` with it as the current one.
-priv fn Compositor.capture_monitor(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, monitor_id: u32) -> u64 needs { osmund_wm.os_unix.PosixScm } {
+priv fn Compositor.capture_monitor(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, monitor_id: u32) -> u64 needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     let back = c.focused_monitor
     let i = c.monitor_by_id(monitor_id)
     c.ensure_fb()
@@ -3956,10 +3979,10 @@ priv fn Compositor.begin_gpu_frame(mut c: Compositor, bg: u32) -> bool needs { o
 priv fn Compositor.draw_monitor(
     mut c: Compositor,
     mut srv: osmund_wm.wl_server.WlServer,
-) needs { osmund_wm.os_unix.PosixScm } {
+) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     c.direct_scanout_active = false
     if c.layout_dirty { c.recompute_layout() }
-    if c.render_fb { c.ensure_fb() }
+    if c.render_fb && !c.gpu.active { c.ensure_fb() }
 
     let t0 = std.perf.now_ns()
     let pal = c.config.palette
@@ -3969,11 +3992,14 @@ priv fn Compositor.draw_monitor(
     // When locked, NEVER render normal windows/layers/popups: render solid black on
     // `LockedClientDead`, or solid black + lock surface only on `LockedActive`.
     if c.session_lock.is_locked() {
-        if c.render_fb && c.fb.len() == (c.width.to_u64() * c.height.to_u64()) {
-            if !c.begin_gpu_frame(0xFF00_0000u32) { osmund_wm_core.render.simd_fill_u32(mut c.fb, 0xFF00_0000u32) }
+        if c.render_fb && (c.gpu.active || c.fb.len() == (c.width.to_u64() * c.height.to_u64())) {
+            if !c.begin_gpu_frame(0xFF00_0000u32) {
+                c.ensure_fb()
+                osmund_wm_core.render.simd_fill_u32(mut c.fb, 0xFF00_0000u32)
+            }
             if c.session_lock.state == .LockedActive && c.session_lock.lock_client_id != 0u32 && c.session_lock.lock_surface_id != 0u32 {
                 c.blit_surface_tree(
-                    srv, c.session_lock.lock_client_id, c.session_lock.lock_surface_id,
+                    mut srv, c.session_lock.lock_client_id, c.session_lock.lock_surface_id,
                     0i32, 0i32, c.width, c.height, 0i32, 0i32, c.width, c.height,
                     false, 255u8, true, 0u32,
                 )
@@ -4052,7 +4078,7 @@ priv fn Compositor.draw_monitor(
         }
     }
 
-    if c.render_fb && c.fb.len() == (c.width.to_u64() * c.height.to_u64()) {
+    if c.render_fb && (c.gpu.active || c.fb.len() == (c.width.to_u64() * c.height.to_u64())) {
         // Only perform a full-screen clear+composite when background/layout/animation actually ticked,
         // or when a dirty window is semi-transparent/dimmed (to avoid double-blending on itself).
         // The GPU redraws everything: that is cheaper than tracking what changed
@@ -4068,10 +4094,13 @@ priv fn Compositor.draw_monitor(
             c.atlas.begin_frame()
             c.damage.mark_everything(c.width, c.height)
             let had_blur = false
-            if !c.begin_gpu_frame(pal.bg) { osmund_wm_core.render.simd_fill_u32(mut c.fb, pal.bg) }
+            if !c.begin_gpu_frame(pal.bg) {
+                c.ensure_fb()
+                osmund_wm_core.render.simd_fill_u32(mut c.fb, pal.bg)
+            }
 
             // 1. Background & Bottom Layer-Shell surfaces (wallpaper, desktop widgets)
-            let has_bg_layer = c.draw_layer_band(srv, 0u32, mut had_blur) || c.draw_layer_band(srv, 1u32, mut had_blur)
+            let has_bg_layer = c.draw_layer_band(mut srv, 0u32, mut had_blur) || c.draw_layer_band(mut srv, 1u32, mut had_blur)
 
             // 2. Tiled Windows (rounded borders, groupbar 5x7 glyph titles, opacity/dimming & animations)
             let tiled_over_bg = !has_bg_layer
@@ -4107,7 +4136,7 @@ priv fn Compositor.draw_monitor(
                     w: std.num.max(frame.w - b * 2i32, 1i32)
                     h: std.num.max(frame.h - b * 2i32, 1i32)
                 }
-                c.blit_one_surface(srv, r.win_id, cr, 0i32, 0i32, cr.w, cr.h, false, eff_opa, tiled_over_bg)
+                c.blit_one_surface(mut srv, r.win_id, cr, 0i32, 0i32, cr.w, cr.h, false, eff_opa, tiled_over_bg)
                 if vis.dim_factor_q8 > 0u32 {
                     let cr_phys = c.rect_to_phys(cr)
                     c.paint_dim(cr_phys, vis.dim_factor_q8)
@@ -4131,7 +4160,7 @@ priv fn Compositor.draw_monitor(
                         w: std.num.max(w.float_rect.w - b * 2i32, 1i32)
                         h: std.num.max(w.float_rect.h - b * 2i32, 1i32)
                     }
-                    c.blit_one_surface(srv, w.win_id, cr, 0i32, 0i32, cr.w, cr.h, false, eff_opa, false)
+                    c.blit_one_surface(mut srv, w.win_id, cr, 0i32, 0i32, cr.w, cr.h, false, eff_opa, false)
                     if vis.dim_factor_q8 > 0u32 {
                         let cr_phys = c.rect_to_phys(cr)
                         c.paint_dim(cr_phys, vis.dim_factor_q8)
@@ -4142,8 +4171,8 @@ priv fn Compositor.draw_monitor(
             c.draw_morph_bridge_preview()
 
             // 4. Top & Overlay Layer-Shell surfaces (Quickshell bar, dock, mako notifications, fuzzel)
-            if c.covering() != 2u32 { let _ = c.draw_layer_band(srv, 2u32, mut had_blur) }
-            let _ = c.draw_layer_band(srv, 3u32, mut had_blur)
+            if c.covering() != 2u32 { let _ = c.draw_layer_band(mut srv, 2u32, mut had_blur) }
+            let _ = c.draw_layer_band(mut srv, 3u32, mut had_blur)
 
             // 4a. `xdg_popup` stack in top overlay order above parent windows (incl. nested submenus & subsurfaces)
             for pi in 0..c.popups.len() {
@@ -4151,7 +4180,7 @@ priv fn Compositor.draw_monitor(
                 if p.mapped && c.here(p.monitor_id) {
                     let pr = c.rect_to_phys(p.screen_rect)
                     c.blit_surface_tree(
-                        srv, p.client_id, p.surface_id,
+                        mut srv, p.client_id, p.surface_id,
                         pr.x, pr.y, pr.w, pr.h,
                         0i32, 0i32, pr.w, pr.h, false, 255u8, false, 0u32,
                     )
@@ -4172,7 +4201,7 @@ priv fn Compositor.draw_monitor(
                 }
                 let sc_drag = c.output_scale_120()
                 c.blit_surface_tree(
-                    srv, srv.drag.source_client_id, srv.drag.icon_surface_id,
+                    mut srv, srv.drag.source_client_id, srv.drag.icon_surface_id,
                     scale_px(c.input.cursor_x + dx, sc_drag),
                     scale_px(c.input.cursor_y + dy, sc_drag),
                     0i32, 0i32,
@@ -4197,7 +4226,7 @@ priv fn Compositor.draw_monitor(
                             w: std.num.max(frame.w - b * 2i32, 1i32)
                             h: std.num.max(frame.h - b * 2i32, 1i32)
                         }
-                        c.blit_one_surface(srv, d.win_id, cr, d.dmg_x, d.dmg_y, d.dmg_w, d.dmg_h, !d.full_surface, 255u8, false)
+                        c.blit_one_surface(mut srv, d.win_id, cr, d.dmg_x, d.dmg_y, d.dmg_w, d.dmg_h, !d.full_surface, 255u8, false)
                         break
                     }
                 }
@@ -4971,7 +5000,7 @@ priv fn Compositor.handle_single_ipc(
                 }
                 c.publish_screens(mut srv)
                 c.recompute_layers()
-                c.ensure_fb()
+                if !c.gpu.active { c.ensure_fb() }
             }
             if osmund_wm_core.hypr_config.apply_keyword(mut c.config, k, v) {
                 if k == "input:kb_layout" || k == "input:kb_variant" || k == "input:kb_options" {
@@ -5112,7 +5141,7 @@ pub fn Compositor.refit_all(mut c: Compositor, mut srv: osmund_wm.wl_server.WlSe
     if !any { return }
     c.publish_screens(mut srv)
     c.recompute_layers()
-    c.ensure_fb()
+    if !c.gpu.active { c.ensure_fb() }
     c.apply_layout_to_clients(mut srv)
     c.bg_dirty = true
     c.damage_dirty = true
