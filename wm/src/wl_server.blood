@@ -389,7 +389,7 @@ pub linear struct ShmPool {
     pub pool_obj_id: u32
     pub raw_fd: i32
     pub fd: std.os.Fd
-    pub map: std.ReadMap
+    pub map: Option<std.ReadMap>
     pub size: u64
     pub destroyed: bool
     pub live_buffers: u32
@@ -397,7 +397,9 @@ pub linear struct ShmPool {
 
 pub fn ShmPool.close(move p: ShmPool) needs { std.os.Libc } {
     let ShmPool { map, fd, .. } = move p
-    try { map.close()? } catch { _ => {} }
+    if move map is .Some(rmap) {
+        try { rmap.close()? } catch { _ => {} }
+    }
     try { std.os.close(move fd)? } catch { _ => {} }
 }
 
@@ -4839,12 +4841,13 @@ priv fn WlServer.add_or_replace_pool(mut s: WlServer, client_id: u32, pool_id: u
     let fd = std.os.from_raw(raw_fd)
     let map_opt: Option<std.ReadMap> = try { .Some(fd.borrow().mmap_ro_fd(size)?) } catch { _ => .None }
     if move map_opt is .Some(rmap) {
+        try { rmap.close()? } catch { _ => {} }
         s.shm_pools.push_linear(ShmPool {
             client_id: client_id
             pool_obj_id: pool_id
             raw_fd: raw_fd
             fd: move fd
-            map: move rmap
+            map: .None
             size: size
             destroyed: false
             live_buffers: 0u32
@@ -4863,12 +4866,50 @@ priv fn WlServer.resize_pool(mut s: WlServer, client_id: u32, pool_id: u32, new_
                 _ => .None
             }
             if move new_map_opt is .Some(nm) {
-                let old_map = std.mem.replace(mut s.shm_pools[i].map, move nm)
-                try { old_map.close()? } catch { _ => {} }
+                let was_mapped = s.shm_pools[i].map is .Some(_)
+                if was_mapped {
+                    let old_opt = std.mem.replace(mut s.shm_pools[i].map, .Some(move nm))
+                    if move old_opt is .Some(old_map) {
+                        try { old_map.close()? } catch { _ => {} }
+                    }
+                } else {
+                    try { nm.close()? } catch { _ => {} }
+                }
                 s.shm_pools[i].size = new_size
             }
             return
         }
+    }
+}
+
+/// Maps `s.shm_pools[pi]` read-only on demand if it is currently unmapped.
+pub fn WlServer.ensure_pool_mapped(mut s: WlServer, pi: u64) -> bool needs { std.os.Libc } {
+    if pi >= s.shm_pools.len() { return false }
+    if s.shm_pools[pi].map is .Some(_) { return true }
+    let size = s.shm_pools[pi].size
+    let map_opt: Option<std.ReadMap> = try {
+        .Some(s.shm_pools[pi].fd.borrow().mmap_ro_fd(size)?)
+    } catch {
+        _ => .None
+    }
+    if move map_opt is .Some(rmap) {
+        let old_opt = std.mem.replace(mut s.shm_pools[pi].map, .Some(move rmap))
+        if move old_opt is .Some(old_map) {
+            try { old_map.close()? } catch { _ => {} }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Releases the read-only `mmap` of `s.shm_pools[pi]` while keeping `fd` open for future commits.
+pub fn WlServer.unmap_pool(mut s: WlServer, pi: u64) needs { std.os.Libc } {
+    if pi >= s.shm_pools.len() { return }
+    if s.shm_pools[pi].map is .None { return }
+    let old_opt = std.mem.replace(mut s.shm_pools[pi].map, .None)
+    if move old_opt is .Some(old_map) {
+        try { old_map.close()? } catch { _ => {} }
     }
 }
 
@@ -7467,6 +7508,43 @@ test "an app gets no keys or modifiers once the keyboard has left it" {
             let after = s.next_serial - serial
             s.destroy()
             assert while_focused == 2u32 && after == 0u32
+        }
+    }
+}
+
+test "shm pools start unmapped, map on demand, unmap cleanly, and re-map on next read" {
+    provide { std.os.Libc } {
+        provide { osmund_wm.os_unix.PosixScm } {
+            let s = WlServer.dummy_for_test(100i32, 100i32)
+            let data: [u8; 16] = [
+                0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+                0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x01u8,
+            ]
+            let mfd = osmund_wm.os_unix.PosixScm.create_memfd_with(data)
+            assert mfd >= 0i32
+            s.add_or_replace_pool(1u32, 10u32, mfd, 16u64)
+            let .Some(pi) = s.find_pool_index(1u32, 10u32) else { s.destroy(); assert false; return }
+            assert s.shm_pools[pi].map is .None
+            assert s.ensure_pool_mapped(pi)
+            assert s.shm_pools[pi].map is .Some(_)
+            if s.shm_pools[pi].map is .Some(rmap) {
+                let v = rmap.view_of()
+                assert v.len() == 16u64 && v[0u64] == 0x11u8 && v[15u64] == 0x01u8
+            } else {
+                s.destroy(); assert false; return
+            }
+            s.unmap_pool(pi)
+            assert s.shm_pools[pi].map is .None
+            assert s.ensure_pool_mapped(pi)
+            if s.shm_pools[pi].map is .Some(rmap2) {
+                let v2 = rmap2.view_of()
+                assert v2.len() == 16u64 && v2[0u64] == 0x11u8 && v2[15u64] == 0x01u8
+            } else {
+                s.destroy(); assert false; return
+            }
+            s.unmap_pool(pi)
+            assert s.shm_pools[pi].map is .None
+            s.destroy()
         }
     }
 }

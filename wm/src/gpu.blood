@@ -593,6 +593,19 @@ priv fn Gpu.find_cached(g: Gpu, key: u64, dmabuf: bool) -> Option<u64> {
     .None
 }
 
+/// Returns an already-uploaded texture for a `wl_shm` surface when `serial` and size still match,
+/// avoiding any need to map or read the client's SHM pool.
+pub fn Gpu.has_shm_texture(mut g: Gpu, key: u64, serial: u64, w: i32, h: i32) -> Option<Texture> {
+    if w <= 0i32 || h <= 0i32 { return .None }
+    if g.find_cached(key, false) is .Some(i) {
+        if g.cache[i].w == w && g.cache[i].h == h && g.cache[i].serial == serial {
+            g.cache[i].used = g.frame
+            return .Some(Texture { tex: g.cache[i].tex, external: false, swap: false })
+        }
+    }
+    .None
+}
+
 /// Texture for a `wl_shm` surface, uploaded again only when `serial` (its commit count) changed.
 pub fn Gpu.shm_texture(mut g: Gpu, key: u64, serial: u64, w: i32, h: i32, stride: u32, pixels: [u8]) -> Texture needs { osmund_wm.os_unix.PosixScm } {
     if w <= 0i32 || h <= 0i32 { return NO_TEXTURE }
