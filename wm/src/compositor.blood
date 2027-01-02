@@ -5260,6 +5260,128 @@ priv fn Compositor.find_monitor(c: Compositor, spec: str) -> Option<u64> {
     best
 }
 
+@derive(Copy, Eq)
+priv struct PixelParams {
+    exact: bool
+    x: i32
+    x_pct: bool
+    y: i32
+    y_pct: bool
+}
+
+/// Parses one pixel or percentage coordinate (e.g. `800`, `-20`, `50%`). Returns `(value, is_percent)`.
+priv fn parse_pixel_coord(tok: str, span: i32) -> Option<(i32, bool)> {
+    let t = tok.trim()
+    if t.is_empty() { return .None }
+    if t.ends_with("%") {
+        let num = t[0u64..t.len() - 1u64].trim()
+        return try { .Some((((std.num.parse_i64(num)? * span.to_i64()) / 100i64).to_i32(), true)) } catch { _ => .None }
+    }
+    try { .Some((std.num.parse_i64(t)?.to_i32(), false)) } catch { _ => .None }
+}
+
+/// Parses `[exact] <x> <y>` parameters for `movewindowpixel`, `resizewindowpixel`, `moveactive`, and `resizeactive`.
+priv fn parse_pixel_params(spec: str, mon_w: i32, mon_h: i32) -> Option<PixelParams> {
+    let s = spec.trim()
+    let exact = false
+    if s.starts_with("exact ") || s.starts_with("exact\t") {
+        exact = true
+        s = s[5u64..s.len()].trim().clone()
+    }
+    let raw = s.split(" ")
+    let toks: Vec<str> = Vec.new()
+    for i in 0..raw.len() {
+        let t = raw[i].trim()
+        if !t.is_empty() { toks.push(t.clone()) }
+    }
+    if toks.len() < 2u64 { return .None }
+    let .Some((vx, xp)) = parse_pixel_coord(toks[0u64], mon_w) else { return .None }
+    let .Some((vy, yp)) = parse_pixel_coord(toks[1u64], mon_h) else { return .None }
+    .Some(PixelParams { exact: exact, x: vx, x_pct: xp, y: vy, y_pct: yp })
+}
+
+/// Moves or resizes a window by exact or relative pixel/percentage values (Hyprland `movewindowpixel` / `resizewindowpixel`).
+priv fn Compositor.apply_window_pixel(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+    mut ipc: osmund_wm.hypr_ipc.IpcServer,
+    is_move: bool,
+    target_id: u32,
+    param_spec: str,
+) -> str needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    if target_id == 0u32 { return "No such window found" }
+    let .Some(mi) = c.find_window_meta(target_id) else { return "No such window found" }
+    let mon_idx = c.monitor_by_id(c.windows[mi].monitor_id)
+    let mon_w = unscale_px(c.monitors[mon_idx].width, c.monitors[mon_idx].scale_120)
+    let mon_h = unscale_px(c.monitors[mon_idx].height, c.monitors[mon_idx].scale_120)
+    let .Some(pp) = parse_pixel_params(param_spec, mon_w, mon_h) else { return "Invalid params" }
+    if c.windows[mi].floating {
+        if is_move {
+            if pp.exact {
+                let gx = if pp.x_pct { c.monitors[mon_idx].x + pp.x } else { pp.x }
+                let gy = if pp.y_pct { c.monitors[mon_idx].y + pp.y } else { pp.y }
+                let dst_mon = mon_idx
+                let found_mon = for i in 0..c.monitors.len() {
+                    let mx = c.monitors[i].x
+                    let my = c.monitors[i].y
+                    let mw = unscale_px(c.monitors[i].width, c.monitors[i].scale_120)
+                    let mh = unscale_px(c.monitors[i].height, c.monitors[i].scale_120)
+                    if gx >= mx && gy >= my && gx < mx + mw && gy < my + mh {
+                        dst_mon = i
+                        break true
+                    }
+                } else { false }
+                if found_mon && dst_mon != mon_idx {
+                    c.windows[mi].monitor_id = c.monitors[dst_mon].id
+                    if !c.windows[mi].pinned {
+                        c.windows[mi].workspace = c.monitors[dst_mon].active_ws
+                    }
+                    srv.notify_win_output_scale(target_id, c.monitors[dst_mon].id, c.monitors[dst_mon].scale_120)
+                    ipc.broadcast_event("movewindow>>${target_id},${c.ws_name(c.windows[mi].workspace)}")
+                }
+                c.windows[mi].float_rect.x = gx - c.monitors[dst_mon].x
+                c.windows[mi].float_rect.y = gy - c.monitors[dst_mon].y
+            } else {
+                c.windows[mi].float_rect.x += pp.x
+                c.windows[mi].float_rect.y += pp.y
+            }
+        } else {
+            if pp.exact {
+                c.windows[mi].float_rect.w = std.num.max(pp.x, 80i32)
+                c.windows[mi].float_rect.h = std.num.max(pp.y, 60i32)
+            } else {
+                c.windows[mi].float_rect.w = std.num.max(c.windows[mi].float_rect.w + pp.x, 80i32)
+                c.windows[mi].float_rect.h = std.num.max(c.windows[mi].float_rect.h + pp.y, 60i32)
+            }
+            let b = c.config.palette.border_size
+            let cw = std.num.max(c.windows[mi].float_rect.w - b * 2i32, 1i32)
+            let ch = std.num.max(c.windows[mi].float_rect.h - b * 2i32, 1i32)
+            srv.configure_toplevel(target_id, cw, ch, target_id == c.focused_win, .Tiled)
+        }
+        c.apply_layout_to_clients(mut srv)
+        c.bg_dirty = true
+        c.damage_dirty = true
+    } else if !is_move {
+        let wws = std.num.clamp(c.windows[mi].workspace.to_u64(), 0u64, WS_COUNT - 1u64)
+        let dx = pp.x
+        let dy = pp.y
+        if pp.exact {
+            if c.place_of(target_id) is .Some(r) {
+                dx = pp.x - r.w
+                dy = pp.y - r.h
+            }
+        }
+        let delta_bp = (dx * 10i32) + (dy * 10i32)
+        if c.is_master_layout() {
+            c.ws_masters[wws].adjust_mfact(delta_bp)
+        } else {
+            let _ = c.ws_trees[wws].adjust_ratio(target_id, delta_bp)
+        }
+        c.apply_layout_to_clients(mut srv)
+    }
+    "ok"
+}
+
 /// Showing a full-screen window's own buffer saves a copy, but the code for it takes that buffer off the screen while it is
 /// shown, which can leave the screen black. Off until that is written anew.
 priv const DIRECT_SCANOUT: bool = false
@@ -5541,33 +5663,17 @@ pub fn Compositor.run_dispatcher(
     }
     if disp == "moveactive" || disp == "resizeactive" {
         if c.focused_win != 0u32 {
-            let parts = arg.split(" ")
-            if parts.len() >= 2u64 {
-                let dx = (std.num.parse_i64(parts[0u64].trim()) ?? 0i64).to_i32()
-                let dy = (std.num.parse_i64(parts[1u64].trim()) ?? 0i64).to_i32()
-                if c.find_window_meta(c.focused_win) is .Some(mi) {
-                    if c.windows[mi].floating {
-                        if disp == "moveactive" {
-                            c.windows[mi].float_rect.x += dx
-                            c.windows[mi].float_rect.y += dy
-                        } else {
-                            c.windows[mi].float_rect.w = std.num.max(c.windows[mi].float_rect.w + dx, 80i32)
-                            c.windows[mi].float_rect.h = std.num.max(c.windows[mi].float_rect.h + dy, 60i32)
-                        }
-                        c.apply_layout_to_clients(mut srv)
-                    } else if disp == "resizeactive" {
-                        let delta_bp = (dx * 10i32) + (dy * 10i32)
-                        if c.is_master_layout() {
-                            c.ws_masters[wi].adjust_mfact(delta_bp)
-                        } else {
-                            let _ = c.ws_trees[wi].adjust_ratio(c.focused_win, delta_bp)
-                        }
-                        c.apply_layout_to_clients(mut srv)
-                    }
-                }
-            }
+            let _ = c.apply_window_pixel(mut srv, mut ipc, disp == "moveactive", c.focused_win, arg)
         }
         return "ok"
+    }
+    if disp == "movewindowpixel" || disp == "resizewindowpixel" {
+        let is_move = disp == "movewindowpixel"
+        let ci = arg.find(",") ?? arg.len()
+        let param_spec = arg[0u64..ci].trim().clone()
+        let win_spec = if ci < arg.len() { arg[ci + 1u64..arg.len()].trim().clone() } else { "" }
+        let target = if win_spec.is_empty() || win_spec == "activewindow" { c.focused_win } else { c.find_window(win_spec) }
+        return c.apply_window_pixel(mut srv, mut ipc, is_move, target, param_spec)
     }
     if disp == "movefocus" || disp == "cyclenext" {
         let next = if disp == "movefocus" && parse_dir(arg) is .Some(dir) {
@@ -7672,4 +7778,55 @@ test "moving to another screen: its own scale rule, and floating windows keep th
     assert moved_along(760i32, 400i32, 1920i32, 400i32, 1280i32) == 440i32
     assert moved_along(100i32, 1500i32, 1920i32, 1280i32, 1280i32) == 0i32
     assert moved_along(-50i32, 400i32, 1920i32, 400i32, 1280i32) == 0i32 && moved_along(3000i32, 400i32, 1920i32, 400i32, 1280i32) == 880i32
+}
+
+test "movewindowpixel and resizewindowpixel: exact, relative, percentage, selector, and error handling" {
+    assert parse_pixel_params("exact 800 600", 1920i32, 1080i32) == .Some(PixelParams { exact: true, x: 800i32, x_pct: false, y: 600i32, y_pct: false })
+    assert parse_pixel_params("exact  50%  25%", 1920i32, 1080i32) == .Some(PixelParams { exact: true, x: 960i32, x_pct: true, y: 270i32, y_pct: true })
+    assert parse_pixel_params("-20 40", 1920i32, 1080i32) == .Some(PixelParams { exact: false, x: -20i32, x_pct: false, y: 40i32, y_pct: false })
+    assert parse_pixel_params("exact bad 100", 1920i32, 1080i32) is .None
+    assert parse_pixel_params("100", 1920i32, 1080i32) is .None
+
+    provide { std.os.Libc } {
+        provide { osmund_wm.os_unix.PosixScm } {
+            provide { std.sys.SystemEnv, std.sys.Clock.Live } {
+                provide { std.sys.MemFs } {
+                    let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+                    let comp = Compositor.new(
+                        CompositorInit {
+                            width: 1920i32, height: 1080i32, mon_name: "eDP-1", mon_desc: "t"
+                            refresh_mhz: 60000i32, scale_120: 120u32, config_path: "", home_dir: "/home/px"
+                            wl_socket_name: "wayland-px", hypr_sig: "sig_px", render_fb: false, draw_cursor_enabled: false
+                        },
+                        move cfg,
+                    )
+                    let srv = osmund_wm.wl_server.WlServer.dummy_for_test(1920i32, 1080i32)
+                    let ipc = osmund_wm.hypr_ipc.IpcServer.disabled()
+                    comp.handle_wl_action(mut srv, mut ipc, .ToplevelNew { win_id: 10u32, title: "Alpha", app_id: "appA", pid: 100i32 })
+                    comp.handle_wl_action(mut srv, mut ipc, .ToplevelNew { win_id: 11u32, title: "Beta", app_id: "appB", pid: 101i32 })
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch setfloating address:0x10") == "ok"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch resizewindowpixel exact 800 600,address:0x10") == "ok"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch movewindowpixel exact 120 80,address:0x10") == "ok"
+                    if comp.find_window_meta(10u32) is .Some(mi) {
+                        assert comp.windows[mi].float_rect == osmund_wm_core.layout.Rect { x: 120i32, y: 80i32, w: 800i32, h: 600i32 }
+                    } else {
+                        assert false
+                    }
+                    // Relative move + percentage resize by title and pid selectors (while win 11 is focused)
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch movewindowpixel -20 40,title:^(Alpha)$") == "ok"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch resizewindowpixel exact 50% 50%,pid:100") == "ok"
+                    if comp.find_window_meta(10u32) is .Some(mi) {
+                        assert comp.windows[mi].float_rect == osmund_wm_core.layout.Rect { x: 100i32, y: 120i32, w: 960i32, h: 540i32 }
+                    } else {
+                        assert false
+                    }
+                    // Non-existent window or bad params return an error
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch movewindowpixel exact 1 2,address:0x99999") != "ok"
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch resizewindowpixel bad,address:0x10") != "ok"
+                    ipc.destroy()
+                    srv.destroy()
+                }
+            }
+        }
+    }
 }
