@@ -315,7 +315,23 @@ def main() -> int:
             seat = lock.bind("ext_session_lock_manager_v1", 1)
             lk = lock.new()
             lock.req(seat, 1, struct.pack("<I", lk))
-            lock.roundtrip()
+            told = lambda c, obj: [op for o, op, _ in c.events if o == obj]  # noqa: E731
+            for _ in range(40):
+                lock.roundtrip()
+                if told(lock, lk):
+                    break
+                time.sleep(0.02)
+            check("the lock screen is told once it is locked", told(lock, lk) == [0], told(lock, lk))
+            rival = Panels(path)
+            rival.setup()
+            rl = rival.new()
+            rival.req(rival.bind("ext_session_lock_manager_v1", 1), 1, struct.pack("<I", rl))
+            rival.roundtrip()
+            rival.roundtrip()
+            check("a second one is told that it can't have it", told(rival, rl) == [1], told(rival, rl))
+            rival.req(rl, 2)
+            rival.roundtrip()
+            rival.s.close()
             got = {n: colour(n)[-6:] for n in (first, "RIGHT-1")}
             check("locking blacks out every monitor at once", set(got.values()) == {"000000"}, got)
             for name, col in ((first, 0xFF505080), ("RIGHT-1", 0xFF805050)):
@@ -349,6 +365,16 @@ def main() -> int:
             time.sleep(0.2)
             got = {n: colour(n)[-6:] for n in (first, "RIGHT-1")}
             check("a lock whose program dies stays black everywhere", set(got.values()) == {"000000"}, got)
+            again = Panels(path)
+            again.setup()
+            m2, l0 = again.bind("ext_session_lock_manager_v1", 1), again.new()
+            again.req(m2, 1, struct.pack("<I", l0))
+            again.roundtrip()
+            again.req(l0, 0)
+            again.roundtrip()
+            got = {n: colour(n)[-6:] for n in (first, "RIGHT-1")}
+            check("letting go of the lock without unlocking doesn't unlock", set(got.values()) == {"000000"}, got)
+            again.s.close()
             again = Panels(path)
             again.setup()
             m2, l2 = again.bind("ext_session_lock_manager_v1", 1), again.new()
