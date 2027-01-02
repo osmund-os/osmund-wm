@@ -88,6 +88,8 @@ priv const GLOBAL_SYSTEM_BELL: u32 = 62u32
 priv const GLOBAL_TOPLEVEL_TAG: u32 = 63u32
 priv const GLOBAL_XWAYLAND_SHELL: u32 = 64u32
 priv const GLOBAL_TEXT_INPUT_V1: u32 = 65u32
+priv const GLOBAL_OUTPUT_CAPTURE_SOURCE: u32 = 66u32
+priv const GLOBAL_TOPLEVEL_CAPTURE_SOURCE: u32 = 67u32
 
 // Full evdev XKB v1 keymap (GB/US base with navigation, F-keys, punctuation, modifiers)
 priv const XKB_KEYMAP_GB: str = """
@@ -191,7 +193,11 @@ pub enum WlAction {
     ToplevelShown { win_id: u32 }
     LayerSurfaceDestroy { win_id: u32 }
     ScreencopyRequest { client_id: u32, frame_obj_id: u32, buf_id: u32, x: i32, y: i32, w: i32, h: i32, screen: u32 }
-    ImageCopyRequest { client_id: u32, frame_obj_id: u32, buf_id: u32 }
+    ImageCopyWindowSession { client_id: u32, session_id: u32, win_id: u32 }
+    ImageCopyRequest { client_id: u32, frame_obj_id: u32, buf_id: u32, is_window: bool, target_id: u32, paint_cursors: bool }
+    ExtToplevelListBound { client_id: u32, list_obj_id: u32 }
+    GlobalShortcutRegister { client_id: u32, mgr_obj_id: u32, sc_obj_id: u32, id: str, app_id: str }
+    GlobalShortcutDestroy { client_id: u32, sc_obj_id: u32 }
     SessionLockAcquire { client_id: u32, lock_obj_id: u32 }
     /// Given up without unlocking.
     SessionLockDropped { client_id: u32, lock_obj_id: u32 }
@@ -329,8 +335,13 @@ priv enum ObjKind {
     SecurityCtxMgr
     SecurityCtxObj
     ImageCopyCaptureMgr
-    ImageCopySession
-    ImageCopyFrame { buf_id: u32 }
+    OutputCaptureSourceMgr
+    ToplevelCaptureSourceMgr
+    ImageCaptureSource { is_window: bool, target_id: u32, w: i32, h: i32 }
+    ImageCopySession { is_window: bool, target_id: u32, paint_cursors: bool }
+    ImageCopyFrame { buf_id: u32, is_window: bool, target_id: u32, paint_cursors: bool }
+    HyprGlobalShortcutsMgr
+    HyprGlobalShortcut
     PointerGesturesMgr
     PointerGestureObj
     TabletMgr
@@ -672,6 +683,8 @@ pub struct WlClient {
     pub relative_pointers: Vec<u32>
     pub lock_notifications: Vec<u32>
     lock_surfaces: Vec<(u32, u32)>          // (ext_session_lock_surface_v1, screen id)
+    pub ext_toplevel_lists: Vec<u32>
+    pub ext_toplevel_handles: Vec<(u32, u32)> // (handle_obj_id, win_id)
     pub pending_ctms: Vec<OutputCtm>
     pub security_ctx: osmund_wm_core.protocols_live.SecurityContext
     pub text_inputs: Vec<TextInput>
@@ -731,6 +744,8 @@ pub fn WlClient.new(id: u32, raw_fd: i32, pid: i32) -> WlClient {
         relative_pointers: Vec.new()
         lock_notifications: Vec.new()
         lock_surfaces: Vec.new()
+        ext_toplevel_lists: Vec.new()
+        ext_toplevel_handles: Vec.new()
         pending_ctms: Vec.new()
         security_ctx: osmund_wm_core.protocols_live.SecurityContext {
             client_id: id, sandbox_engine: "", app_id: "", instance_id: ""
@@ -891,6 +906,13 @@ pub struct ClipboardState {
     pub mimes: Vec<str>
 }
 
+pub struct GlobalShortcutReg {
+    pub client_id: u32
+    pub obj_id: u32
+    pub id: str
+    pub app_id: str
+}
+
 pub struct WlServer {
     pub listen_raw_fd: i32
     pub socket_name: str
@@ -926,6 +948,7 @@ pub struct WlServer {
     pub hold_releases: bool         // a client buffer is on screen: release the old one after the next flip
     pub ctm_owner_client_id: u32
     pub output_ctms: Vec<OutputCtm>
+    pub global_shortcuts: Vec<GlobalShortcutReg>
     pub pres_seq: u64
     pub gamma_r: [u16; 256]
     pub gamma_g: [u16; 256]
@@ -1025,6 +1048,7 @@ pub fn WlServer.create(
         hold_releases: false
         ctm_owner_client_id: 0u32
         output_ctms: Vec.new()
+        global_shortcuts: Vec.new()
         pres_seq: 0u64
         gamma_r: [0u16; 256]
         gamma_g: [0u16; 256]
@@ -1075,6 +1099,7 @@ pub fn WlServer.dummy_for_test(width: i32, height: i32) -> WlServer {
         hold_releases: false
         ctm_owner_client_id: 0u32
         output_ctms: Vec.new()
+        global_shortcuts: Vec.new()
         pres_seq: 0u64
         gamma_r: [0u16; 256]
         gamma_g: [0u16; 256]
@@ -1493,6 +1518,8 @@ priv fn dispatch_display(mut c: WlClient, mut sc: ServerCounters, opcode: u16, p
             send_global(mut c, reg_id, GLOBAL_TOPLEVEL_TAG, "xdg_toplevel_tag_manager_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_XWAYLAND_SHELL, "xwayland_shell_v1", 1u32)
             send_global(mut c, reg_id, GLOBAL_TEXT_INPUT_V1, "zwp_text_input_manager_v1", 1u32)
+            send_global(mut c, reg_id, GLOBAL_OUTPUT_CAPTURE_SOURCE, "ext_output_image_capture_source_manager_v1", 1u32)
+            send_global(mut c, reg_id, GLOBAL_TOPLEVEL_CAPTURE_SOURCE, "ext_foreign_toplevel_image_capture_source_manager_v1", 1u32)
         }
     }
 }
@@ -1561,6 +1588,7 @@ priv fn output_screen(c: WlClient, obj: u32) -> Option<u32> {
 priv fn dispatch_registry(
     mut c: WlClient,
     mut sc: ServerCounters,
+    mut actions: Vec<WlAction>,
     opcode: u16,
     payload: [u8],
 ) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
@@ -1637,7 +1665,11 @@ priv fn dispatch_registry(
     }
     else if name == GLOBAL_WLR_OUTPUT_POWER { c.objects.insert(new_id, .WlrOutputPowerMgr) }
     else if name == GLOBAL_FOREIGN_TOPLEVEL { c.objects.insert(new_id, .ForeignToplevelMgr) }
-    else if name == GLOBAL_EXT_TOPLEVEL { c.objects.insert(new_id, .ExtToplevelList) }
+    else if name == GLOBAL_EXT_TOPLEVEL {
+        c.objects.insert(new_id, .ExtToplevelList)
+        c.ext_toplevel_lists.push(new_id)
+        actions.push(.ExtToplevelListBound { client_id: c.id, list_obj_id: new_id })
+    }
     else if name == GLOBAL_EXT_WORKSPACE {
         c.objects.insert(new_id, .ExtWorkspaceMgr)
         let hd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, new_id, 2u16)
@@ -1722,6 +1754,9 @@ priv fn dispatch_registry(
     else if name == GLOBAL_COMMIT_TIMING { c.objects.insert(new_id, .CommitTimingMgr) }
     else if name == GLOBAL_SECURITY_CTX { c.objects.insert(new_id, .SecurityCtxMgr) }
     else if name == GLOBAL_IMAGE_COPY_CAPTURE { c.objects.insert(new_id, .ImageCopyCaptureMgr) }
+    else if name == GLOBAL_OUTPUT_CAPTURE_SOURCE { c.objects.insert(new_id, .OutputCaptureSourceMgr) }
+    else if name == GLOBAL_TOPLEVEL_CAPTURE_SOURCE { c.objects.insert(new_id, .ToplevelCaptureSourceMgr) }
+    else if name == GLOBAL_HYPR_SHORTCUTS { c.objects.insert(new_id, .HyprGlobalShortcutsMgr) }
     else if name == GLOBAL_POINTER_GESTURES { c.objects.insert(new_id, .PointerGesturesMgr) }
     else if name == GLOBAL_TABLET_MGR { c.objects.insert(new_id, .TabletMgr) }
     else if name == GLOBAL_INPUT_METHOD { c.objects.insert(new_id, .InputMethodMgr) }
@@ -3738,20 +3773,84 @@ priv fn dispatch_m13_to_m16(
             }
             .None
         }
+        .OutputCaptureSourceMgr => {
+            if opcode == 0u16 {
+                // create_source(new_id source, object output)
+                if r.u32(payload) is .Some(src_id) {
+                    let (screen, pw, ph) = named_screen(c, sc, r.u32(payload) ?? 0u32)
+                    c.objects.insert(src_id, .ImageCaptureSource { is_window: false, target_id: screen, w: pw, h: ph })
+                }
+            } else if opcode == 1u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .ToplevelCaptureSourceMgr => {
+            if opcode == 0u16 {
+                // create_source(new_id source, object toplevel_handle)
+                if r.u32(payload) is .Some(src_id) {
+                    let handle_id = r.u32(payload) ?? 0u32
+                    let wid = if c.objects.lookup(handle_id) is .Some(ho) {
+                        match ho {
+                            .ExtToplevelHandle { win_id } => win_id
+                            .ForeignToplevelHandle { win_id } => win_id
+                            _ => 0u32
+                        }
+                    } else { 0u32 }
+                    c.objects.insert(src_id, .ImageCaptureSource { is_window: true, target_id: wid, w: 0i32, h: 0i32 })
+                }
+            } else if opcode == 1u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .ImageCaptureSource { .. } => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
         .ImageCopyCaptureMgr => {
             if opcode == 0u16 {
+                // create_session(new_id session, object source, uint options)
                 if r.u32(payload) is .Some(sid) {
-                    c.objects.insert(sid, .ImageCopySession)
-                    // buffer_size(w, h) = ev[0], shm_format(XRGB8888=1) = ev[1], done() = ev[4]
-                    let hbs = osmund_wm.wl_wire.begin_msg(mut c.out_buf, sid, 0u16)
-                    c.out_buf.push_u32_le(sc.width.to_u32())
-                    c.out_buf.push_u32_le(sc.height.to_u32())
-                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hbs, 0u16)
-                    let hsf = osmund_wm.wl_wire.begin_msg(mut c.out_buf, sid, 1u16)
-                    c.out_buf.push_u32_le(1u32)
-                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hsf, 1u16)
-                    let hd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, sid, 4u16)
-                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hd, 4u16)
+                    let src_id = r.u32(payload) ?? 0u32
+                    let opts = r.u32(payload) ?? 0u32
+                    if opts > 1u32 {
+                        post_error(mut c, obj_id, 1u32, "invalid image copy capture option")
+                        return .None
+                    }
+                    let paint_cursors = (opts & 1u32) != 0u32
+                    let is_win = false
+                    let target_id = 0u32
+                    let bw = sc.width
+                    let bh = sc.height
+                    if c.objects.lookup(src_id) is .Some(.ImageCaptureSource { is_window, target_id: tid, w, h }) {
+                        is_win = is_window
+                        target_id = tid
+                        if !is_window && w > 0i32 && h > 0i32 {
+                            bw = w
+                            bh = h
+                        }
+                    }
+                    c.objects.insert(sid, .ImageCopySession { is_window: is_win, target_id: target_id, paint_cursors: paint_cursors })
+                    if is_win {
+                        actions.push(.ImageCopyWindowSession { client_id: c.id, session_id: sid, win_id: target_id })
+                    } else {
+                        // buffer_size(w, h) = ev[0], shm_format(XRGB8888=1) = ev[1], done() = ev[4]
+                        let hbs = osmund_wm.wl_wire.begin_msg(mut c.out_buf, sid, 0u16)
+                        c.out_buf.push_u32_le(bw.to_u32())
+                        c.out_buf.push_u32_le(bh.to_u32())
+                        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hbs, 0u16)
+                        let hsf = osmund_wm.wl_wire.begin_msg(mut c.out_buf, sid, 1u16)
+                        c.out_buf.push_u32_le(1u32)
+                        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hsf, 1u16)
+                        let hd = osmund_wm.wl_wire.begin_msg(mut c.out_buf, sid, 4u16)
+                        osmund_wm.wl_wire.finish_msg(mut c.out_buf, hd, 4u16)
+                    }
                 }
             } else if opcode == 1u16 {
                 if r.u32(payload) is .Some(sid) { c.objects.insert(sid, .GenericObj) }
@@ -3761,23 +3860,55 @@ priv fn dispatch_m13_to_m16(
             }
             .None
         }
-        .ImageCopySession => {
+        .ImageCopySession { is_window, target_id, paint_cursors } => {
             if opcode == 0u16 {
-                if r.u32(payload) is .Some(fid) { c.objects.insert(fid, .ImageCopyFrame { buf_id: 0u32 }) }
+                if r.u32(payload) is .Some(fid) {
+                    c.objects.insert(fid, .ImageCopyFrame { buf_id: 0u32, is_window: is_window, target_id: target_id, paint_cursors: paint_cursors })
+                }
             } else if opcode == 1u16 {
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
             }
             .None
         }
-        .ImageCopyFrame { buf_id } => {
+        .ImageCopyFrame { buf_id, is_window, target_id, paint_cursors } => {
             if opcode == 0u16 {
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
             } else if opcode == 1u16 {
-                if r.u32(payload) is .Some(bid) { c.objects.insert(obj_id, .ImageCopyFrame { buf_id: bid }) }
+                if r.u32(payload) is .Some(bid) {
+                    c.objects.insert(obj_id, .ImageCopyFrame { buf_id: bid, is_window: is_window, target_id: target_id, paint_cursors: paint_cursors })
+                }
             } else if opcode == 3u16 {
-                actions.push(.ImageCopyRequest { client_id: c.id, frame_obj_id: obj_id, buf_id: buf_id })
+                actions.push(.ImageCopyRequest {
+                    client_id: c.id, frame_obj_id: obj_id, buf_id: buf_id
+                    is_window: is_window, target_id: target_id, paint_cursors: paint_cursors
+                })
+            }
+            .None
+        }
+        .HyprGlobalShortcutsMgr => {
+            if opcode == 0u16 {
+                // register_shortcut(new_id shortcut, string id, string app_id, string description, string trigger_description)
+                if r.u32(payload) is .Some(sc_id) {
+                    let id = r.str_owned(payload) ?? ""
+                    let app_id = r.str_owned(payload) ?? ""
+                    let _ = r.str_owned(payload)
+                    let _ = r.str_owned(payload)
+                    c.objects.insert(sc_id, .HyprGlobalShortcut)
+                    actions.push(.GlobalShortcutRegister { client_id: c.id, mgr_obj_id: obj_id, sc_obj_id: sc_id, id: move id, app_id: move app_id })
+                }
+            } else if opcode == 1u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+            }
+            .None
+        }
+        .HyprGlobalShortcut => {
+            if opcode == 0u16 {
+                let _ = c.objects.remove(obj_id)
+                send_delete_id(mut c, obj_id)
+                actions.push(.GlobalShortcutDestroy { client_id: c.id, sc_obj_id: obj_id })
             }
             .None
         }
@@ -4409,8 +4540,24 @@ priv fn dispatch_m20(
                 // stop() -> finished() = opcode 1
                 let hf = osmund_wm.wl_wire.begin_msg(mut c.out_buf, obj_id, 1u16)
                 osmund_wm.wl_wire.finish_msg(mut c.out_buf, hf, 1u16)
+                let i = 0u64
+                while i < c.ext_toplevel_lists.len() {
+                    if c.ext_toplevel_lists[i] == obj_id {
+                        let _ = try { let _ = c.ext_toplevel_lists.remove(i)?; true } catch { _ => false }
+                        break
+                    }
+                    i += 1u64
+                }
             } else if opcode == 1u16 {
                 let _ = c.objects.remove(obj_id)
+                let i = 0u64
+                while i < c.ext_toplevel_lists.len() {
+                    if c.ext_toplevel_lists[i] == obj_id {
+                        let _ = try { let _ = c.ext_toplevel_lists.remove(i)?; true } catch { _ => false }
+                        break
+                    }
+                    i += 1u64
+                }
                 send_delete_id(mut c, obj_id)
             }
             .None
@@ -4425,6 +4572,14 @@ priv fn dispatch_m20(
         .ExtToplevelHandle { .. } => {
             if opcode == 0u16 {
                 let _ = c.objects.remove(obj_id)
+                let i = 0u64
+                while i < c.ext_toplevel_handles.len() {
+                    if c.ext_toplevel_handles[i].0 == obj_id {
+                        let _ = try { let _ = c.ext_toplevel_handles.remove(i)?; true } catch { _ => false }
+                        break
+                    }
+                    i += 1u64
+                }
                 send_delete_id(mut c, obj_id)
             }
             .None
@@ -4446,7 +4601,7 @@ priv fn dispatch_one_on_client(
     let .Some(kind) = c.objects.lookup(obj_id) else { return .None }
     match kind {
         .Display => { dispatch_display(mut c, mut sc, opcode, payload); .None }
-        .Registry => { dispatch_registry(mut c, mut sc, opcode, payload); .None }
+        .Registry => { dispatch_registry(mut c, mut sc, mut actions, opcode, payload); .None }
         .Compositor => { dispatch_compositor(mut c, opcode, payload); .None }
         .Surface { .. } => {
             if opcode == 0u16 {
@@ -4595,7 +4750,9 @@ priv fn dispatch_one_on_client(
         | .FifoMgr | .FifoObj { .. }
         | .CommitTimingMgr | .CommitTimerObj { .. }
         | .SecurityCtxMgr | .SecurityCtxObj
-        | .ImageCopyCaptureMgr | .ImageCopySession | .ImageCopyFrame { .. }
+        | .ImageCopyCaptureMgr | .OutputCaptureSourceMgr | .ToplevelCaptureSourceMgr
+        | .ImageCaptureSource { .. } | .ImageCopySession { .. } | .ImageCopyFrame { .. }
+        | .HyprGlobalShortcutsMgr | .HyprGlobalShortcut
         | .PointerGesturesMgr | .PointerGestureObj
         | .TabletMgr | .InputMethodMgr | .InputMethodObj
         | .GammaControlMgr | .GammaControlObj
@@ -5481,6 +5638,7 @@ pub fn WlServer.handle_client_readable(mut s: WlServer, raw_fd: i32) -> bool nee
             s.output_ctms.clear()
             s.actions.push(.CtmReset)
         }
+        s.remove_client_global_shortcuts(cid)
         for si in 0..s.clients[c_idx].surfaces.len() {
             let wid = s.clients[c_idx].surfaces[si].win_id
             if wid != 0u32 {
@@ -6378,6 +6536,169 @@ pub fn WlServer.send_xkb_layout_group(mut s: WlServer, group_idx: u32) needs { o
     flush_client_out(mut s.clients[ci])
 }
 
+/// Announces a toplevel to one `ext_foreign_toplevel_list_v1` object on one client.
+pub fn WlServer.announce_ext_toplevel_to(mut s: WlServer, client_id: u32, list_obj_id: u32, win_id: u32, title: str, app_id: str) needs { osmund_wm.os_unix.PosixScm } {
+    let .Some(ci) = s.find_client_idx_by_id(client_id) else { return }
+    let hid = s.clients[ci].next_server_id
+    s.clients[ci].next_server_id += 1u32
+    s.clients[ci].objects.insert(hid, .ExtToplevelHandle { win_id: win_id })
+    s.clients[ci].ext_toplevel_handles.push((hid, win_id))
+    let h0 = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, list_obj_id, 0u16) // toplevel(new_id)
+    s.clients[ci].out_buf.push_u32_le(hid)
+    osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h0, 0u16)
+    let ht = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, hid, 2u16) // title
+    osmund_wm.wl_wire.push_str_wl(mut s.clients[ci].out_buf, title)
+    osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, ht, 2u16)
+    let ha = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, hid, 3u16) // app_id
+    osmund_wm.wl_wire.push_str_wl(mut s.clients[ci].out_buf, app_id)
+    osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, ha, 3u16)
+    let hi = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, hid, 4u16) // identifier
+    osmund_wm.wl_wire.push_str_wl(mut s.clients[ci].out_buf, "0x$win_id")
+    osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hi, 4u16)
+    let hd = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, hid, 1u16) // done
+    osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hd, 1u16)
+    flush_client_out(mut s.clients[ci])
+}
+
+/// Announces a newly mapped toplevel to every client bound to `ext_foreign_toplevel_list_v1`.
+pub fn WlServer.announce_ext_toplevel(mut s: WlServer, win_id: u32, title: str, app_id: str) needs { osmund_wm.os_unix.PosixScm } {
+    for ci in 0..s.clients.len() {
+        let cid = s.clients[ci].id
+        let lists: Vec<u32> = Vec.new()
+        for li in 0..s.clients[ci].ext_toplevel_lists.len() { lists.push(s.clients[ci].ext_toplevel_lists[li]) }
+        for li in 0..lists.len() {
+            s.announce_ext_toplevel_to(cid, lists[li], win_id, title, app_id)
+        }
+    }
+}
+
+/// Updates title/app_id on all `ext_foreign_toplevel_handle_v1` objects for `win_id`.
+pub fn WlServer.update_ext_toplevel(mut s: WlServer, win_id: u32, title: str, app_id: str) needs { osmund_wm.os_unix.PosixScm } {
+    for ci in 0..s.clients.len() {
+        let touched = false
+        for hi in 0..s.clients[ci].ext_toplevel_handles.len() {
+            if s.clients[ci].ext_toplevel_handles[hi].1 == win_id {
+                let hid = s.clients[ci].ext_toplevel_handles[hi].0
+                let ht = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, hid, 2u16)
+                osmund_wm.wl_wire.push_str_wl(mut s.clients[ci].out_buf, title)
+                osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, ht, 2u16)
+                let ha = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, hid, 3u16)
+                osmund_wm.wl_wire.push_str_wl(mut s.clients[ci].out_buf, app_id)
+                osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, ha, 3u16)
+                let hd = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, hid, 1u16)
+                osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hd, 1u16)
+                touched = true
+            }
+        }
+        if touched { flush_client_out(mut s.clients[ci]) }
+    }
+}
+
+/// Sends `closed` on all `ext_foreign_toplevel_handle_v1` objects for `win_id`.
+pub fn WlServer.close_ext_toplevel(mut s: WlServer, win_id: u32) needs { osmund_wm.os_unix.PosixScm } {
+    for ci in 0..s.clients.len() {
+        let touched = false
+        for hi in 0..s.clients[ci].ext_toplevel_handles.len() {
+            if s.clients[ci].ext_toplevel_handles[hi].1 == win_id {
+                let hid = s.clients[ci].ext_toplevel_handles[hi].0
+                let hc = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, hid, 0u16) // closed
+                osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hc, 0u16)
+                touched = true
+            }
+        }
+        if touched { flush_client_out(mut s.clients[ci]) }
+    }
+}
+
+pub fn WlServer.send_image_copy_constraints(mut s: WlServer, client_id: u32, session_id: u32, w: i32, h: i32) needs { osmund_wm.os_unix.PosixScm } {
+    let .Some(ci) = s.find_client_idx_by_id(client_id) else { return }
+    if w <= 0i32 || h <= 0i32 {
+        // stopped() = ev[5]
+        let hs = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, session_id, 5u16)
+        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hs, 5u16)
+        flush_client_out(mut s.clients[ci])
+        return
+    }
+    let hbs = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, session_id, 0u16)
+    s.clients[ci].out_buf.push_u32_le(w.to_u32())
+    s.clients[ci].out_buf.push_u32_le(h.to_u32())
+    osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hbs, 0u16)
+    let hsf = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, session_id, 1u16)
+    s.clients[ci].out_buf.push_u32_le(1u32)
+    osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hsf, 1u16)
+    let hd = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, session_id, 4u16)
+    osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hd, 4u16)
+    flush_client_out(mut s.clients[ci])
+}
+
+pub fn WlServer.fail_image_copy(mut s: WlServer, client_id: u32, frame_obj_id: u32) needs { osmund_wm.os_unix.PosixScm } {
+    let .Some(ci) = s.find_client_idx_by_id(client_id) else { return }
+    let hf = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, frame_obj_id, 4u16)
+    s.clients[ci].out_buf.push_u32_le(0u32)
+    osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hf, 4u16)
+    flush_client_out(mut s.clients[ci])
+}
+
+pub fn WlServer.register_global_shortcut(mut s: WlServer, client_id: u32, mgr_obj_id: u32, sc_obj_id: u32, id: str, app_id: str) needs { osmund_wm.os_unix.PosixScm } {
+    let dup = for i in 0..s.global_shortcuts.len() {
+        if s.global_shortcuts[i].app_id == app_id && s.global_shortcuts[i].id == id { break true }
+    } else { false }
+    if dup {
+        if s.find_client_idx_by_id(client_id) is .Some(ci) {
+            post_error(mut s.clients[ci], mgr_obj_id, 0u32, "global shortcut already registered")
+            flush_client_out(mut s.clients[ci])
+        }
+        return
+    }
+    s.global_shortcuts.push(GlobalShortcutReg { client_id: client_id, obj_id: sc_obj_id, id: id.clone(), app_id: app_id.clone() })
+}
+
+pub fn WlServer.unregister_global_shortcut(mut s: WlServer, client_id: u32, sc_obj_id: u32) {
+    let i = 0u64
+    while i < s.global_shortcuts.len() {
+        if s.global_shortcuts[i].client_id == client_id && s.global_shortcuts[i].obj_id == sc_obj_id {
+            let _ = try { let _ = s.global_shortcuts.remove(i)?; true } catch { _ => false }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn WlServer.remove_client_global_shortcuts(mut s: WlServer, client_id: u32) {
+    let i = 0u64
+    while i < s.global_shortcuts.len() {
+        if s.global_shortcuts[i].client_id == client_id {
+            let _ = try { let _ = s.global_shortcuts.remove(i)?; true } catch { _ => false }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Delivers `hyprland_global_shortcut_v1.pressed` (opcode 0) or `released` (opcode 1) for `app_id:id`.
+pub fn WlServer.send_global_shortcut(mut s: WlServer, target: str, pressed: bool, now_ns: u64) -> bool needs { osmund_wm.os_unix.PosixScm } {
+    let sent = false
+    let sec = now_ns / 1_000_000_000u64
+    let nsec = (now_ns % 1_000_000_000u64).to_u32()
+    let op: u16 = if pressed { 0u16 } else { 1u16 }
+    for i in 0..s.global_shortcuts.len() {
+        let reg = s.global_shortcuts[i]
+        let full = "${reg.app_id}:${reg.id}"
+        if full == target || (reg.app_id.is_empty() && reg.id == target) {
+            if s.find_client_idx_by_id(reg.client_id) is .Some(ci) {
+                let h = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, reg.obj_id, op)
+                s.clients[ci].out_buf.push_u32_le((sec >> 32u64).to_u32())
+                s.clients[ci].out_buf.push_u32_le((sec & 0xFFFF_FFFFu64).to_u32())
+                s.clients[ci].out_buf.push_u32_le(nsec)
+                osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, h, op)
+                flush_client_out(mut s.clients[ci])
+                sent = true
+            }
+        }
+    }
+    sent
+}
+
 pub fn WlServer.complete_image_copy(
     mut s: WlServer,
     client_id: u32,
@@ -6390,16 +6711,29 @@ pub fn WlServer.complete_image_copy(
 ) needs { osmund_wm.os_unix.PosixScm } {
     let .Some(ci) = s.find_client_idx_by_id(client_id) else { return }
     let ok = false
+    let copy_w = fb_w
+    let copy_h = fb_h
     if s.clients[ci].objects.lookup(buf_id) is .Some(.Buffer { pool_id, offset, width, height, stride, .. }) {
         if s.find_pool_index(client_id, pool_id) is .Some(pi) {
+            copy_w = std.num.min(fb_w, width.to_u32())
+            copy_h = std.num.min(fb_h, height.to_u32())
             let wrote = osmund_wm.os_unix.PosixScm.write_shm_fd(
                 s.shm_pools[pi].raw_fd, offset, pixels, fb_w, fb_h, 0u32, 0u32,
-                std.num.min(fb_w, width.to_u32()), std.num.min(fb_h, height.to_u32()), stride.to_u32(),
+                copy_w, copy_h, stride.to_u32(),
             )
             ok = wrote != 0u32
         }
     }
     if ok {
+        let ht = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, frame_obj_id, 0u16) // transform(normal=0)
+        s.clients[ci].out_buf.push_u32_le(0u32)
+        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, ht, 0u16)
+        let hd = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, frame_obj_id, 1u16) // damage(0, 0, w, h)
+        s.clients[ci].out_buf.push_u32_le(0u32)
+        s.clients[ci].out_buf.push_u32_le(0u32)
+        s.clients[ci].out_buf.push_u32_le(copy_w)
+        s.clients[ci].out_buf.push_u32_le(copy_h)
+        osmund_wm.wl_wire.finish_msg(mut s.clients[ci].out_buf, hd, 1u16)
         let sec = now_ns / 1_000_000_000u64
         let nsec = (now_ns % 1_000_000_000u64).to_u32()
         let hp = osmund_wm.wl_wire.begin_msg(mut s.clients[ci].out_buf, frame_obj_id, 2u16) // presentation_time
@@ -6767,7 +7101,7 @@ test "Milestones 13-20 protocols: 64 globals, zwp_linux_dmabuf_v1, syncobj, tear
                     pos += hdr.size.to_u64()
                 } else { break }
             }
-            assert global_count == 64u32
+            assert global_count == 66u32
 
             // 2. Bind compositor(10), dmabuf(40->11), syncobj(12, not advertised), tearing(42->13), content_type(45->14), session_lock(21->15), idle_notifier(22->16)
             c.objects.insert(10u32, .Compositor)
@@ -6900,7 +7234,7 @@ test "Milestone 20: all 12 new Wayland protocols & 4 bumped versions (64 globals
                     pos += hdr.size.to_u64()
                 } else { break }
             }
-            assert g_cnt == 64u32 && saw_xdg_v7 && saw_layer_v5 && saw_dma_v5 && saw_pres_v2 && !saw_syncobj
+            assert g_cnt == 66u32 && saw_xdg_v7 && saw_layer_v5 && saw_dma_v5 && saw_pres_v2 && !saw_syncobj
             c.out_buf.clear()
 
             // xdg_output v3: the last event must be wl_output.done on the output itself (GTK4 reads its scale then)
