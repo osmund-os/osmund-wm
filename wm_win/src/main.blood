@@ -42,6 +42,9 @@ pub extern service Win32Platform {
     fn show_window(hwnd: u64, visible: u32) = "osw_win_show_window"
     fn set_window_rect(hwnd: u64, x: i32, y: i32, w: i32, h: i32) = "osw_win_set_window_rect"
     fn set_dwm_theme(hwnd: u64, argb_color: u32, corner_pref: u32) = "osw_win_set_dwm_theme"
+    fn set_topmost(hwnd: u64, topmost: u32) = "osw_win_set_topmost"
+    fn set_titlebar(hwnd: u64, show: u32) = "osw_win_set_titlebar"
+    fn notify_state_changed() = "osw_win_notify_state_changed"
     fn keys_set(mods: [u32], vks: [u32], repeat: [u32]) -> u32 = "osw_win_keys_set"
     fn keys_start() -> u32 = "osw_win_keys_start"
     fn keys_stop() = "osw_win_keys_stop"
@@ -176,6 +179,7 @@ priv struct WinCompositor {
     gaps_disabled: bool
     saved_gaps_in: i32
     saved_gaps_out: i32
+    titlebars_hidden: bool
     fullscreen_saved_rects: Map<u32, osmund_wm_core.layout.Rect>
     morphglass: osmund_wm_core.morphglass.MorphGlassEngine
     plugins: osmund_wm_core.plugin_host.PluginHost
@@ -244,6 +248,7 @@ priv fn WinCompositor.new(
         gaps_disabled: false
         saved_gaps_in: 0i32
         saved_gaps_out: 0i32
+        titlebars_hidden: false
         fullscreen_saved_rects: Map.new()
         morphglass: osmund_wm_core.morphglass.MorphGlassEngine.default_engine()
         plugins: osmund_wm_core.plugin_host.PluginHost.new()
@@ -911,6 +916,7 @@ priv fn WinCompositor.recompute_and_apply(mut c: WinCompositor) needs { Win32Pla
             Win32Platform.set_window_rect(c.windows[mi].hwnd, tr.frame.x, tr.frame.y, tr.frame.w, tr.frame.h)
         }
     }
+    Win32Platform.notify_state_changed()
 }
 
 priv fn WinCompositor.restore_all_windows(mut c: WinCompositor) needs { Win32Platform } {
@@ -1138,7 +1144,7 @@ priv fn WinCompositor.shell_state(c: WinCompositor, open: Vec<ShellWin>) -> str 
     }
     let active = std.num.clamp(c.active_ws, 1u32, 10u32)
     let layout = if c.config.layout_name == "master" { "master" } else { "dwindle" }
-    out.push_str("{\"status\":\"ok\",\"state\":{\"active_workspace\":$active,\"layout\":\"$layout\",\"focused_title\":\"$focused_title\",\"focused_hwnd\":$focused_hwnd,\"managed_count\":${open.len()},\"theme_id\":\"\",\"push\":false,\"workspaces\":[")
+    out.push_str("{\"status\":\"ok\",\"state\":{\"active_workspace\":$active,\"layout\":\"$layout\",\"focused_title\":\"$focused_title\",\"focused_hwnd\":$focused_hwnd,\"managed_count\":${open.len()},\"theme_id\":\"\",\"push\":true,\"workspaces\":[")
     for ws in 1..11 {
         if ws > 1u64 { out.push_str(",") }
         out.push_str("{\"id\":$ws,\"active\":${ws == active.to_u64()},\"window_count\":${per_ws[ws]}}")
@@ -1731,6 +1737,7 @@ priv fn WinCompositor.run_dispatcher(mut c: WinCompositor, disp: str, arg: str) 
             if !c.windows[mi].fullscreen {
                 c.fullscreen_saved_rects.insert(wid, c.windows[mi].rect)
                 c.windows[mi].fullscreen = true
+                if !c.dry_run { Win32Platform.set_titlebar(hwnd, 0u32) }
                 c.recompute_and_apply()
             } else {
                 c.windows[mi].fullscreen = false
@@ -1743,6 +1750,7 @@ priv fn WinCompositor.run_dispatcher(mut c: WinCompositor, disp: str, arg: str) 
                 }
                 c.windows[mi].rect = restored
                 if !c.dry_run {
+                    Win32Platform.set_titlebar(hwnd, if c.titlebars_hidden { 0u32 } else { 1u32 })
                     Win32Platform.set_window_rect(hwnd, restored.x, restored.y, restored.w, restored.h)
                 }
                 c.recompute_and_apply()
@@ -1768,11 +1776,35 @@ priv fn WinCompositor.run_dispatcher(mut c: WinCompositor, disp: str, arg: str) 
         }
         return "ok"
     }
-    if disp == "pin" {
+    if disp == "pin" || disp == "alwaysontop" {
         if c.resolve_target_idx(arg) is .Some(mi) {
             if !c.windows[mi].floating { c.windows[mi].floating = true }
             c.windows[mi].pinned = !c.windows[mi].pinned
+            if !c.dry_run {
+                Win32Platform.set_topmost(c.windows[mi].hwnd, if c.windows[mi].pinned { 1u32 } else { 0u32 })
+            }
             c.recompute_and_apply()
+        }
+        return "ok"
+    }
+    if disp == "toggletitlebars" || disp == "titlebars" {
+        let a = arg.trim().lower()
+        let next_hidden = if a == "off" || a == "hide" || a == "0" || a == "false" {
+            true
+        } else if a == "on" || a == "show" || a == "1" || a == "true" {
+            false
+        } else {
+            !c.titlebars_hidden
+        }
+        c.titlebars_hidden = next_hidden
+        if !c.dry_run {
+            let show_flag = if next_hidden { 0u32 } else { 1u32 }
+            for i in 0..c.windows.len() {
+                if !c.windows[i].fullscreen {
+                    Win32Platform.set_titlebar(c.windows[i].hwnd, show_flag)
+                }
+            }
+            Win32Platform.notify_state_changed()
         }
         return "ok"
     }
@@ -3832,6 +3864,40 @@ test "Multi-monitor tiling, monitor hotplug detection, borderless fullscreen & s
             assert comp2.active_ws == 3u32
             assert comp2.windows[0u64].workspace == 2u32 && comp2.windows[0u64].floating
             assert comp2.windows[1u64].workspace == 3u32 && comp2.windows[1u64].pinned
+            }
+        }
+    }
+}
+
+test "Titlebars on/off, always-on-top pin & shell push event state" {
+    provide { std.sys.MemFs } {
+        provide { std.sys.SystemEnv } {
+            provide { Win32Platform } {
+            let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+            let comp = WinCompositor.new(move cfg, "", "/home/test", true)
+            comp.use_test_screen()
+            comp.windows.push(ManagedWin {
+                win_id: 1u32, hwnd: 0x401u64, pid: 4001u32, workspace: 1u32,
+                title: "Notes", class_name: "Editor",
+                floating: false, minimized: false, fullscreen: false, pseudo: false,
+                pinned: false, hidden_by_wm: false, mode_float: false, group_id: 0u32,
+                rect: osmund_wm_core.layout.Rect { x: 0i32, y: 30i32, w: 960i32, h: 1010i32 },
+            })
+            comp.focused_win = 1u32
+
+            assert !comp.titlebars_hidden
+            assert comp.handle_ipc("dispatch titlebars off") == "ok"
+            assert comp.titlebars_hidden
+            assert comp.handle_ipc("dispatch toggletitlebars") == "ok"
+            assert !comp.titlebars_hidden
+
+            assert comp.handle_ipc("dispatch alwaysontop address:0x401") == "ok"
+            assert comp.windows[0u64].pinned
+            assert comp.handle_ipc("dispatch alwaysontop address:0x401") == "ok"
+            assert !comp.windows[0u64].pinned
+
+            let st = comp.handle_ipc("{\"cmd\":\"get_state\"}\n")
+            assert st.contains("\"push\":true")
             }
         }
     }

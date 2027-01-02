@@ -1075,4 +1075,34 @@ int32_t osw_win_exec_mcp(void) {
     return (int32_t)exit_code;
 }
 
+void osw_win_set_topmost(uint64_t hwnd_raw, uint32_t topmost) {
+    HWND h = (HWND)(uintptr_t)hwnd_raw;
+    if (!h || !IsWindow(h)) return;
+    SetWindowPos(h, topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+void osw_win_set_titlebar(uint64_t hwnd_raw, uint32_t show) {
+    HWND h = (HWND)(uintptr_t)hwnd_raw;
+    if (!h || !IsWindow(h)) return;
+    LONG_PTR style = GetWindowLongPtrW(h, GWL_STYLE);
+    LONG_PTR next = show ? (style | (LONG_PTR)WS_CAPTION) : (style & ~(LONG_PTR)WS_CAPTION);
+    if (next != style) {
+        SetWindowLongPtrW(h, GWL_STYLE, next);
+        SetWindowPos(h, NULL, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+static HANDLE g_state_changed_ev = NULL;
+
+void osw_win_notify_state_changed(void) {
+    if (!g_state_changed_ev) {
+        g_state_changed_ev = CreateEventW(NULL, FALSE, FALSE, L"Local\\OSmundWmStateChanged");
+    }
+    if (g_state_changed_ev) {
+        SetEvent(g_state_changed_ev);
+    }
+}
+
 #endif /* _WIN32 */

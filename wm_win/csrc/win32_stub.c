@@ -191,4 +191,8 @@ int32_t osw_win_exec_mcp(void) {
     return 127;
 }
 
+void osw_win_set_topmost(uint64_t hwnd_raw, uint32_t topmost) { (void)hwnd_raw; (void)topmost; }
+void osw_win_set_titlebar(uint64_t hwnd_raw, uint32_t show) { (void)hwnd_raw; (void)show; }
+void osw_win_notify_state_changed(void) {}
+
 #endif
