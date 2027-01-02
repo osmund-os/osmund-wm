@@ -176,6 +176,7 @@ priv struct WinCompositor {
     gaps_disabled: bool
     saved_gaps_in: i32
     saved_gaps_out: i32
+    fullscreen_saved_rects: Map<u32, osmund_wm_core.layout.Rect>
     morphglass: osmund_wm_core.morphglass.MorphGlassEngine
     plugins: osmund_wm_core.plugin_host.PluginHost
     layout_runs: u64
@@ -243,6 +244,7 @@ priv fn WinCompositor.new(
         gaps_disabled: false
         saved_gaps_in: 0i32
         saved_gaps_out: 0i32
+        fullscreen_saved_rects: Map.new()
         morphglass: osmund_wm_core.morphglass.MorphGlassEngine.default_engine()
         plugins: osmund_wm_core.plugin_host.PluginHost.new()
         layout_runs: 0u64
@@ -1723,9 +1725,28 @@ priv fn WinCompositor.run_dispatcher(mut c: WinCompositor, disp: str, arg: str) 
         return "ok"
     }
     if disp == "fullscreen" || disp == "fullscreenstate" {
-        if c.find_by_id(c.focused_win) is .Some(mi) {
-            c.windows[mi].fullscreen = !c.windows[mi].fullscreen
-            c.recompute_and_apply()
+        if c.resolve_target_idx(arg) is .Some(mi) {
+            let wid = c.windows[mi].win_id
+            let hwnd = c.windows[mi].hwnd
+            if !c.windows[mi].fullscreen {
+                c.fullscreen_saved_rects.insert(wid, c.windows[mi].rect)
+                c.windows[mi].fullscreen = true
+                c.recompute_and_apply()
+            } else {
+                c.windows[mi].fullscreen = false
+                let restored = if c.fullscreen_saved_rects.lookup(wid) is .Some(prev) {
+                    prev
+                } else {
+                    let cx = c.windows[mi].rect.x + c.windows[mi].rect.w / 2i32
+                    let cy = c.windows[mi].rect.y + c.windows[mi].rect.h / 2i32
+                    c.monitor_work_area(c.monitor_index_at(cx, cy))
+                }
+                c.windows[mi].rect = restored
+                if !c.dry_run {
+                    Win32Platform.set_window_rect(hwnd, restored.x, restored.y, restored.w, restored.h)
+                }
+                c.recompute_and_apply()
+            }
         }
         return "ok"
     }
@@ -3768,12 +3789,18 @@ test "Multi-monitor tiling, monitor hotplug detection, borderless fullscreen & s
             let r1 = comp.tiled[1u64].frame
             assert r0.x < 1920i32 && r1.x >= 1920i32
 
-            // Borderless fullscreen expands window 1 to full monitor bounds (1920x1080)
+            // Borderless fullscreen expands a floating window to full monitor bounds (1920x1080)
+            // and restores its exact pre-fullscreen rect when exited!
+            comp.windows[0u64].floating = true
+            comp.windows[0u64].rect = osmund_wm_core.layout.Rect { x: 100i32, y: 120i32, w: 800i32, h: 600i32 }
             assert comp.handle_ipc("dispatch fullscreen") == "ok"
             assert comp.windows[0u64].fullscreen
             assert comp.windows[0u64].rect.w == 1920i32 && comp.windows[0u64].rect.h == 1080i32
             assert comp.handle_ipc("dispatch fullscreen") == "ok"
             assert !comp.windows[0u64].fullscreen
+            assert comp.windows[0u64].rect.x == 100i32 && comp.windows[0u64].rect.y == 120i32
+            assert comp.windows[0u64].rect.w == 800i32 && comp.windows[0u64].rect.h == 600i32
+            comp.windows[0u64].floating = false
 
             // Hot-reload session persistence across restart preserves workspaces, floating & pinned!
             comp.active_ws = 3u32
