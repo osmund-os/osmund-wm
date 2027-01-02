@@ -3000,10 +3000,10 @@ test "Shortcuts: our settings' list replaces the config's, typing is never touch
             assert Win32Platform.keys_event(0x2Eu32, 1u32, 6u32, 0u32, 1600u32) == 0u32
             // While a shortcut is recorded, all keys go to Settings.
             assert comp.handle_ipc("keypause 10") == "ok"
-            assert Win32Platform.keys_event(win, 1u32, 0u32, 1u32, 1700u32) == 0u32
-            assert Win32Platform.keys_event(w, 1u32, 0u32, 1u32, 1710u32) == 0u32
+            assert Win32Platform.keys_event(win, 1u32, 0u32, 1u32, 0u32) == 0u32
+            assert Win32Platform.keys_event(w, 1u32, 0u32, 1u32, 0u32) == 0u32
             assert comp.handle_ipc("keypause 0") == "ok"
-            assert Win32Platform.keys_event(w, 1u32, 0u32, 1u32, 1720u32) == (9u32 << 16u32) + fire
+            assert Win32Platform.keys_event(w, 1u32, 0u32, 1u32, 0u32) == (9u32 << 16u32) + fire
             }
         }
     }

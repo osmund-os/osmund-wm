@@ -744,10 +744,11 @@ void osw_win_keys_pause(uint32_t ms) {
     ReleaseSRWLockExclusive(&g_keys_lock);
 }
 
-/* For tests: one key event, without a keyboard. */
+/* For tests: one key event, without a keyboard. Pass now == 0 to use GetTickCount(). */
 uint32_t osw_win_keys_event(uint32_t vk, uint32_t down, uint32_t held, uint32_t win_down, uint32_t now) {
+    uint32_t t = now ? now : GetTickCount();
     AcquireSRWLockExclusive(&g_keys_lock);
-    uint32_t r = osw_keys_step(&g_keys, vk, down, held, win_down, now);
+    uint32_t r = osw_keys_step(&g_keys, vk, down, held, win_down, t);
     ReleaseSRWLockExclusive(&g_keys_lock);
     return r;
 }
