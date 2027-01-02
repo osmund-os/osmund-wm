@@ -572,9 +572,9 @@ pub fn DisplayBackend.open_nested(host_socket_path: str, width: i32, height: i32
 }
 
 /// Opens the screen and input devices of this login session. `.None`, with the reason on stderr, when it cannot.
-pub fn DisplayBackend.open_drm(bus_address: str, session_id: str) -> Option<DisplayBackend> needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let .Some(seat) = osmund_wm.seat.Seat.open(bus_address, session_id) else {
-        std.sys.Stdio.eprintln("osmund-wm: cannot control this login session: systemd-logind is unavailable, or another desktop is running in it")
+pub fn DisplayBackend.open_drm(seat_cfg: osmund_wm.seat.SeatConfig) -> Option<DisplayBackend> needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let .Some(seat) = osmund_wm.seat.Seat.open(seat_cfg) else {
+        std.sys.Stdio.eprintln("osmund-wm: cannot control this login session: systemd-logind and seatd are unavailable, or another desktop is running in it")
         return .None
     }
     let drm_fd = -1i32
@@ -583,7 +583,7 @@ pub fn DisplayBackend.open_drm(bus_address: str, session_id: str) -> Option<Disp
     for card in 0..8u32 {
         let (ma, mi) = osmund_wm.seat.read_devnum("/sys/class/drm/card$card/dev")
         if ma == 0u32 { continue }
-        let fd = seat.take_device(ma, mi)
+        let fd = seat.take_device("/dev/dri/card$card", ma, mi)
         if fd < 0i32 { continue }
         let _ = osmund_wm.os_unix.PosixScm.drm_sync(fd)
         outputs = read_outputs(outputs)
@@ -654,7 +654,7 @@ pub fn DisplayBackend.rescan_input(mut b: DisplayBackend, mut new_fds: Vec<i32>,
         for k in 0..b.evdev_ids.len() { if b.evdev_ids[k] == id { known = true } }
         for k in 0..b.skipped_ids.len() { if b.skipped_ids[k] == id { known = true } }
         if known { continue }
-        let fd = b.seat.take_device(ma, mi)
+        let fd = b.seat.take_device("/dev/input/event$i", ma, mi)
         let usable = osmund_wm.os_unix.PosixScm.evdev_usable(fd)
         if usable != 1u32 {
             if fd >= 0i32 {
@@ -752,7 +752,7 @@ priv fn push_action(mut out: Vec<BackendEvent>, a: osmund_wm_core.input_devices.
 /// `gone_fds` to be deregistered and closed: logind keeps the same open file, so closing alone would leave it in the
 /// poller, reporting a hang-up for ever.
 /// Returns `false` when the session is lost and the compositor must stop.
-pub fn DisplayBackend.poll_seat(mut b: DisplayBackend, mut new_fds: Vec<i32>, mut gone_fds: Vec<i32>, mut changed: bool) -> bool needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+pub fn DisplayBackend.poll_seat(mut b: DisplayBackend, mut new_fds: Vec<i32>, mut gone_fds: Vec<i32>, mut changed: bool) -> bool needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock } {
     new_fds.clear()
     gone_fds.clear()
     changed = false

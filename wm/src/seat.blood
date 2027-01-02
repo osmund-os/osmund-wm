@@ -1,9 +1,46 @@
-/// Session control through systemd-logind, over a minimal D-Bus client. No C and no libdbus.
+/// Session control through systemd-logind (D-Bus) or seatd (Unix socket). No C, no libdbus, no libseat.
 ///
-/// While we control the session, logind mutes the console keyboard, opens the screen and input devices for us, and
-/// takes them away when the user switches to another console. It undoes all of it by itself if this process dies, so a
-/// crash cannot leave the console muted. If another compositor controls the session, `Seat.open` fails.
+/// While we control the session, the seat daemon opens the screen and input devices for us and pauses/resumes them
+/// across VT switches. If another compositor controls the session, `Seat.open` fails.
 namespace osmund_wm.seat
+
+@derive(Copy, Eq, Show)
+pub enum SeatKind {
+    None
+    Logind
+    Seatd
+}
+
+pub struct SeatConfig {
+    pub bus_address: str
+    pub session_id: str
+    pub libseat_backend: str
+    pub seatd_sock: str
+}
+
+priv const SEATD_OPEN_SEAT: u16 = 1u16
+priv const SEATD_CLOSE_SEAT: u16 = 2u16
+priv const SEATD_OPEN_DEVICE: u16 = 3u16
+priv const SEATD_CLOSE_DEVICE: u16 = 4u16
+priv const SEATD_DISABLE_SEAT: u16 = 5u16
+priv const SEATD_SWITCH_SESSION: u16 = 6u16
+priv const SEATD_SEAT_OPENED: u16 = 0x8001u16
+priv const SEATD_SEAT_CLOSED: u16 = 0x8002u16
+priv const SEATD_DEVICE_OPENED: u16 = 0x8003u16
+priv const SEATD_DEVICE_CLOSED: u16 = 0x8004u16
+priv const SEATD_DISABLE_EVENT: u16 = 0x8005u16
+priv const SEATD_ENABLE_EVENT: u16 = 0x8006u16
+priv const SEATD_PONG: u16 = 0x8007u16
+priv const SEATD_SESSION_SWITCHED: u16 = 0x8008u16
+priv const SEATD_SEAT_DISABLED: u16 = 0x8009u16
+priv const SEATD_ERROR: u16 = 0xFFFFu16
+
+priv struct SeatdDev {
+    major: u32
+    minor: u32
+    device_id: i32
+    path: str
+}
 
 priv const MSG_CALL: u8 = 1u8
 priv const MSG_RETURN: u8 = 2u8
@@ -30,9 +67,13 @@ pub enum SeatEvent {
 }
 
 pub struct Seat {
+    pub kind: SeatKind
     pub fd: i32
     serial: u32
     session: str
+    seatd_enabled: bool
+    seatd_devs: Vec<SeatdDev>
+    seatd_pending: Vec<u16>
     in_buf: std.bytes.Bytes
     fds: std.VecDeque<i32>
     pub events: Vec<SeatEvent>
@@ -42,7 +83,9 @@ pub struct Seat {
 
 pub fn Seat.none() -> Seat {
     Seat {
-        fd: -1i32, serial: 0u32, session: "", in_buf: std.bytes.Bytes.new(), fds: std.VecDeque.new()
+        kind: .None, fd: -1i32, serial: 0u32, session: "", seatd_enabled: false
+        seatd_devs: Vec.new(), seatd_pending: Vec.new()
+        in_buf: std.bytes.Bytes.new(), fds: std.VecDeque.new()
         events: Vec.new(), rx: [0u8; 4096], rx_fds: [-1i32; 16]
     }
 }
@@ -279,14 +322,30 @@ priv fn Seat.handle(mut s: Seat, m: Message) needs { osmund_wm.os_unix.PosixScm,
     if got >= 0i32 { osmund_wm.os_unix.close_raw_fd(got) }
 }
 
-/// Takes control of this login session. `.None` when there is no logind, no session, or it is already controlled.
-pub fn Seat.open(bus_address: str, session_id: str) -> Option<Seat> needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock } {
+/// Takes control of this session via `systemd-logind` or `seatd` (honouring `LIBSEAT_BACKEND` and `SEATD_SOCK`).
+/// `.None` when neither daemon is available, or another compositor already controls the session.
+pub fn Seat.open(cfg: SeatConfig) -> Option<Seat> needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock } {
+    if cfg.libseat_backend == "seatd" {
+        return Seat.open_seatd(cfg.seatd_sock)
+    }
+    if cfg.libseat_backend == "logind" {
+        return Seat.open_logind(cfg.bus_address, cfg.session_id)
+    }
+    if !cfg.seatd_sock.is_empty() {
+        if Seat.open_seatd(cfg.seatd_sock) is .Some(s) { return .Some(s) }
+    }
+    if Seat.open_logind(cfg.bus_address, cfg.session_id) is .Some(s) { return .Some(s) }
+    Seat.open_seatd(cfg.seatd_sock)
+}
+
+priv fn Seat.open_logind(bus_address: str, session_id: str) -> Option<Seat> needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock } {
     let path = "/run/dbus/system_bus_socket"
     if bus_address.starts_with("unix:path=") {
         let rest = bus_address[10u64..bus_address.len()]
         path = rest[0u64..rest.find(",") ?? rest.len()].clone()
     }
     let s = Seat.none()
+    s.kind = .Logind
     s.fd = osmund_wm.os_unix.PosixScm.connect_unix(path)
     if s.fd < 0i32 { return .None }
     // EXTERNAL without an identity: the bus reads our uid from the socket
@@ -300,6 +359,138 @@ pub fn Seat.open(bus_address: str, session_id: str) -> Option<Seat> needs { osmu
     if ok { return .Some(s) }
     s.close()
     .None
+}
+
+// ---- seatd wire protocol ----
+
+priv fn seatd_packet(opcode: u16, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(4u64 + body.len())
+    out.push_u16_le(opcode)
+    out.push_u16_le(body.len().to_u16())
+    out.push_bytes(body)
+    out
+}
+
+priv fn Seat.seatd_next(mut s: Seat) -> Option<(u16, std.bytes.Bytes)> {
+    let v = s.in_buf.view_of()
+    if v.len() < 4u64 { return .None }
+    let op = std.bytes.load_u16_le(v, 0u64)
+    let sz = std.bytes.load_u16_le(v, 2u64).to_u64()
+    if v.len() < 4u64 + sz { return .None }
+    let body = std.bytes.Bytes.with_capacity(sz)
+    if sz > 0u64 { body.push_bytes(v[4u64..4u64 + sz]) }
+    s.drop_input(4u64 + sz)
+    .Some((op, move body))
+}
+
+priv fn Seat.seatd_wait_reply(mut s: Seat, want_op: u16) -> Option<std.bytes.Bytes> needs { osmund_wm.os_unix.PosixScm, std.sys.Clock } {
+    for _ in 0..5000u32 {
+        if !s.fill() { return .None }
+        loop () {
+            let .Some((op, body)) = s.seatd_next() else { break }
+            if op == want_op { return .Some(move body) }
+            if op == SEATD_ERROR { return .None }
+            if op == SEATD_ENABLE_EVENT {
+                s.seatd_enabled = true
+                s.seatd_pending.push(op)
+            } else if op == SEATD_DISABLE_EVENT {
+                s.seatd_enabled = false
+                s.seatd_pending.push(op)
+            }
+            continue()
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .None
+}
+
+priv fn Seat.open_seatd(sock_path: str) -> Option<Seat> needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock } {
+    let path = if sock_path.is_empty() { "/run/seatd.sock" } else { sock_path }
+    let s = Seat.none()
+    s.kind = .Seatd
+    s.fd = osmund_wm.os_unix.PosixScm.connect_unix(path)
+    if s.fd < 0i32 { return .None }
+    let empty: [u8; 0] = []
+    if !s.send(seatd_packet(SEATD_OPEN_SEAT, empty).view_of()) {
+        s.close()
+        return .None
+    }
+    if s.seatd_wait_reply(SEATD_SEAT_OPENED) is .None {
+        s.close()
+        return .None
+    }
+    // Wait briefly for the initial SERVER_ENABLE_SEAT before opening devices
+    for _ in 0..2000u32 {
+        if s.seatd_enabled { break }
+        if !s.fill() {
+            s.close()
+            return .None
+        }
+        loop () {
+            let .Some((op, _)) = s.seatd_next() else { break }
+            if op == SEATD_ENABLE_EVENT { s.seatd_enabled = true }
+            continue()
+        }
+        if !s.seatd_enabled { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    s.seatd_pending.clear()
+    if !s.seatd_enabled {
+        s.close()
+        return .None
+    }
+    .Some(s)
+}
+
+priv fn Seat.seatd_open_device(mut s: Seat, path: str) -> Option<(i32, i32)> needs { osmund_wm.os_unix.PosixScm, std.sys.Clock } {
+    if path.len() + 1u64 > 256u64 { return .None }
+    let body = std.bytes.Bytes.with_capacity(3u64 + path.len())
+    body.push_u16_le((path.len() + 1u64).to_u16())
+    body.push_str(path)
+    body.push_byte(0u8)
+    if !s.send(seatd_packet(SEATD_OPEN_DEVICE, body.view_of()).view_of()) { return .None }
+    let .Some(reply) = s.seatd_wait_reply(SEATD_DEVICE_OPENED) else { return .None }
+    if reply.len() < 4u64 { return .None }
+    let dev_id = u32_at(reply.view_of(), 0u64).to_i32()
+    let .Some(fd) = s.fds.pop_front() else { return .None }
+    .Some((dev_id, fd))
+}
+
+priv fn Seat.seatd_close_device(mut s: Seat, dev_id: i32) needs { osmund_wm.os_unix.PosixScm, std.sys.Clock } {
+    let body = std.bytes.Bytes.with_capacity(4u64)
+    body.push_u32_le(dev_id.to_u32())
+    if s.send(seatd_packet(SEATD_CLOSE_DEVICE, body.view_of()).view_of()) {
+        let _ = s.seatd_wait_reply(SEATD_DEVICE_CLOSED)
+    }
+}
+
+priv fn Seat.seatd_handle_event(mut s: Seat, op: u16) needs { osmund_wm.os_unix.PosixScm, std.sys.Clock } {
+    if op == SEATD_DISABLE_EVENT {
+        s.seatd_enabled = false
+        for i in 0..s.seatd_devs.len() {
+            s.events.push(.Pause { major: s.seatd_devs[i].major, minor: s.seatd_devs[i].minor })
+        }
+        let empty: [u8; 0] = []
+        let _ = s.send(seatd_packet(SEATD_DISABLE_SEAT, empty).view_of())
+    } else if op == SEATD_ENABLE_EVENT {
+        s.seatd_enabled = true
+        for i in 0..s.seatd_devs.len() {
+            let ma = s.seatd_devs[i].major
+            let mi = s.seatd_devs[i].minor
+            if ma == 226u32 {
+                // DRM keeps its open file descriptor; seatd restores master
+                s.events.push(.Resume { major: ma, minor: mi, fd: -1i32 })
+            } else {
+                // Input devices are revoked on disable and must be reopened
+                let old_id = s.seatd_devs[i].device_id
+                let p = s.seatd_devs[i].path.clone()
+                if old_id >= 0i32 { s.seatd_close_device(old_id) }
+                if s.seatd_open_device(p) is .Some((new_id, fd)) {
+                    s.seatd_devs[i].device_id = new_id
+                    s.events.push(.Resume { major: ma, minor: mi, fd: fd })
+                }
+            }
+        }
+    }
 }
 
 priv fn Seat.take_control(mut s: Seat, session_id: str) -> bool needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock } {
@@ -324,9 +515,14 @@ priv fn Seat.take_control(mut s: Seat, session_id: str) -> bool needs { osmund_w
     true
 }
 
-/// Opens a device through logind. The caller owns the descriptor and must give the device back with `release`.
-pub fn Seat.take_device(mut s: Seat, major: u32, minor: u32) -> i32 needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock } {
+/// Opens a device through the seat daemon. The caller owns the descriptor and must give the device back with `release`.
+pub fn Seat.take_device(mut s: Seat, path: str, major: u32, minor: u32) -> i32 needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock } {
     if s.fd < 0i32 || major == 0u32 { return -1i32 }
+    if s.kind == .Seatd {
+        let .Some((dev_id, fd)) = s.seatd_open_device(path) else { return -1i32 }
+        s.seatd_devs.push(SeatdDev { major: major, minor: minor, device_id: dev_id, path: path.clone() })
+        return fd
+    }
     let .Some(r) = s.call(s.session.clone(), Method { iface: SESSION, member: "TakeDevice", signature: "uu" }, device_body(major, minor).view_of()) else { return -1i32 }
     let fd = -1i32
     for i in 0..r.fds {
@@ -337,22 +533,60 @@ pub fn Seat.take_device(mut s: Seat, major: u32, minor: u32) -> i32 needs { osmu
     fd
 }
 
-pub fn Seat.release(mut s: Seat, major: u32, minor: u32) needs { osmund_wm.os_unix.PosixScm } {
-    if s.fd >= 0i32 { let _ = s.post(s.session.clone(), Method { iface: SESSION, member: "ReleaseDevice", signature: "uu" }, device_body(major, minor).view_of()) }
+pub fn Seat.release(mut s: Seat, major: u32, minor: u32) needs { osmund_wm.os_unix.PosixScm, std.sys.Clock } {
+    if s.fd < 0i32 { return }
+    if s.kind == .Seatd {
+        let k = 0u64
+        while k < s.seatd_devs.len() {
+            if s.seatd_devs[k].major == major && s.seatd_devs[k].minor == minor {
+                let dev_id = s.seatd_devs[k].device_id
+                let _ = try { let _ = s.seatd_devs.remove(k)?; true } catch { _ => false }
+                if dev_id >= 0i32 { s.seatd_close_device(dev_id) }
+                return
+            }
+            k += 1u64
+        }
+        return
+    }
+    let _ = s.post(s.session.clone(), Method { iface: SESSION, member: "ReleaseDevice", signature: "uu" }, device_body(major, minor).view_of())
 }
 
-/// Asks logind to show another console (Ctrl+Alt+F1..F12). Our devices are paused before it appears.
-pub fn Seat.switch_vt(mut s: Seat, vt: u32) needs { osmund_wm.os_unix.PosixScm } {
+/// Asks the seat daemon to show another console (Ctrl+Alt+F1..F12). Our devices are paused before it appears.
+pub fn Seat.switch_vt(mut s: Seat, vt: u32) needs { osmund_wm.os_unix.PosixScm, std.sys.Clock } {
     if s.fd < 0i32 { return }
+    if s.kind == .Seatd {
+        let body = std.bytes.Bytes.with_capacity(4u64)
+        body.push_u32_le(vt)
+        if s.send(seatd_packet(SEATD_SWITCH_SESSION, body.view_of()).view_of()) {
+            let _ = s.seatd_wait_reply(SEATD_SESSION_SWITCHED)
+        }
+        return
+    }
     let b = std.bytes.Bytes.new()
     b.push_u32_le(vt)
     let _ = s.post("/org/freedesktop/login1/seat/auto", Method { iface: "org.freedesktop.login1.Seat", member: "SwitchTo", signature: "u" }, b.view_of())
 }
 
 /// Reads pending messages into `events`.
-pub fn Seat.dispatch(mut s: Seat) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+pub fn Seat.dispatch(mut s: Seat) needs { osmund_wm.os_unix.PosixScm, std.os.Libc, std.sys.Clock } {
     if s.fd < 0i32 { return }
     let alive = s.fill()
+    if s.kind == .Seatd {
+        let queued: Vec<u16> = Vec.new()
+        for i in 0..s.seatd_pending.len() { queued.push(s.seatd_pending[i]) }
+        s.seatd_pending.clear()
+        loop () {
+            let .Some((op, _)) = s.seatd_next() else { break }
+            if op == SEATD_DISABLE_EVENT || op == SEATD_ENABLE_EVENT { queued.push(op) }
+            continue()
+        }
+        for i in 0..queued.len() { s.seatd_handle_event(queued[i]) }
+        if !alive {
+            s.close()
+            s.events.push(.Lost)
+        }
+        return
+    }
     loop () {
         let .Some(m) = s.next_message() else { break }
         s.handle(m)
@@ -364,13 +598,20 @@ pub fn Seat.dispatch(mut s: Seat) needs { osmund_wm.os_unix.PosixScm, std.os.Lib
     }
 }
 
-/// Gives the session back. logind then restores the console.
+/// Gives the session back. The seat daemon then restores the console.
 pub fn Seat.close(mut s: Seat) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     if s.fd < 0i32 { return }
     let empty: [u8; 0] = []
-    if !s.session.is_empty() { let _ = s.post(s.session.clone(), Method { iface: SESSION, member: "ReleaseControl", signature: "" }, empty) }
+    if s.kind == .Seatd {
+        let _ = s.send(seatd_packet(SEATD_CLOSE_SEAT, empty).view_of())
+        s.seatd_devs.clear()
+        s.seatd_pending.clear()
+    } else if !s.session.is_empty() {
+        let _ = s.post(s.session.clone(), Method { iface: SESSION, member: "ReleaseControl", signature: "" }, empty)
+    }
     osmund_wm.os_unix.close_raw_fd(s.fd)
     s.fd = -1i32
+    s.kind = .None
     while s.fds.pop_front() is .Some(fd) { osmund_wm.os_unix.close_raw_fd(fd) }
 }
 
@@ -411,4 +652,37 @@ test "D-Bus messages: calls are aligned and framed, replies and signals parse, b
     let junk: [u8; 16] = [0xFFu8; 16]
     assert message_len(junk) == .Some(0u64)
     assert parse_devnum("226:1\n") == (226u32, 1u32) && parse_devnum("nonsense") == (0u32, 0u32)
+}
+
+test "seatd wire packets: framing and parsing" {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_le(14u16)
+    body.push_str("/dev/dri/card1")
+    let pkt = seatd_packet(SEATD_OPEN_DEVICE, body.view_of())
+    let v = pkt.view_of()
+    assert v.len() == 20u64
+    assert std.bytes.load_u16_le(v, 0u64) == SEATD_OPEN_DEVICE
+    assert std.bytes.load_u16_le(v, 2u64) == 16u16
+
+    let s = Seat.none()
+    s.kind = .Seatd
+    // Feed two back-to-back server packets: SERVER_SEAT_OPENED("seat0\0") + SERVER_ENABLE_SEAT
+    let opened = std.bytes.Bytes.new()
+    opened.push_u16_le(6u16)
+    opened.push_str("seat0")
+    opened.push_byte(0u8)
+    s.in_buf.push_bytes(seatd_packet(SEATD_SEAT_OPENED, opened.view_of()).view_of())
+    let empty: [u8; 0] = []
+    s.in_buf.push_bytes(seatd_packet(SEATD_ENABLE_EVENT, empty).view_of())
+    if s.seatd_next() is .Some((op1, b1)) {
+        assert op1 == SEATD_SEAT_OPENED && b1.len() == 8u64 && std.bytes.load_u16_le(b1.view_of(), 0u64) == 6u16
+    } else {
+        assert false
+    }
+    if s.seatd_next() is .Some((op2, b2)) {
+        assert op2 == SEATD_ENABLE_EVENT && b2.len() == 0u64
+    } else {
+        assert false
+    }
+    assert s.seatd_next() is .None
 }

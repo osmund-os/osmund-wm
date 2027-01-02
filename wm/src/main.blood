@@ -335,9 +335,12 @@ priv fn open_selected_backend(cli: CliConfig, runtime_dir: str) -> Option<osmund
     let host_wl = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
     let want_drm = cli.backend == "drm" || (cli.backend == "auto" && host_wl.is_empty())
     if want_drm {
-        return osmund_wm.backend.DisplayBackend.open_drm(
-            std.sys.Env.var("DBUS_SYSTEM_BUS_ADDRESS") ?? "", std.sys.Env.var("XDG_SESSION_ID") ?? "auto",
-        )
+        return osmund_wm.backend.DisplayBackend.open_drm(osmund_wm.seat.SeatConfig {
+            bus_address: std.sys.Env.var("DBUS_SYSTEM_BUS_ADDRESS") ?? ""
+            session_id: std.sys.Env.var("XDG_SESSION_ID") ?? "auto"
+            libseat_backend: std.sys.Env.var("LIBSEAT_BACKEND") ?? ""
+            seatd_sock: std.sys.Env.var("SEATD_SOCK") ?? ""
+        })
     }
     if cli.backend == "wayland" || cli.backend == "auto" {
         let p = if host_wl.starts_with("/") { host_wl } else { "${runtime_dir}/${host_wl}" }
