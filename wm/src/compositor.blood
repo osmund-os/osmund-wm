@@ -214,6 +214,18 @@ priv struct SurfaceHit {
     is_popup: bool
 }
 
+priv struct PendingX11Pair {
+    xid: u32
+    serial: u64
+    title: str
+    app_id: str
+    floating: bool
+    x: i32
+    y: i32
+    w: i32
+    h: i32
+}
+
 pub struct Compositor {
     pub width: i32
     pub height: i32
@@ -293,6 +305,9 @@ pub struct Compositor {
     pub direct_scanout_active: bool
     pub color_state: osmund_wm_core.dmabuf.OutputColorState
     pub xwayland: osmund_wm_core.xwayland.XWaylandManager
+    pub xwm: osmund_wm.xwm.Xwm
+    pending_xw_wl: Vec<(u32, u32, u64)> // (client_id, surface_id, serial) waiting for X11 ClientMessage
+    pending_xw_x11: Vec<PendingX11Pair> // X11 window waiting for Wayland xwayland_shell_v1.set_serial
     pub session_lock: osmund_wm_core.protocols_live.SessionLock
     pub idle_mgr: osmund_wm_core.protocols_live.IdleManager
     pub ptr_constraint: osmund_wm_core.protocols_live.PointerConstraint
@@ -468,6 +483,9 @@ pub fn Compositor.new(
         direct_scanout_active: false
         color_state: osmund_wm_core.dmabuf.OutputColorState.sdr_default()
         xwayland: osmund_wm_core.xwayland.XWaylandManager.new(xw_cfg)
+        xwm: osmund_wm.xwm.Xwm.new()
+        pending_xw_wl: Vec.new()
+        pending_xw_x11: Vec.new()
         session_lock: osmund_wm_core.protocols_live.SessionLock.unlocked()
         idle_mgr: osmund_wm_core.protocols_live.IdleManager.new(std.perf.now_ns())
         ptr_constraint: osmund_wm_core.protocols_live.PointerConstraint.none()
@@ -1449,11 +1467,16 @@ priv fn Compositor.configure_windows(mut c: Compositor, mut srv: osmund_wm.wl_se
     let cur_ws = c.ws_idx().to_u32()
     let fs_win = c.fullscreen_window()
     let cover = c.covering()
+    let mon_x = c.monitors[c.focused_monitor].x
+    let mon_y = c.monitors[c.focused_monitor].y
     for i in 0..c.tiled.len() {
         let r = c.tiled[i]
         let active = r.win_id == c.focused_win || (r.win_id == fs_win && c.monitors.len() == 1u64 && c.focused_win == 0u32)
         let shape: osmund_wm.wl_server.WindowShape = if r.win_id != fs_win { .Tiled } else if cover == 2u32 { .Fullscreen } else { .Maximized }
         srv.configure_toplevel(r.win_id, r.client.w, r.client.h, active, shape)
+        if c.xwm.find_by_win_id(r.win_id) is .Some(xid) {
+            c.xwm.configure_window(xid, r.client.x + mon_x, r.client.y + mon_y, r.client.w, r.client.h)
+        }
     }
     // Out of sight, but an app that hears nothing waits for ever
     for i in 0..c.behind.len() { srv.configure_toplevel(c.behind[i].win_id, c.behind[i].client.w, c.behind[i].client.h, false, .Tiled) }
@@ -1463,6 +1486,9 @@ priv fn Compositor.configure_windows(mut c: Compositor, mut srv: osmund_wm.wl_se
             let cw = std.num.max(w.float_rect.w - b * 2i32, 1i32)
             let ch = std.num.max(w.float_rect.h - b * 2i32, 1i32)
             srv.configure_toplevel(w.win_id, cw, ch, w.win_id == c.focused_win, .Tiled)
+            if c.xwm.find_by_win_id(w.win_id) is .Some(xid) {
+                c.xwm.configure_window(xid, w.float_rect.x + b + mon_x, w.float_rect.y + b + mon_y, cw, ch)
+            }
         }
     }
     if c.popups.len() > 0u64 {
@@ -2619,6 +2645,7 @@ priv fn Compositor.focus_window_id(
     c.focused_win = win_id
     c.ws_focused[c.ws_idx()] = win_id
     c.mods.on_focus(win_id)
+    if c.xwm.find_by_win_id(win_id) is .Some(xid) { c.xwm.set_input_focus(xid) }
     c.apply_layout_to_clients(mut srv)
     if c.find_window_meta(win_id) is .Some(mi) {
         let aid = c.windows[mi].app_id
@@ -3355,13 +3382,134 @@ pub fn Compositor.handle_wl_action(
         }
         .XWaylandSurfaceSerial { client_id, surface_id, serial } => {
             let _ = c.xwayland.pair_surface_by_serial(surface_id, serial)
-            if srv.find_surface_idx_on_client(client_id, surface_id) is .Some((ci, si)) {
-                let wid = srv.clients[ci].surfaces[si].win_id
-                if wid != 0u32 {
-                    if c.find_window_meta(wid) is .Some(wi) {
-                        c.windows[wi].is_xwayland = true
+            // Check if the X11 side already announced this serial
+            let paired = false
+            let pi = 0u64
+            while pi < c.pending_xw_x11.len() {
+                if c.pending_xw_x11[pi].serial == serial {
+                    let p_opt: Option<PendingX11Pair> = try { .Some(c.pending_xw_x11.remove(pi)?) } catch { _ => .None }
+                    if p_opt is .Some(p) {
+                        c.pair_xwayland_window(mut srv, mut ipc, client_id, surface_id, p)
+                        paired = true
+                    }
+                    break
+                }
+                pi += 1u64
+            }
+            if !paired {
+                c.pending_xw_wl.push((client_id, surface_id, serial))
+            }
+        }
+    }
+}
+
+priv fn Compositor.pair_xwayland_window(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+    mut ipc: osmund_wm.hypr_ipc.IpcServer,
+    client_id: u32,
+    surface_id: u32,
+    p: PendingX11Pair,
+) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    let wid = srv.bind_xwayland_toplevel(client_id, surface_id)
+    if wid == 0u32 { return }
+    c.xwm.bind_win_id(p.xid, wid)
+    if c.find_window_meta(wid) is .None {
+        c.handle_wl_action(mut srv, mut ipc, .ToplevelNew {
+            win_id: wid, title: p.title.clone(), app_id: p.app_id.clone(), pid: c.xwm.pid
+        })
+    }
+    if c.find_window_meta(wid) is .Some(mi) {
+        c.windows[mi].is_xwayland = true
+        if p.floating && !c.windows[mi].floating {
+            c.windows[mi].floating = true
+            let wws = std.num.clamp(c.windows[mi].workspace.to_u64(), 0u64, WS_COUNT - 1u64)
+            c.remove_from_ws(wws, wid)
+            c.windows[mi].float_rect = osmund_wm_core.layout.Rect {
+                x: p.x, y: p.y, w: std.num.max(p.w, 80i32), h: std.num.max(p.h, 60i32)
+            }
+        }
+    }
+    c.apply_layout_to_clients(mut srv)
+    if c.focused_win == wid { c.xwm.set_input_focus(p.xid) }
+    c.bg_dirty = true
+    c.damage_dirty = true
+}
+
+/// Processes pending X11 WM events from `Xwayland -wm`.
+pub fn Compositor.poll_xwm(
+    mut c: Compositor,
+    mut srv: osmund_wm.wl_server.WlServer,
+    mut ipc: osmund_wm.hypr_ipc.IpcServer,
+) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
+    c.xwm.dispatch()
+    let rev: Vec<osmund_wm.xwm.XwmEvent> = Vec.new()
+    while !c.xwm.events.is_empty() {
+        let ev_opt: Option<osmund_wm.xwm.XwmEvent> = try { .Some(c.xwm.events.pop()?) } catch { _ => .None }
+        if ev_opt is .Some(ev) { rev.push(move ev) } else { break }
+    }
+    let idx = rev.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        match rev[idx] {
+            .SurfaceSerial { xid, serial, title, app_id, floating, x, y, w, h, .. } => {
+                let p = PendingX11Pair {
+                    xid: xid, serial: serial, title: title.clone(), app_id: app_id.clone()
+                    floating: floating, x: x, y: y, w: w, h: h
+                }
+                let paired = false
+                let wi = 0u64
+                while wi < c.pending_xw_wl.len() {
+                    if c.pending_xw_wl[wi].2 == serial {
+                        let (cid, sid, _) = c.pending_xw_wl[wi]
+                        let _ = try { let _ = c.pending_xw_wl.remove(wi)?; true } catch { _ => false }
+                        c.pair_xwayland_window(mut srv, mut ipc, cid, sid, p)
+                        paired = true
+                        break
+                    }
+                    wi += 1u64
+                }
+                if !paired {
+                    c.pending_xw_x11.push(p)
+                }
+            }
+            .TitleChanged { xid, title } => {
+                if c.xwm.find_win_idx(xid) is .Some(xi) {
+                    let wid = c.xwm.windows[xi].win_id
+                    if wid != 0u32 {
+                        c.handle_wl_action(mut srv, mut ipc, .ToplevelTitle { win_id: wid, title: title.clone() })
                     }
                 }
+            }
+            .ClassChanged { xid, app_id } => {
+                if c.xwm.find_win_idx(xid) is .Some(xi) {
+                    let wid = c.xwm.windows[xi].win_id
+                    if wid != 0u32 {
+                        c.handle_wl_action(mut srv, mut ipc, .ToplevelAppId { win_id: wid, app_id: app_id.clone() })
+                    }
+                }
+            }
+            .Unmapped { xid: _, win_id } => {
+                if win_id != 0u32 {
+                    c.handle_wl_action(mut srv, mut ipc, .ToplevelDestroy { win_id: win_id })
+                }
+            }
+            .Destroyed { xid, win_id } => {
+                if win_id != 0u32 {
+                    c.handle_wl_action(mut srv, mut ipc, .ToplevelDestroy { win_id: win_id })
+                }
+                let pi = 0u64
+                while pi < c.pending_xw_x11.len() {
+                    if c.pending_xw_x11[pi].xid == xid {
+                        let _ = try { let _ = c.pending_xw_x11.remove(pi)?; true } catch { _ => false }
+                        break
+                    }
+                    pi += 1u64
+                }
+            }
+            .Disconnected => {
+                c.pending_xw_wl.clear()
+                c.pending_xw_x11.clear()
             }
         }
     }
@@ -5683,14 +5831,16 @@ pub fn Compositor.run_dispatcher(
         return "ok"
     }
     if disp == "killactive" {
-        if c.focused_win != 0u32 { srv.close_toplevel(c.focused_win) }
+        if c.focused_win != 0u32 {
+            if c.xwm.find_by_win_id(c.focused_win) is .Some(xid) { c.xwm.close_window(xid) } else { srv.close_toplevel(c.focused_win) }
+        }
         return "ok"
     }
     if disp == "closewindow" {
         // Never the one in front instead of one that wasn't found
         let target = if arg.trim().is_empty() || arg.trim() == "activewindow" { c.focused_win } else { c.find_window(arg) }
         if target == 0u32 { return "No such window found" }
-        srv.close_toplevel(target)
+        if c.xwm.find_by_win_id(target) is .Some(xid) { c.xwm.close_window(xid) } else { srv.close_toplevel(target) }
         return "ok"
     }
     if disp == "togglesplit" {

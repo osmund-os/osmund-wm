@@ -14,6 +14,8 @@ priv const TOK_BACKEND_WL: u64 = 4u64
 priv const TOK_SYNC: u64 = 5u64
 priv const TOK_SEAT: u64 = 6u64
 priv const TOK_HOTPLUG: u64 = 7u64
+priv const TOK_X11_LISTEN: u64 = 8u64
+priv const TOK_XWM: u64 = 9u64
 priv const TOK_EVDEV_BASE: u64 = 100u64
 priv const TOK_CLIENT_BASE: u64 = 1000u64
 
@@ -532,6 +534,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                 move hypr_cfg,
             )
             comp.default_scale_120 = cli.scale_120
+            if comp.xwayland.config.enabled && comp.xwm.start_listening() {
+                comp.xwayland.display_num = comp.xwm.display_num
+                try {
+                    std.sys.Poll.register(mut poller, comp.xwm.listen_fd, std.sys.Token { raw: TOK_X11_LISTEN }, read_interest)?
+                } catch { _ => {} }
+            }
             srv.set_touch_capability(disp.has_touchscreen())
             // auto: the GPU for a real or nested screen; a headless session stays small and needs no driver
             let want_gpu = cli.renderer == "gpu" || cli.renderer == "software" || (cli.renderer == "auto" && disp.kind != .Headless)
@@ -571,8 +579,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
 
             let startup_us = (std.perf.now_ns() - start_ns) / 1000u64
             let ipc_sock_str = ipc.sock1_path.clone()
+            let xdisp_str = if comp.xwm.display_num >= 0i32 { " display=:${comp.xwm.display_num}" } else { "" }
             try {
-                std.sys.Stdio.write_out("READY socket=${srv.socket_name} sig=$sig ipc=$ipc_sock_str backend=${disp.kind} startup_us=$startup_us sources=${comp.config.sources_loaded} binds=${comp.config.binds.len()} rules=${comp.config.window_rules.len()} layerrules=${comp.config.layer_rules.len()}\n")?
+                std.sys.Stdio.write_out("READY socket=${srv.socket_name} sig=$sig ipc=$ipc_sock_str$xdisp_str backend=${disp.kind} startup_us=$startup_us sources=${comp.config.sources_loaded} binds=${comp.config.binds.len()} rules=${comp.config.window_rules.len()} layerrules=${comp.config.layer_rules.len()}\n")?
             } catch {
                 e => { std.sys.Stdio.eprintln("osmund-wm: stdout error: $e") }
             }
@@ -663,6 +672,22 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                         rescan = true
                     } else if tok == TOK_SEAT {
                         seat_ready = true
+                    } else if tok == TOK_X11_LISTEN {
+                        if comp.xwm.listen_fd >= 0i32 {
+                            try { std.sys.Poll.deregister(mut poller, comp.xwm.listen_fd)? } catch { _ => {} }
+                        }
+                        if comp.xwm.launch(srv.socket_name) {
+                            comp.xwayland.mark_running(comp.xwm.display_num, comp.xwm.pid)
+                            try {
+                                std.sys.Poll.register(mut poller, comp.xwm.wm_fd, std.sys.Token { raw: TOK_XWM }, read_interest)?
+                            } catch { _ => {} }
+                        }
+                    } else if tok == TOK_XWM {
+                        let old_wfd = comp.xwm.wm_fd
+                        comp.poll_xwm(mut srv, mut ipc)
+                        if comp.xwm.wm_fd < 0i32 && old_wfd >= 0i32 {
+                            try { std.sys.Poll.deregister(mut poller, old_wfd)? } catch { _ => {} }
+                        }
                     } else if tok == TOK_SYNC {
                         srv.take_sync_waiters(mut new_fds)
                         for fi in 0..new_fds.len() {
@@ -808,6 +833,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
             }
 
             try { std.sys.Poll.close(mut poller)? } catch { _ => {} }
+            comp.xwm.close()
             ipc.destroy()
             srv.destroy()
             disp.close()
