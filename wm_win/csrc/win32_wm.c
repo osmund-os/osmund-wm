@@ -1098,7 +1098,7 @@ static HANDLE g_state_changed_ev = NULL;
 
 void osw_win_notify_state_changed(void) {
     if (!g_state_changed_ev) {
-        g_state_changed_ev = CreateEventW(NULL, FALSE, FALSE, L"Local\\ObuntuWmStateChanged");
+        g_state_changed_ev = CreateEventW(NULL, FALSE, FALSE, L"Local\\OSmundWmStateChanged");
     }
     if (g_state_changed_ev) {
         SetEvent(g_state_changed_ev);
