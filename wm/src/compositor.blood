@@ -4505,12 +4505,13 @@ priv fn Compositor.handle_single_ipc(
         } else {
             "[]"
         }
+        let touch_json = if srv.has_touch { "[{\"name\":\"osmund-touch\"}]" } else { "[]" }
         let switches_json = if c.lid_switch_seen {
             "[{\"name\":\"Lid Switch\"}]"
         } else {
             "[]"
         }
-        return "{\"mice\":[{\"name\":\"osmund-pointer\",\"defaultSpeed\":0.0}],\"keyboards\":[{\"name\":\"osmund-keyboard\",\"layout\":\"${c.config.kb_layout}\",\"active_keymap\":\"$act_layout\",\"active_layout_index\":${c.xkb.active_idx},\"main\":true}],\"tablets\":$tablets_json,\"touch\":[],\"switches\":$switches_json}"
+        return "{\"mice\":[{\"name\":\"osmund-pointer\",\"defaultSpeed\":0.0}],\"keyboards\":[{\"name\":\"osmund-keyboard\",\"layout\":\"${c.config.kb_layout}\",\"active_keymap\":\"$act_layout\",\"active_layout_index\":${c.xkb.active_idx},\"main\":true}],\"tablets\":$tablets_json,\"touch\":$touch_json,\"switches\":$switches_json}"
     }
 
     if cmd == "animations" {
@@ -8088,6 +8089,10 @@ test "movewindowpixel and resizewindowpixel: exact, relative, percentage, select
                     // Non-existent window or bad params return an error
                     assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch movewindowpixel exact 1 2,address:0x99999") != "ok"
                     assert comp.handle_ipc_command(mut srv, mut ipc, "dispatch resizewindowpixel bad,address:0x10") != "ok"
+                    // j/devices reflects live touchscreen capability
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/devices").contains("\"touch\":[]")
+                    srv.has_touch = true
+                    assert comp.handle_ipc_command(mut srv, mut ipc, "j/devices").contains("\"touch\":[{\"name\":\"osmund-touch\"}]")
                     ipc.destroy()
                     srv.destroy()
                 }
