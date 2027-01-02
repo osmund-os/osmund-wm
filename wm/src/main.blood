@@ -790,7 +790,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                     // The new buffer is composited or queued for flip, so the ones it replaced are free
                     srv.release_after_flip()
                     if disp.kind != .Headless {
-                        comp.sync_fb()
+                        if !comp.monitors[comp.focused_monitor].zero_copy_drawn { comp.sync_fb() }
                         let pnow = std.perf.now_ns()
                         let can = comp.retry.can_attempt(pnow)
                         for mi in 0..comp.monitors.len() {
@@ -798,8 +798,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                             comp.monitors[mi].drawn = false
                             let current = mi == comp.focused_monitor
                             if current && comp.direct_scanout_active { continue }
-                            let (w, h) = (comp.monitors[mi].width, comp.monitors[mi].height)
                             let handle = comp.monitors[mi].drm_handle
+                            if comp.monitors[mi].zero_copy_drawn {
+                                comp.monitors[mi].zero_copy_drawn = false
+                                let outcome = disp.flip_back(handle)
+                                comp.retry.record(outcome, pnow)
+                                continue
+                            }
+                            let (w, h) = (comp.monitors[mi].width, comp.monitors[mi].height)
                             let damaged = comp.needs_panel(mi)
                             if damaged { comp.draw_panel(mi) }
                             let outcome = if damaged { disp.present(handle, comp.panel, comp.monitors[mi].panel_w, comp.monitors[mi].panel_h) } else if current { disp.present(handle, comp.fb, w, h) } else { disp.present(handle, comp.monitors[mi].fb, w, h) }

@@ -73,6 +73,8 @@ pub struct Monitor {
     stale: bool
     /// It has a new picture to show.
     pub drawn: bool
+    /// Rendered straight into the DRM back buffer via PRIME dmabuf (no CPU readback or copy needed).
+    pub zero_copy_drawn: bool
     /// The real screen it is on, -1 for a virtual one.
     pub drm_handle: i32
     /// The whole panel, in pixels. `width` and `height` are its good part, which is all of it unless the screen is damaged.
@@ -399,6 +401,7 @@ pub fn Compositor.new(
         behind: Vec.new()
         stale: true
         drawn: false
+        zero_copy_drawn: false
         drm_handle: -1i32
         panel_w: 0i32, panel_h: 0i32, good: osmund_wm_core.screen_damage.Area.of(0i32, 0i32, 0i32, 0i32), cut_x: 0i32, cut_y: 0i32
         kept: Vec.new(), marked: false, clamped: false, mask: true, touch_works: false
@@ -540,6 +543,7 @@ pub fn Compositor.add_virtual_outputs(mut c: Compositor, total_count: u32) {
             behind: Vec.new()
             stale: true
             drawn: false
+            zero_copy_drawn: false
             drm_handle: -1i32
             panel_w: 0i32, panel_h: 0i32, good: osmund_wm_core.screen_damage.Area.of(0i32, 0i32, 0i32, 0i32), cut_x: 0i32, cut_y: 0i32
             kept: Vec.new(), marked: false, clamped: false, mask: true, touch_works: false
@@ -3884,7 +3888,7 @@ pub fn Compositor.composite_and_present(mut c: Compositor, mut srv: osmund_wm.wl
             c.focused_win = 0u32
             c.unfocused_pass = true
             c.draw_monitor(mut srv)
-            c.sync_fb()
+            if !c.monitors[i].zero_copy_drawn { c.sync_fb() }
             c.unfocused_pass = false
             c.swap_monitor(back)
             c.monitors[i].drawn = true
@@ -3931,6 +3935,24 @@ priv fn Compositor.capture_monitor(mut c: Compositor, mut srv: osmund_wm.wl_serv
     back
 }
 
+/// Starts a GPU frame, preferring zero-copy rendering straight into the DRM back buffer when available.
+priv fn Compositor.begin_gpu_frame(mut c: Compositor, bg: u32) -> bool needs { osmund_wm.os_unix.PosixScm } {
+    c.monitors[c.focused_monitor].zero_copy_drawn = false
+    if c.gpu.active && c.drm_handle >= 0i32 && !c.needs_panel(c.focused_monitor) {
+        let pitch = 0u32
+        let dw = 0i32
+        let dh = 0i32
+        let fd = osmund_wm.os_unix.PosixScm.drm_back_dmabuf(c.drm_handle, mut pitch, mut dw, mut dh)
+        if fd >= 0i32 && dw == c.width && dh == c.height {
+            if c.gpu.begin_dmabuf(fd, dw, dh, pitch, bg) {
+                c.monitors[c.focused_monitor].zero_copy_drawn = true
+                return true
+            }
+        }
+    }
+    c.gpu.begin(c.width, c.height, bg)
+}
+
 priv fn Compositor.draw_monitor(
     mut c: Compositor,
     mut srv: osmund_wm.wl_server.WlServer,
@@ -3948,7 +3970,7 @@ priv fn Compositor.draw_monitor(
     // `LockedClientDead`, or solid black + lock surface only on `LockedActive`.
     if c.session_lock.is_locked() {
         if c.render_fb && c.fb.len() == (c.width.to_u64() * c.height.to_u64()) {
-            if !c.gpu.begin(c.width, c.height, 0xFF00_0000u32) { osmund_wm_core.render.simd_fill_u32(mut c.fb, 0xFF00_0000u32) }
+            if !c.begin_gpu_frame(0xFF00_0000u32) { osmund_wm_core.render.simd_fill_u32(mut c.fb, 0xFF00_0000u32) }
             if c.session_lock.state == .LockedActive && c.session_lock.lock_client_id != 0u32 && c.session_lock.lock_surface_id != 0u32 {
                 c.blit_surface_tree(
                     srv, c.session_lock.lock_client_id, c.session_lock.lock_surface_id,
@@ -4046,7 +4068,7 @@ priv fn Compositor.draw_monitor(
             c.atlas.begin_frame()
             c.damage.mark_everything(c.width, c.height)
             let had_blur = false
-            if !c.gpu.begin(c.width, c.height, pal.bg) { osmund_wm_core.render.simd_fill_u32(mut c.fb, pal.bg) }
+            if !c.begin_gpu_frame(pal.bg) { osmund_wm_core.render.simd_fill_u32(mut c.fb, pal.bg) }
 
             // 1. Background & Bottom Layer-Shell surfaces (wallpaper, desktop widgets)
             let has_bg_layer = c.draw_layer_band(srv, 0u32, mut had_blur) || c.draw_layer_band(srv, 1u32, mut had_blur)
@@ -5317,7 +5339,7 @@ pub fn Compositor.add_monitor(mut c: Compositor, mut srv: osmund_wm.wl_server.Wl
         id: mid, name: spec.name.clone(), desc: desc.clone(), x: at.0, y: at.1, width: spec.width, height: spec.height
         refresh_mhz: spec.refresh_mhz, scale_120: spec.scale_120, transform: 0i32
         active_ws: ws, prev_ws: 1u32, special_visible: false, special_active: "scratchpad", special_ws_name: ""
-        fb: Vec.new(), tiled: Vec.new(), behind: Vec.new(), stale: true, drawn: false, drm_handle: spec.drm_handle
+        fb: Vec.new(), tiled: Vec.new(), behind: Vec.new(), stale: true, drawn: false, zero_copy_drawn: false, drm_handle: spec.drm_handle
         panel_w: spec.width, panel_h: spec.height, good: osmund_wm_core.screen_damage.Area.of(0i32, 0i32, 0i32, 0i32), cut_x: 0i32, cut_y: 0i32
         kept: Vec.new(), marked: false, clamped: false, mask: true, touch_works: false
         reserved_l: 0i32, reserved_t: 0i32, reserved_r: 0i32, reserved_b: 0i32
@@ -5623,9 +5645,8 @@ priv fn Compositor.apply_window_pixel(
     "ok"
 }
 
-/// Showing a full-screen window's own buffer saves a copy, but the code for it takes that buffer off the screen while it is
-/// shown, which can leave the screen black. Off until that is written anew.
-priv const DIRECT_SCANOUT: bool = false
+/// Direct scan-out of a full-screen window's linear dmabuf, with `scanout_fb_id` kept alive until the next flip replaces it.
+priv const DIRECT_SCANOUT: bool = true
 
 priv fn monitor_middle(m: Monitor) -> (i32, i32) {
     (m.x + unscale_px(m.width, m.scale_120) / 2i32, m.y + unscale_px(m.height, m.scale_120) / 2i32)
