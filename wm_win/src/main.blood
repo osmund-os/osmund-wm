@@ -42,8 +42,12 @@ pub extern service Win32Platform {
     fn show_window(hwnd: u64, visible: u32) = "osw_win_show_window"
     fn set_window_rect(hwnd: u64, x: i32, y: i32, w: i32, h: i32) = "osw_win_set_window_rect"
     fn set_dwm_theme(hwnd: u64, argb_color: u32, corner_pref: u32) = "osw_win_set_dwm_theme"
-    fn register_hotkey(id: i32, hypr_mods: u32, vk: u32) -> u32 = "osw_win_register_hotkey"
-    fn poll_hotkey() -> i32 = "osw_win_poll_hotkey"
+    fn keys_set(mods: [u32], vks: [u32], repeat: [u32]) -> u32 = "osw_win_keys_set"
+    fn keys_start() -> u32 = "osw_win_keys_start"
+    fn keys_stop() = "osw_win_keys_stop"
+    fn keys_poll() -> i32 = "osw_win_keys_poll"
+    fn keys_pause(ms: u32) = "osw_win_keys_pause"
+    fn keys_event(vk: u32, down: u32, held: u32, win_down: u32, now: u32) -> u32 = "osw_win_keys_event"
     fn spawn_cmd(cmd: [u8]) -> i32 = "osw_win_spawn_cmd"
     fn ipc_listen(port: u16, mut bound_port_out: u16) -> i64 = "osw_win_ipc_listen"
     fn ipc_accept_cmd(
@@ -162,6 +166,7 @@ priv struct WinCompositor {
     morph_drag_win: u32              // window whose drag `morph_drag` describes (0 = none)
     morph_base: osmund_wm_core.layout.Rect // its rect when `morph_drag` began
     morph_overlay: str               // last overlay state sent to the shell
+    keys_path: str                   // shortcut list written by our settings (`--keys`)
     morphglass: osmund_wm_core.morphglass.MorphGlassEngine
     plugins: osmund_wm_core.plugin_host.PluginHost
     layout_runs: u64
@@ -219,6 +224,7 @@ priv fn WinCompositor.new(
         morph_drag_win: 0u32
         morph_base: osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
         morph_overlay: ""
+        keys_path: ""
         morphglass: osmund_wm_core.morphglass.MorphGlassEngine.default_engine()
         plugins: osmund_wm_core.plugin_host.PluginHost.new()
         layout_runs: 0u64
@@ -1125,8 +1131,16 @@ priv fn WinCompositor.handle_single_ipc(mut c: WinCompositor, raw_cmd: str) -> s
         c.safe_areas = osmund_wm_core.safe_area.load_safe_areas(c.home_dir)
         c.set_morphglass_config(osmund_wm_core.morphglass.load_morphglass_config(c.home_dir))
         c.config = move fresh
+        c.load_keys_file()
+        c.activate_keys()
         c.load_window_prefs()
         c.recompute_and_apply()
+        return "ok"
+    }
+    // `keypause 10`: every key goes to the app for 10 seconds, while a new shortcut is recorded.
+    if cmd == "keypause" || cmd.starts_with("keypause ") {
+        let sec = std.num.parse_u64(cmd[8u64..cmd.len()].trim()) ?? 0u64
+        Win32Platform.keys_pause((std.num.min(sec, 60u64) * 1000u64).to_u32())
         return "ok"
     }
     if cmd.starts_with("keyword ") {
@@ -1608,57 +1622,75 @@ priv fn WinCompositor.run_dispatcher(mut c: WinCompositor, disp: str, arg: str) 
 }
 
 /// Maps Hyprland key names to Win32 Virtual-Key codes (`VK_*`) for `RegisterHotKey` (Super/Win, Alt, Ctrl, Shift).
+/// Win32 key code for a Hyprland key name, or 0. Names are matched without case, as Hyprland does.
 priv fn hypr_key_to_vk(name: str) -> u32 {
-    let k = name.trim()
+    let k = name.trim().lower()
+    let b = std.bytes.of_str(k)
     if k.len() == 1u64 {
-        let b = std.bytes.of_str(k)[0u64]
-        if b >= 97u8 && b <= 122u8 { return (b - 32u8).to_u32() } // 'a'..'z' -> 'A'..'Z'
-        if (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) { return b.to_u32() }
+        if b[0u64] >= 97u8 && b[0u64] <= 122u8 { return (b[0u64] - 32u8).to_u32() }
+        if b[0u64] >= 48u8 && b[0u64] <= 57u8 { return b[0u64].to_u32() }
     }
-    if k == "Return" || k == "ENTER" { return 0x0Du32 }
-    if k == "Escape" || k == "ESC" { return 0x1Bu32 }
-    if k == "Space" || k == "space" { return 0x20u32 }
-    if k == "Tab" { return 0x09u32 }
-    if k == "Backspace" || k == "BackSpace" { return 0x08u32 }
-    if k == "Left" { return 0x25u32 }
-    if k == "Up" { return 0x26u32 }
-    if k == "Right" { return 0x27u32 }
-    if k == "Down" { return 0x28u32 }
-    if k == "Insert" { return 0x2Du32 }
-    if k == "Delete" { return 0x2Eu32 }
-    if k == "Home" { return 0x24u32 }
-    if k == "End" { return 0x23u32 }
-    if k == "Prior" { return 0x21u32 }
-    if k == "Next" { return 0x22u32 }
-    if k == "grave" { return 0xC0u32 }
-    if k == "F1" { return 0x70u32 }
-    if k == "F2" { return 0x71u32 }
-    if k == "F3" { return 0x72u32 }
-    if k == "F4" { return 0x73u32 }
-    if k == "F5" { return 0x74u32 }
-    if k == "F6" { return 0x75u32 }
-    if k == "F7" { return 0x76u32 }
-    if k == "F8" { return 0x77u32 }
-    if k == "F9" { return 0x78u32 }
-    if k == "F10" { return 0x79u32 }
-    if k == "F11" { return 0x7Au32 }
-    if k == "F12" { return 0x7Bu32 }
+    if k.len() >= 2u64 && k.len() <= 3u64 && b[0u64] == 102u8 {
+        let n = std.num.parse_u64(k[1u64..k.len()]) ?? 0u64
+        if n >= 1u64 && n <= 24u64 { return 0x6Fu32 + n.to_u32() }
+    }
+    for i in 0..KEY_NAMES.len() {
+        if KEY_NAMES[i] == k { return KEY_CODES[i] }
+    }
     0u32
 }
 
-priv fn WinCompositor.register_config_hotkeys(mut c: WinCompositor) needs { Win32Platform } {
-    if c.dry_run { return }
-    let lim = std.num.min(c.config.binds.len(), 128u64)
-    for i in 0..lim {
-        let b = c.config.binds[i]
-        if b.mouse || !b.submap.is_empty() || b.mods == 0u32 { continue }
-        let vk = hypr_key_to_vk(b.key)
-        if vk != 0u32 {
-            if Win32Platform.register_hotkey(i.to_i32(), b.mods, vk) != 0u32 {
-                c.hotkeys_registered += 1u32
-            }
-        }
+priv const KEY_NAMES: [str; 45] = [
+    "return", "enter", "escape", "esc", "space", "tab", "backspace", "insert", "delete", "home", "end",
+    "prior", "page_up", "next", "page_down", "left", "up", "right", "down", "print", "pause", "menu",
+    "minus", "equal", "plus", "comma", "period", "slash", "grave", "bracketleft", "backslash", "bracketright",
+    "semicolon", "apostrophe",
+    "xf86audiomute", "xf86audiolowervolume", "xf86audioraisevolume", "xf86audionext", "xf86audioprev",
+    "xf86audiostop", "xf86audioplay", "xf86audiopause", "xf86homepage", "xf86search", "xf86mail",
+]
+priv const KEY_CODES: [u32; 45] = [
+    0x0Du32, 0x0Du32, 0x1Bu32, 0x1Bu32, 0x20u32, 0x09u32, 0x08u32, 0x2Du32, 0x2Eu32, 0x24u32, 0x23u32,
+    0x21u32, 0x21u32, 0x22u32, 0x22u32, 0x25u32, 0x26u32, 0x27u32, 0x28u32, 0x2Cu32, 0x13u32, 0x5Du32,
+    0xBDu32, 0xBBu32, 0xBBu32, 0xBCu32, 0xBEu32, 0xBFu32, 0xC0u32, 0xDBu32, 0xDCu32, 0xDDu32,
+    0xBAu32, 0xDEu32,
+    0xADu32, 0xAEu32, 0xAFu32, 0xB0u32, 0xB1u32,
+    0xB2u32, 0xB3u32, 0xB3u32, 0xACu32, 0xAAu32, 0xB4u32,
+]
+
+/// Loads the shortcut list our settings write (`--keys`). It is the whole list, with the user's own
+/// changes, so it replaces what the config had. Without the file the config's shortcuts stay.
+priv fn WinCompositor.load_keys_file(mut c: WinCompositor) needs { std.sys.Fs } {
+    if c.keys_path.is_empty() { return }
+    let exists = try { std.sys.Fs.exists(c.keys_path)? } catch { _ => false }
+    if !exists { return }
+    let keys = osmund_wm_core.hypr_config.HyprConfig.default_osmund(c.config.palette.kind)
+    osmund_wm_core.hypr_config.load_hyprland_config(mut keys, c.keys_path, c.home_dir)
+    if keys.binds.is_empty() { return }
+    c.config.binds.clear()
+    for i in 0..keys.binds.len() {
+        let b = keys.binds[i]
+        c.config.binds.push(osmund_wm_core.hypr_config.KeyBind {
+            mods: b.mods, key: b.key.clone(), dispatcher: b.dispatcher.clone(), arg: b.arg.clone()
+            desc: b.desc.clone(), submap: b.submap.clone()
+            locked: b.locked, repeat: b.repeat, release: b.release, mouse: b.mouse
+        })
     }
+}
+
+/// Hands the shortcuts to the keyboard hook. Position in the list is position in `config.binds`.
+priv fn WinCompositor.activate_keys(mut c: WinCompositor) needs { Win32Platform } {
+    let mods: Vec<u32> = Vec.new()
+    let vks: Vec<u32> = Vec.new()
+    let rep: Vec<u32> = Vec.new()
+    for i in 0..c.config.binds.len() {
+        let b = c.config.binds[i]
+        // A mouse, release or submap bind keeps its place but never fires.
+        let usable = !b.mouse && !b.release && b.submap.is_empty()
+        mods.push(b.mods)
+        vks.push(if usable { hypr_key_to_vk(b.key) } else { 0u32 })
+        rep.push(if b.repeat { 1u32 } else { 0u32 })
+    }
+    c.hotkeys_registered = Win32Platform.keys_set(mods, vks, rep)
 }
 
 priv fn run_layout_bench(iters: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -1756,6 +1788,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let port: u16 = 0u16
     let shell_pipe = "osmund-wm"       // where the shell asks for windows; the supervisor says so if it is another
     let overlay_pipe = ""
+    let keys_path = ""
     let dry_run = false
     let oneshot = false
     let enable_mcp = false
@@ -1778,6 +1811,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         } else if a == "--port" && i + 1u64 < args.len() {
             i += 1u64
             port = (std.num.parse_u64(args[i]) ?? 0u64).to_u16()
+        } else if a == "--keys" && i + 1u64 < args.len() {
+            i += 1u64
+            keys_path = args[i].clone()
         } else if a == "--overlay-pipe" && i + 1u64 < args.len() {
             i += 1u64
             overlay_pipe = args[i].clone()
@@ -1831,7 +1867,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         comp.set_morphglass_config(osmund_wm_core.morphglass.load_morphglass_config(home))
         comp.recompute_and_apply()
         comp.sync_live_windows()
-        comp.register_config_hotkeys()
+        comp.keys_path = keys_path
+        comp.load_keys_file()
+        comp.activate_keys()
+        // A trial run must not take keys from the desktop it runs on.
+        if !dry_run && Win32Platform.keys_start() == 0u32 { comp.hotkeys_registered = 0u32 }
 
         let bound_port: u16 = 0u16
         let listen_sock = Win32Platform.ipc_listen(port, mut bound_port)
@@ -1873,12 +1913,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
                         continue()
                     }
                 }
-                let hk = Win32Platform.poll_hotkey()
-                if hk >= 0i32 && hk.to_u64() < comp.config.binds.len() {
-                    let bi = hk.to_u64()
-                    let d = comp.config.binds[bi].dispatcher.clone()
-                    let a = comp.config.binds[bi].arg.clone()
-                    let _ = comp.run_dispatcher(d, a)
+                loop () {
+                    let hk = Win32Platform.keys_poll()
+                    if hk < 0i32 { break }
+                    if hk.to_u64() < comp.config.binds.len() {
+                        let bi = hk.to_u64()
+                        let d = comp.config.binds[bi].dispatcher.clone()
+                        let a = comp.config.binds[bi].arg.clone()
+                        let _ = comp.run_dispatcher(d, a)
+                    }
+                    continue()
                 }
                 if hooks_ok {
                     let dirty = Win32Platform.take_event_dirty()
@@ -1897,6 +1941,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
                 }
             }
             if hooks_ok { Win32Platform.uninstall_event_hooks() }
+            Win32Platform.keys_stop()
         }
 
         comp.restore_all_windows()
@@ -2898,6 +2943,67 @@ test "The dock hears of every open app: its program, minimised or not, and where
             assert !comp.now_minimized(0u64, true)
             assert comp.now_minimized(0u64, false) && comp.ws_trees[1u64].window_count == 1u32
             assert comp.handle_ipc("{\"cmd\":\"exec\",\"arg\":\"calc\"}").contains("\"error\"")
+            }
+        }
+    }
+}
+
+test "Shortcuts: our settings' list replaces the config's, typing is never touched, Windows keeps its own keys" {
+    let cfg = osmund_wm_core.hypr_config.HyprConfig.default_osmund(.AdmiraltyDark)
+    provide { std.sys.MemFs } {
+        provide { std.sys.SystemEnv } {
+            provide { Win32Platform } {
+            let comp = WinCompositor.new(move cfg, "", "/home/winkeys", true)
+            comp.use_test_screen()
+            comp.keys_path = "/home/winkeys/keys.conf"
+            let text = "bind = SUPER, W, killactive,\nbinde = SUPER, minus, resizeactive, -40 0\nbind = SUPER, L, exec, never\nbind = , A, exec, never\nbind = SHIFT, B, exec, never\nbind = , Print, exec, shot\nbind = CTRL ALT, Delete, exec, never\nbindm = SUPER, mouse:272, movewindow\nbind = SUPER, Space, exec, \"C:\\Program Files\\OSmund\\bin\\osmund-win.exe\" linux cmd menu\nbind = SUPER, W, togglefloating,\nbind = SUPER SHIFT, comma, workspace, 3\n"
+            let raw: [u8] = text
+            let b: Vec<u8> = Vec.with_capacity(raw.len())
+            for i in 0..raw.len() { b.push(raw[i]) }
+            let wrote = try { std.sys.Fs.make_dir_all("/home/winkeys")?; std.sys.Fs.write("/home/winkeys/keys.conf", b)?; true } catch { _ => false }
+            assert wrote
+            assert comp.handle_ipc("reload") == "ok"
+            assert comp.config.binds.len() == 11u64
+            // W twice, minus, Print, Space and comma. Not: Win+L, plain letters, Ctrl+Alt+Del, the mouse.
+            assert comp.hotkeys_registered == 6u32
+            assert comp.config.binds[8u64].arg == "\"C:\\Program Files\\OSmund\\bin\\osmund-win.exe\" linux cmd menu"
+
+            let win = 0x5Bu32
+            let w = 87u32
+            let swallow = 1u32
+            let fire = 3u32
+            // Typing, with and without Shift: passed on.
+            assert Win32Platform.keys_event(w, 1u32, 0u32, 0u32, 10u32) == 0u32
+            assert Win32Platform.keys_event(w, 0u32, 0u32, 0u32, 11u32) == 0u32
+            assert Win32Platform.keys_event(65u32, 1u32, 0u32, 0u32, 12u32) == 0u32
+            assert Win32Platform.keys_event(66u32, 1u32, 1u32, 0u32, 13u32) == 0u32
+            // Win+W: the later of the two wins, holding it fires once, its release is kept too.
+            assert Win32Platform.keys_event(win, 1u32, 0u32, 1u32, 100u32) == 0u32
+            assert Win32Platform.keys_event(w, 1u32, 0u32, 1u32, 110u32) == (9u32 << 16u32) + fire
+            assert Win32Platform.keys_event(w, 1u32, 0u32, 1u32, 140u32) == swallow
+            assert Win32Platform.keys_event(w, 0u32, 0u32, 1u32, 150u32) == swallow
+            // Win+- repeats while held.
+            assert Win32Platform.keys_event(0xBDu32, 1u32, 0u32, 1u32, 160u32) == (1u32 << 16u32) + fire
+            assert Win32Platform.keys_event(0xBDu32, 1u32, 0u32, 1u32, 190u32) == (1u32 << 16u32) + fire
+            assert Win32Platform.keys_event(0xBDu32, 0u32, 0u32, 1u32, 200u32) == swallow
+            // Modifiers must match exactly.
+            assert Win32Platform.keys_event(0xBCu32, 1u32, 0u32, 1u32, 210u32) == 0u32
+            assert Win32Platform.keys_event(0xBCu32, 1u32, 1u32, 1u32, 220u32) == (10u32 << 16u32) + fire
+            assert Win32Platform.keys_event(0xBCu32, 0u32, 1u32, 1u32, 230u32) == swallow
+            // Win+L belongs to Windows, and the lock screen hides the release of Win from us.
+            assert Win32Platform.keys_event(76u32, 1u32, 0u32, 1u32, 240u32) == 0u32
+            assert Win32Platform.keys_event(w, 1u32, 0u32, 0u32, 900u32) == 0u32
+            // The same when Win was let go on a UAC prompt: W types a W again.
+            assert Win32Platform.keys_event(win, 1u32, 0u32, 1u32, 1000u32) == 0u32
+            assert Win32Platform.keys_event(w, 1u32, 0u32, 0u32, 1500u32) == 0u32
+            // Ctrl+Alt+Del is never ours.
+            assert Win32Platform.keys_event(0x2Eu32, 1u32, 6u32, 0u32, 1600u32) == 0u32
+            // While a shortcut is recorded, all keys go to Settings.
+            assert comp.handle_ipc("keypause 10") == "ok"
+            assert Win32Platform.keys_event(win, 1u32, 0u32, 1u32, 0u32) == 0u32
+            assert Win32Platform.keys_event(w, 1u32, 0u32, 1u32, 0u32) == 0u32
+            assert comp.handle_ipc("keypause 0") == "ok"
+            assert Win32Platform.keys_event(w, 1u32, 0u32, 1u32, 0u32) == (9u32 << 16u32) + fire
             }
         }
     }
