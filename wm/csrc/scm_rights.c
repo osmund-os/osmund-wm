@@ -350,7 +350,10 @@ typedef struct {
     uint32_t pitch[2];
     uint64_t size[2];
     uint8_t *map[2];
+    int prime_fd[2];
     int front;
+    uint32_t scanout_fb_id;
+    uint32_t scanout_handle;
     uint32_t saved_fb_id;
     uint32_t saved_x, saved_y;
     struct drm_mode_modeinfo saved_mode;
@@ -605,8 +608,22 @@ static int drm_screens(int fd, DrmScreen *out, int max) {
     return n;
 }
 
+static void drm_release_scanout(DrmOutput *o) {
+    if (o->scanout_fb_id) {
+        ioctl(o->fd, DRM_IOCTL_MODE_RMFB, &o->scanout_fb_id);
+        o->scanout_fb_id = 0;
+    }
+    if (o->scanout_handle) {
+        struct drm_gem_close gc = { .handle = o->scanout_handle };
+        ioctl(o->fd, DRM_IOCTL_GEM_CLOSE, &gc);
+        o->scanout_handle = 0;
+    }
+}
+
 static void drm_free_buffers(DrmOutput *o) {
+    drm_release_scanout(o);
     for (int b = 0; b < 2; b++) {
+        if (o->prime_fd[b] >= 0) { close(o->prime_fd[b]); o->prime_fd[b] = -1; }
         if (o->map[b]) munmap(o->map[b], (size_t)o->size[b]);
         if (o->fb_id[b]) ioctl(o->fd, DRM_IOCTL_MODE_RMFB, &o->fb_id[b]);
         if (o->handle[b]) {
@@ -641,6 +658,8 @@ static int drm_crtc_taken(int fd, uint32_t crtc, const DrmOutput *except) {
 /* Lights screen `s` through output `o`, on a CRTC no other screen uses. */
 static int drm_use(DrmOutput *o, int fd, const DrmScreen *s) {
     memset(o, 0, sizeof(*o));
+    o->prime_fd[0] = -1;
+    o->prime_fd[1] = -1;
     o->fd = fd;
     o->conn_id = s->conn_id;
     o->type = s->type;
@@ -736,19 +755,7 @@ uint32_t osw_sys_drm_off(int32_t handle) {
     return ioctl(g_drm[handle].fd, DRM_IOCTL_MODE_SETCRTC, &set) == 0 ? 1u : 0u;
 }
 
-uint32_t osw_sys_drm_present(int32_t handle, const uint32_t *pixels, size_t pixels_len,
-                             uint32_t w, uint32_t h) {
-    if (handle < 0 || handle >= DRM_MAX || !g_drm[handle].in_use || !pixels) return 0u;
-    DrmOutput *o = &g_drm[handle];
-    if ((uint64_t)w * (uint64_t)h > (uint64_t)pixels_len) return 0u;
-    int back = 1 - o->front;
-    uint32_t cw = w < o->mode.hdisplay ? w : o->mode.hdisplay;
-    uint32_t ch = h < o->mode.vdisplay ? h : o->mode.vdisplay;
-    for (uint32_t y = 0; y < ch; y++) {
-        memcpy(o->map[back] + (size_t)y * (size_t)o->pitch[back],
-               pixels + (size_t)y * (size_t)w,
-               (size_t)cw * 4u);
-    }
+static uint32_t drm_flip_slot(DrmOutput *o, int back) {
     struct drm_mode_crtc_page_flip flip;
     memset(&flip, 0, sizeof(flip));
     flip.crtc_id = o->crtc_id;
@@ -765,7 +772,54 @@ uint32_t osw_sys_drm_present(int32_t handle, const uint32_t *pixels, size_t pixe
         if (ioctl(o->fd, DRM_IOCTL_MODE_SETCRTC, &set) < 0) return 0u;
     }
     o->front = back;
+    drm_release_scanout(o);
     return 1u;
+}
+
+/* Exports the current DRM back dumb buffer as a PRIME dmabuf fd so the GPU can render straight into it (zero copy). */
+int32_t osw_sys_drm_back_dmabuf(int32_t handle, uint32_t *out_pitch, int32_t *out_w, int32_t *out_h) {
+    if (out_pitch) *out_pitch = 0u;
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    if (handle < 0 || handle >= DRM_MAX || !g_drm[handle].in_use) return -1;
+    DrmOutput *o = &g_drm[handle];
+    int back = 1 - o->front;
+    if (o->prime_fd[back] < 0) {
+        struct drm_prime_handle ph;
+        memset(&ph, 0, sizeof(ph));
+        ph.handle = o->handle[back];
+        ph.flags = DRM_CLOEXEC | DRM_RDWR;
+        ph.fd = -1;
+        if (ioctl(o->fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ph) < 0 || ph.fd < 0) return -1;
+        o->prime_fd[back] = ph.fd;
+    }
+    if (out_pitch) *out_pitch = o->pitch[back];
+    if (out_w) *out_w = (int32_t)o->mode.hdisplay;
+    if (out_h) *out_h = (int32_t)o->mode.vdisplay;
+    return o->prime_fd[back];
+}
+
+/* Flips the DRM back buffer onto the screen without any CPU pixel copy. */
+uint32_t osw_sys_drm_flip_back(int32_t handle) {
+    if (handle < 0 || handle >= DRM_MAX || !g_drm[handle].in_use) return 0u;
+    DrmOutput *o = &g_drm[handle];
+    return drm_flip_slot(o, 1 - o->front);
+}
+
+uint32_t osw_sys_drm_present(int32_t handle, const uint32_t *pixels, size_t pixels_len,
+                             uint32_t w, uint32_t h) {
+    if (handle < 0 || handle >= DRM_MAX || !g_drm[handle].in_use || !pixels) return 0u;
+    DrmOutput *o = &g_drm[handle];
+    if ((uint64_t)w * (uint64_t)h > (uint64_t)pixels_len) return 0u;
+    int back = 1 - o->front;
+    uint32_t cw = w < o->mode.hdisplay ? w : o->mode.hdisplay;
+    uint32_t ch = h < o->mode.vdisplay ? h : o->mode.vdisplay;
+    for (uint32_t y = 0; y < ch; y++) {
+        memcpy(o->map[back] + (size_t)y * (size_t)o->pitch[back],
+               pixels + (size_t)y * (size_t)w,
+               (size_t)cw * 4u);
+    }
+    return drm_flip_slot(o, back);
 }
 
 /* Gives every output of the card back as it was found, and closes the card. */
@@ -952,11 +1006,17 @@ uint32_t osw_sys_drm_scanout_dmabuf(int32_t handle, int32_t dmabuf_fd,
     memset(&flip, 0, sizeof(flip));
     flip.crtc_id = o->crtc_id;
     flip.fb_id = fb2.fb_id;
-    uint32_t ok = (ioctl(o->fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip) == 0) ? 1u : 0u;
-    ioctl(o->fd, DRM_IOCTL_MODE_RMFB, &fb2.fb_id);
-    struct drm_gem_close gc = { .handle = prime.handle };
-    ioctl(o->fd, DRM_IOCTL_GEM_CLOSE, &gc);
-    return ok;
+    if (ioctl(o->fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip) != 0) {
+        ioctl(o->fd, DRM_IOCTL_MODE_RMFB, &fb2.fb_id);
+        struct drm_gem_close gc = { .handle = prime.handle };
+        ioctl(o->fd, DRM_IOCTL_GEM_CLOSE, &gc);
+        return 0u;
+    }
+    /* Keep the newly flipped fb alive until the next flip replaces it; release the previous one now. */
+    drm_release_scanout(o);
+    o->scanout_fb_id = fb2.fb_id;
+    o->scanout_handle = prime.handle;
+    return 1u;
 }
 
 /*

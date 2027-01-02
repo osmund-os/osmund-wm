@@ -947,6 +947,18 @@ pub fn DisplayBackend.switch_output(mut b: DisplayBackend, handle: i32, on: bool
     true
 }
 
+/// Flips the DRM back buffer already rendered directly by the GPU (zero CPU copy).
+pub fn DisplayBackend.flip_back(mut b: DisplayBackend, handle: i32) -> osmund_wm_core.pipeline.DrawOutcome needs { osmund_wm.os_unix.PosixScm } {
+    if b.kind != .DrmKms || b.paused { return .SkippedUnchanged }
+    for i in 0..b.outputs.len() {
+        if b.outputs[i].handle != handle { continue }
+        if b.outputs[i].off { return .SkippedUnchanged }
+        let rc = osmund_wm.os_unix.PosixScm.drm_flip_back(handle)
+        return if rc != 0u32 { .Presented } else { .BusyRetry }
+    }
+    .SkippedUnchanged
+}
+
 /// Shows a picture on the screen with this handle.
 pub fn DisplayBackend.present(mut b: DisplayBackend, handle: i32, pixels: [u32], w: i32, h: i32) -> osmund_wm_core.pipeline.DrawOutcome needs { osmund_wm.os_unix.PosixScm } {
     if pixels.is_empty() { return .SkippedUnchanged }

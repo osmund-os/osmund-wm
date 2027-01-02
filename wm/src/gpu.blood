@@ -160,6 +160,16 @@ priv struct BlurLevel {
     h: i32
 }
 
+@derive(Copy)
+priv struct DrmTarget {
+    fd: i32
+    tex: u32
+    fbo: u32
+    w: i32
+    h: i32
+    pitch: u32
+}
+
 /// A texture ready to draw. `swap` = it samples as RGBA rather than the target's BGRA.
 @derive(Copy)
 pub struct Texture {
@@ -187,6 +197,8 @@ pub struct Gpu {
     /// How many monitors take turns: a texture unused for two rounds is dropped.
     pub passes: u64
     parked: Vec<BlurLevel>
+    drm_targets: Vec<DrmTarget>
+    active_drm_fbo: bool
     w: i32
     h: i32
     target_tex: u32
@@ -202,7 +214,7 @@ pub struct Gpu {
 
 pub fn Gpu.none() -> Gpu {
     Gpu {
-        active: false, frame: 0u64, unread: false, passes: 1u64, parked: Vec.new(), w: 0i32, h: 0i32
+        active: false, frame: 0u64, unread: false, passes: 1u64, parked: Vec.new(), drm_targets: Vec.new(), active_drm_fbo: false, w: 0i32, h: 0i32
         target_tex: 0u32, target_fbo: 0u32, program: 0u32, program_ext: 0u32
         loc: [-1i32; 4], cache: Vec.new(), levels: Vec.new(), f: [0.0f32; 32], i: [0i32; 4]
     }
@@ -256,9 +268,60 @@ priv fn Gpu.drop_levels(mut g: Gpu) needs { osmund_wm.os_unix.PosixScm } {
     g.levels.clear()
 }
 
+/// Begins a zero-copy frame rendered directly into a PRIME-exported DRM back buffer (`fd`).
+/// Returns `false` if the GPU cannot render into this dmabuf (caller falls back to `Gpu.begin`).
+pub fn Gpu.begin_dmabuf(mut g: Gpu, fd: i32, w: i32, h: i32, pitch: u32, bg: u32) -> bool needs { osmund_wm.os_unix.PosixScm } {
+    if !g.active || fd < 0i32 || w <= 0i32 || h <= 0i32 || pitch < (w * 4i32).to_u32() { return false }
+    let fbo = 0u32
+    let found = for i in 0..g.drm_targets.len() {
+        let t = g.drm_targets[i]
+        if t.fd == fd && t.w == w && t.h == h && t.pitch == pitch {
+            fbo = t.fbo
+            break true
+        }
+    } else { false }
+    if !found {
+        let fds: [i32; 1] = [fd]
+        let offs: [u32; 1] = [0u32]
+        let strs: [u32; 1] = [pitch]
+        // ABGR8888 matches GL_RGBA8 byte order; our shader outputs B,G,R,A so memory matches DRM XRGB8888!
+        let tex = osmund_wm.os_unix.PosixScm.gl_import(
+            fds, offs, strs, osmund_wm_core.dmabuf.DRM_FORMAT_MOD_LINEAR, w, h,
+            osmund_wm_core.dmabuf.DRM_FORMAT_ABGR8888, TEX_2D,
+        )
+        if tex != 0u32 {
+            fbo = osmund_wm.os_unix.PosixScm.gl_framebuffer(tex)
+            if fbo == 0u32 { osmund_wm.os_unix.PosixScm.gl_delete_texture(tex); tex = 0u32 }
+        }
+        g.drm_targets.push(DrmTarget { fd: fd, tex: tex, fbo: fbo, w: w, h: h, pitch: pitch })
+    }
+    if fbo == 0u32 { return false }
+    if g.target_fbo != 0u32 && !g.active_drm_fbo {
+        g.parked.push(BlurLevel { tex: g.target_tex, fbo: g.target_fbo, w: g.w, h: g.h })
+    }
+    if g.w != w || g.h != h { g.drop_levels() }
+    g.target_fbo = fbo
+    g.target_tex = 0u32
+    g.active_drm_fbo = true
+    g.w = w
+    g.h = h
+    g.frame += 1u64
+    osmund_wm.os_unix.PosixScm.gl_target(g.target_fbo, w, h)
+    osmund_wm.os_unix.PosixScm.gl_blend(0u32)
+    g.fill(osmund_wm_core.layout.Rect { x: 0i32, y: 0i32, w: w, h: h }, bg | 0xFF00_0000u32)
+    osmund_wm.os_unix.PosixScm.gl_blend(1u32)
+    g.unread = true
+    true
+}
+
 /// Begins a frame of `w` x `h` pixels cleared to `bg`. On failure the renderer turns itself off.
 pub fn Gpu.begin(mut g: Gpu, w: i32, h: i32, bg: u32) -> bool needs { osmund_wm.os_unix.PosixScm } {
     if !g.active { return false }
+    if g.active_drm_fbo {
+        g.target_fbo = 0u32
+        g.target_tex = 0u32
+        g.active_drm_fbo = false
+    }
     if g.w != w || g.h != h || g.target_fbo == 0u32 {
         // Monitors of different sizes take turns: keep one target for each
         if g.target_fbo != 0u32 { g.parked.push(BlurLevel { tex: g.target_tex, fbo: g.target_fbo, w: g.w, h: g.h }) }

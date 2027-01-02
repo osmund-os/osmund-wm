@@ -64,6 +64,8 @@ pub extern service PosixScm {
         mut name_buf: [u8],
         mut name_len: u64,
     ) -> u32 = "osw_sys_drm_info"
+    fn drm_back_dmabuf(handle: i32, mut out_pitch: u32, mut out_w: i32, mut out_h: i32) -> i32 = "osw_sys_drm_back_dmabuf"
+    fn drm_flip_back(handle: i32) -> u32 = "osw_sys_drm_flip_back"
     fn drm_present(handle: i32, pixels: [u32], w: u32, h: u32) -> u32 = "osw_sys_drm_present"
     fn drm_close(fd: i32) = "osw_sys_drm_close"
     fn drm_off(handle: i32) -> u32 = "osw_sys_drm_off"
