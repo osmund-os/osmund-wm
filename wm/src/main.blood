@@ -779,6 +779,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Poll
                         }
                     }
                 }
+                comp.confirm_lock(mut srv, disp.blind() || !comp.dpms_on)
                 srv.flush_all()
             }
 

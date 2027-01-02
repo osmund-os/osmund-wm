@@ -257,6 +257,8 @@ pub struct Compositor {
     unfocused_pass: bool
     /// The lock screen's surface for each monitor: (surface, monitor id). `session_lock` has the current monitor's.
     lock_surfaces: Vec<(u32, u32)>
+    /// The lock screen hasn't been told that the session is locked: not before nothing of it can be seen.
+    lock_untold: bool
     pub running: bool
     pub render_fb: bool
     pub fb: Vec<u32>
@@ -435,6 +437,7 @@ pub fn Compositor.new(
         dirty_list: Vec.with_capacity(32u64)
         unfocused_pass: false
         lock_surfaces: Vec.new()
+        lock_untold: false
         running: true
         render_fb: init.render_fb
         fb: Vec.new()
@@ -2900,11 +2903,24 @@ pub fn Compositor.handle_wl_action(
             c.telemetry.screencopies += 1u64
         }
         .SessionLockAcquire { client_id, lock_obj_id } => {
-            let _ = c.session_lock.acquire(client_id, lock_obj_id)
+            if !c.session_lock.acquire(client_id, lock_obj_id) {
+                // Another lock screen has it
+                srv.lock_answer(client_id, lock_obj_id, false)
+                return
+            }
+            c.lock_untold = true
             c.sync_session_lock_flags(mut srv)
             srv.set_keyboard_focus(0u32)
             c.bg_dirty = true
             c.damage_dirty = true
+        }
+        .SessionLockDropped { client_id, lock_obj_id } => {
+            // As if its program had died: black and locked until another lock screen takes over
+            if c.session_lock.lock_client_id == client_id && c.session_lock.lock_obj_id == lock_obj_id {
+                c.session_lock.on_client_disconnect(client_id)
+                c.sync_session_lock_flags(mut srv)
+                srv.set_keyboard_focus(0u32)
+            }
         }
         .SessionLockSurface { client_id, surface_id, screen } => {
             if c.session_lock.state == .LockedActive && c.session_lock.lock_client_id == client_id {
@@ -3754,7 +3770,7 @@ priv fn Compositor.draw_monitor(
         allow_tearing_config: c.config.allow_tearing
     })
     c.monitors[c.focused_monitor].vrr = scan_dec.vrr_active
-    if scan_dec.direct_scanout && !c.unfocused_pass && c.dpms_on && c.drm_handle >= 0i32 && fs_win != 0u32 {
+    if DIRECT_SCANOUT && scan_dec.direct_scanout && !c.unfocused_pass && c.dpms_on && c.drm_handle >= 0i32 && fs_win != 0u32 {
         if srv.surface_dmabuf_info(fs_win) is .Some(dbi) {
             if osmund_wm.os_unix.PosixScm.drm_scanout_dmabuf(
                 c.drm_handle, dbi.dmabuf_fd, dbi.width.to_u32(), dbi.height.to_u32(), dbi.stride, dbi.format,
@@ -4839,6 +4855,13 @@ pub fn Compositor.refit_all(mut c: Compositor, mut srv: osmund_wm.wl_server.WlSe
     c.settle_pointer(mut srv, mut ipc)
 }
 
+/// Call it after drawing. `dark`: nothing is shown anyway, as another console has the screens, they are off or there is none.
+pub fn Compositor.confirm_lock(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, dark: bool) needs { osmund_wm.os_unix.PosixScm } {
+    if !c.lock_untold || (c.damage_dirty && !dark) { return }
+    c.lock_untold = false
+    if c.session_lock.state == .LockedActive { srv.lock_answer(c.session_lock.lock_client_id, c.session_lock.lock_obj_id, true) }
+}
+
 /// Ends what was only for a while. Call it in every round of the main loop.
 pub fn Compositor.tick_damage(mut c: Compositor, mut srv: osmund_wm.wl_server.WlServer, mut ipc: osmund_wm.hypr_ipc.IpcServer, now: u64) needs { osmund_wm.os_unix.PosixScm, std.os.Libc } {
     if c.damaged.expire(now) || c.damage_due { c.refit_all(mut srv, mut ipc) }
@@ -5237,6 +5260,10 @@ priv fn Compositor.find_monitor(c: Compositor, spec: str) -> Option<u64> {
     best
 }
 
+/// Showing a full-screen window's own buffer saves a copy, but the code for it takes that buffer off the screen while it is
+/// shown, which can leave the screen black. Off until that is written anew.
+priv const DIRECT_SCANOUT: bool = false
+
 priv fn monitor_middle(m: Monitor) -> (i32, i32) {
     (m.x + unscale_px(m.width, m.scale_120) / 2i32, m.y + unscale_px(m.height, m.scale_120) / 2i32)
 }
@@ -5445,12 +5472,10 @@ pub fn Compositor.run_dispatcher(
         return "ok"
     }
     if disp == "closewindow" {
-        let target = if arg.starts_with("address:0x") {
-            (std.num.parse_u64(arg[10u64..arg.len()]) ?? 0u64).to_u32()
-        } else {
-            c.focused_win
-        }
-        if target != 0u32 { srv.close_toplevel(target) }
+        // Never the one in front instead of one that wasn't found
+        let target = if arg.trim().is_empty() || arg.trim() == "activewindow" { c.focused_win } else { c.find_window(arg) }
+        if target == 0u32 { return "No such window found" }
+        srv.close_toplevel(target)
         return "ok"
     }
     if disp == "togglesplit" {

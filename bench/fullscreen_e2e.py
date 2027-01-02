@@ -176,6 +176,18 @@ def main() -> int:
             red.s.close()
             time.sleep(0.2)
             check("when it closes the others are back", seen(bar) == [BAR] and active() == "green" and seen(left) == [GREEN], (seen(bar, left), active()))
+            other = app("other", BLUE)
+            other.events.clear()
+            green.events.clear()
+            a = ipc("dispatch closewindow pid:999999")
+            other.roundtrip()
+            green.roundtrip()
+            asked = lambda c: any((o, op) == (c.win + 2, 1) for o, op, _ in c.events)  # noqa: E731
+            check("closing a window that isn't there closes no other", a != "ok" and not asked(other) and not asked(green), a)
+            do("closewindow title:^(green)$")
+            other.roundtrip()
+            green.roundtrip()
+            check("closing one by title asks that one", asked(green) and not asked(other))
             check("every app is still connected", green.roundtrip() and green.error is None and bars.roundtrip() and bars.error is None)
         finally:
             wm.send_signal(signal.SIGTERM)

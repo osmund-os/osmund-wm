@@ -193,6 +193,8 @@ pub enum WlAction {
     ScreencopyRequest { client_id: u32, frame_obj_id: u32, buf_id: u32, x: i32, y: i32, w: i32, h: i32, screen: u32 }
     ImageCopyRequest { client_id: u32, frame_obj_id: u32, buf_id: u32 }
     SessionLockAcquire { client_id: u32, lock_obj_id: u32 }
+    /// Given up without unlocking.
+    SessionLockDropped { client_id: u32, lock_obj_id: u32 }
     /// `screen` here and below: the id + 1 of the monitor the client named, 0 = none we know.
     SessionLockSurface { client_id: u32, surface_id: u32, screen: u32 }
     SessionLockUnlock { client_id: u32 }
@@ -3079,11 +3081,9 @@ priv fn dispatch_xdg_and_ext(
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
             } else if opcode == 1u16 {
-                // lock(new_id id) -> send locked (opcode 0) & register client ownership
+                // lock(new_id id). `locked` or `finished` follows, see `lock_answer`
                 if r.u32(payload) is .Some(lid) {
                     c.objects.insert(lid, .SessionLock)
-                    let hl = osmund_wm.wl_wire.begin_msg(mut c.out_buf, lid, 0u16)
-                    osmund_wm.wl_wire.finish_msg(mut c.out_buf, hl, 0u16)
                     actions.push(.SessionLockAcquire { client_id: c.id, lock_obj_id: lid })
                 }
             }
@@ -3091,6 +3091,7 @@ priv fn dispatch_xdg_and_ext(
         .SessionLock => {
             if opcode == 0u16 {
                 // destroy() without unlock -> fail-closed (do NOT unlock!)
+                actions.push(.SessionLockDropped { client_id: c.id, lock_obj_id: obj_id })
                 let _ = c.objects.remove(obj_id)
                 send_delete_id(mut c, obj_id)
             } else if opcode == 2u16 {
@@ -5237,6 +5238,14 @@ pub fn WlServer.set_screens(mut s: WlServer, move screens: Vec<Screen>, current:
         }
         flush_client_out(mut s.clients[ci])
     }
+}
+
+/// Tells a lock screen that the session is locked, or that it can't have the lock.
+pub fn WlServer.lock_answer(mut s: WlServer, client_id: u32, lock_obj: u32, locked: bool) needs { osmund_wm.os_unix.PosixScm } {
+    let .Some(ci) = s.find_client_idx_by_id(client_id) else { return }
+    if !(s.clients[ci].objects.lookup(lock_obj) is .Some(.SessionLock)) { return }
+    send_bare(mut s.clients[ci], lock_obj, if locked { 0u16 } else { 1u16 })
+    flush_client_out(mut s.clients[ci])
 }
 
 /// The monitor a panel asked for is gone, and the panel with it.
